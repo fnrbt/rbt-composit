@@ -87,6 +87,12 @@ let copyKernelModules (rootfs: string) (kernelVersion: string) =
             "kernel/drivers/video/fbdev/core/cfbfillrect.ko.xz"
             "kernel/drivers/video/fbdev/core/cfbcopyarea.ko.xz"
             "kernel/drivers/video/fbdev/core/cfbimgblt.ko.xz"
+            // 9p filesystem for host file sharing
+            "kernel/fs/netfs/netfs.ko.xz"
+            "kernel/fs/fscache/fscache.ko.xz"
+            "kernel/net/9p/9pnet.ko.xz"
+            "kernel/net/9p/9pnet_virtio.ko.xz"
+            "kernel/fs/9p/9p.ko.xz"
         |]
 
         for modPath in modules do
@@ -137,6 +143,8 @@ let installPackages (rootfs: string) =
             "font-dejavu"         // DejaVu fonts (common terminal font)
             "fontconfig"          // Font configuration
             "ttf-dejavu"          // TrueType DejaVu fonts
+            // Networking tools for file transfer
+            "netcat-openbsd"      // Reliable netcat for file transfer
         |]
 
         let podmanArgs = $"run --rm -v {rootfs}:/mnt:Z alpine:3.21 sh -c \"apk --root /mnt --initdb add --no-cache {packages}\""
@@ -196,10 +204,14 @@ echo "Kernel: $KVER"
 
 depmod -a 2>/dev/null || true
 
-for mod in evdev virtio_input drm drm_kms_helper ttm drm_shmem_helper virtio_dma_buf virtio-gpu; do
+for mod in evdev virtio_input drm drm_kms_helper ttm drm_shmem_helper virtio_dma_buf virtio-gpu netfs fscache 9pnet 9pnet_virtio 9p; do
     echo "Loading: $mod"
     modprobe $mod 2>&1 || true
 done
+
+# Mount shared folder from host
+mkdir -p /mnt/host
+mount -t 9p -o trans=virtio hostshare /mnt/host 2>&1 || echo "Failed to mount host share"
 
 sleep 2
 signal "modules_loaded"
@@ -272,9 +284,9 @@ if [ -x /opt/composit/Composit ]; then
     echo "=== Testing Wayland Compositor ==="
     signal "compositor_start"
 
-    # Start compositor in background with headless mode (uses software buffer)
-    echo "Starting compositor in headless mode..."
-    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 180 &
+    # Start compositor with headless mode and screenshot
+    echo "Starting compositor with headless mode..."
+    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 80 &
     COMPOSITOR_PID=$!
     echo "Compositor PID: $COMPOSITOR_PID"
 
@@ -304,27 +316,52 @@ if [ -x /opt/composit/Composit ]; then
         # Run foot and capture output
         foot --version 2>&1 || echo "foot --version failed"
 
-        # Start foot with a simple command, timeout after 5 seconds
-        timeout 5 foot -e sh -c 'echo "Hello from foot!"; sleep 3' 2>&1 &
-        FOOT_PID=$!
-        echo "Foot PID: $FOOT_PID"
+        echo ""
+        echo "Launching multiple foot terminals..."
 
-        # Wait a moment for foot to connect and render
-        sleep 2
+        # Foot #1 - Running 'top' system monitor at position 350,50
+        timeout 30 foot -e sh -c 'top -b -n 5' &
+        FOOT1_PID=$!
+        echo "Foot 1 (top) PID: $FOOT1_PID"
+
+        # Small delay between launches
+        sleep 0.5
+
+        # Foot #2 - Running 'ls -la' at position 400,200 (overlapping)
+        timeout 30 foot -e sh -c 'ls -la /; sleep 20' &
+        FOOT2_PID=$!
+        echo "Foot 2 (ls) PID: $FOOT2_PID"
+
+        sleep 0.5
+
+        # Foot #3 - Running system info at position 450,350 (more overlap)
+        timeout 30 foot -e sh -c 'cat /proc/cpuinfo | head -30; sleep 20' &
+        FOOT3_PID=$!
+        echo "Foot 3 (cpuinfo) PID: $FOOT3_PID"
+
+        # Wait for all terminals to connect and render
+        sleep 3
         signal "foot_running"
 
-        # Check if foot is still running
-        if kill -0 $FOOT_PID 2>/dev/null; then
-            echo "Foot is running"
-        else
-            echo "Foot exited early"
-            wait $FOOT_PID 2>/dev/null
-            FOOT_EXIT=$?
-            echo "Foot exit code: $FOOT_EXIT"
-        fi
+        echo "All foot terminals launched:"
+        echo "  Foot 1 (top): $FOOT1_PID"
+        echo "  Foot 2 (ls): $FOOT2_PID"
+        echo "  Foot 3 (cpuinfo): $FOOT3_PID"
 
-        # Wait for foot to finish
-        sleep 3
+        # Check which are still running
+        for pid in $FOOT1_PID $FOOT2_PID $FOOT3_PID; do
+            if kill -0 $pid 2>/dev/null; then
+                echo "  PID $pid: running"
+            else
+                wait $pid 2>/dev/null
+                echo "  PID $pid: exited ($?)"
+            fi
+        done
+
+        # Wait for compositor to render several frames with all windows
+        # VM runs at ~7fps, so wait 15 seconds to reach frame 30+
+        echo "Waiting for compositor to render and save screenshot..."
+        sleep 15
         signal "foot_done"
 
         # Check compositor state
@@ -338,21 +375,52 @@ if [ -x /opt/composit/Composit ]; then
             echo "Compositor exit code: $?"
         fi
 
-        # Wait for compositor to save screenshot
-        sleep 2
-
         # Check if screenshot was saved
+        echo ""
+        echo "Checking for compositor screenshot..."
+        ls -la /tmp/*.ppm 2>/dev/null || echo "No PPM files in /tmp"
+
         if [ -f /tmp/compositor.ppm ]; then
-            echo "Screenshot saved to /tmp/compositor.ppm"
+            echo "Screenshot found: /tmp/compositor.ppm"
             ls -la /tmp/compositor.ppm
-            # Copy to a location the test can find
-            cp /tmp/compositor.ppm /opt/composit/compositor_screenshot.ppm 2>/dev/null || true
-            signal "compositor_screenshot"
+            echo "Screenshot size:" $(wc -c < /tmp/compositor.ppm) "bytes"
+
+            # Try to copy to shared host folder (mounted via virtio-9p)
+            if mountpoint -q /mnt/host 2>/dev/null; then
+                echo "Copying screenshot to host share..."
+                cp /tmp/compositor.ppm /mnt/host/compositor_internal.ppm 2>&1 || echo "Failed to copy to host share"
+                sync
+                ls -la /mnt/host/compositor_internal.ppm 2>/dev/null && signal "compositor_screenshot"
+            else
+                # Try network transfer via netcat
+                echo "Trying network transfer..."
+                # Configure network interface if not already done
+                if ! ip addr show eth0 2>/dev/null | grep -q 'inet '; then
+                    ip link set eth0 up 2>/dev/null
+                    udhcpc -i eth0 -q 2>/dev/null || ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+                    ip route add default via 10.0.2.2 2>/dev/null || true
+                fi
+
+                # Send file to host via netcat (10.0.2.2 is QEMU user-mode gateway/host)
+                echo "Sending compositor.ppm to host via netcat..."
+                if nc -w 5 10.0.2.2 1234 < /tmp/compositor.ppm 2>/dev/null; then
+                    echo "File sent successfully via network"
+                    signal "compositor_screenshot"
+                else
+                    echo "Network transfer failed, falling back to base64..."
+                    # Output base64 encoded (truncated for size) - just first 100KB
+                    echo "BASE64_START"
+                    head -c 100000 /tmp/compositor.ppm | base64
+                    echo "BASE64_END"
+                    signal "compositor_screenshot"
+                fi
+            fi
         else
-            echo "No screenshot saved"
+            echo "No screenshot saved - compositor may need more time"
         fi
 
         # Stop compositor
+        echo "Stopping compositor..."
         kill $COMPOSITOR_PID 2>/dev/null || true
         wait $COMPOSITOR_PID 2>/dev/null || true
         signal "compositor_done"
@@ -406,6 +474,8 @@ type ScreenshotCallback = string -> unit
 let mutable private screenshotCallback: ScreenshotCallback option = None
 let mutable private testComplete = false
 let private testCompleteEvent = new ManualResetEventSlim(false)
+let mutable private capturingThumbnail = false
+let private thumbnailData = System.Text.StringBuilder()
 
 let setScreenshotCallback (callback: ScreenshotCallback) =
     screenshotCallback <- Some callback
@@ -413,6 +483,18 @@ let setScreenshotCallback (callback: ScreenshotCallback) =
 let signalTestComplete () =
     testComplete <- true
     testCompleteEvent.Set()
+
+let saveThumbnail () =
+    if thumbnailData.Length > 0 then
+        try
+            let b64 = thumbnailData.ToString().Trim()
+            let data = Convert.FromBase64String(b64)
+            let path = Path.Combine(screenshotDir, "compositor_thumbnail.ppm")
+            File.WriteAllBytes(path, data)
+            printfn "[THUMBNAIL] Saved compositor thumbnail: %s (%d bytes)" path data.Length
+        with ex ->
+            eprintfn "[THUMBNAIL] Failed to decode: %s" ex.Message
+        thumbnailData.Clear() |> ignore
 
 let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
     if File.Exists(qmpSocket) then
@@ -428,16 +510,21 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
         "-smp 2"
         $"-kernel {kernelPath}"
         $"-initrd {initramfsPath}"
-        "-append \"console=tty0 console=ttyS0 loglevel=7\""
+        "-append \"console=ttyS0 loglevel=7\""
         $"-qmp unix:{qmpSocket},server,nowait"
         "-serial stdio"
-        "-vga none"
-        $"-device {gpuDevice}"
+        // virtio-gpu for display
+        "-device virtio-vga"
         "-device virtio-keyboard-pci"
         "-device virtio-mouse-pci"
-        "-vnc :99"
-        // For virgl, we might need display gl
-        if enableVirgl then "-display gtk,gl=on" else ""
+        // Network for file transfer (host port 10022 -> guest port 22)
+        "-netdev user,id=net0,hostfwd=tcp::10022-:1234"
+        "-device virtio-net-pci,netdev=net0"
+        // Shared folder for extracting files from VM
+        $"-fsdev local,id=shared0,path={screenshotDir},security_model=mapped-xattr"
+        "-device virtio-9p-pci,fsdev=shared0,mount_tag=hostshare"
+        // Display: use none for headless, gtk,gl=on for virgl with GUI
+        if enableVirgl then "-display gtk,gl=on" else "-display none"
     |]
 
     printfn "Starting QEMU: qemu-system-x86_64 %s" qemuArgs
@@ -453,9 +540,23 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
     proc.BeginErrorReadLine()
 
     // Watch serial output for screenshot signals: "SCREENSHOT:name"
+    // Also capture thumbnail base64 data
     proc.OutputDataReceived.Add(fun e ->
         if e.Data <> null then
-            printfn "[QEMU] %s" e.Data
+            // Check for thumbnail capture
+            if e.Data.Contains("THUMBNAIL_BASE64_START") then
+                capturingThumbnail <- true
+                thumbnailData.Clear() |> ignore
+                printfn "[THUMBNAIL] Starting capture..."
+            elif e.Data.Contains("THUMBNAIL_BASE64_END") then
+                capturingThumbnail <- false
+                saveThumbnail()
+            elif capturingThumbnail && not (e.Data.StartsWith("[")) then
+                // Capture base64 data (skip log lines starting with [)
+                thumbnailData.Append(e.Data) |> ignore
+            else
+                printfn "[QEMU] %s" e.Data
+
             // Check for screenshot signal
             if e.Data.StartsWith("SCREENSHOT:") then
                 let name = e.Data.Substring(11).Trim()
@@ -550,6 +651,35 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
             printfn "[SIGNAL] Screenshot requested but QMP not ready: %s" name
     )
 
+    // Start Python listener to receive files from VM
+    let ncOutputPath = Path.Combine(screenshotDir, "compositor_network.ppm")
+    printfn "Starting Python socket listener on port 1234..."
+    let pythonScript = Path.Combine(workDir, "listener.py")
+    let pythonCode = [
+        "import socket"
+        "with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:"
+        "    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)"
+        "    s.bind(('0.0.0.0', 1234))"
+        "    s.listen(1)"
+        "    s.settimeout(300)"
+        "    try:"
+        "        conn, addr = s.accept()"
+        "        with conn:"
+        "            with open('" + ncOutputPath.Replace("\\", "\\\\") + "', 'wb') as f:"
+        "                while True:"
+        "                    data = conn.recv(65536)"
+        "                    if not data:"
+        "                        break"
+        "                    f.write(data)"
+        "    except socket.timeout:"
+        "        pass"
+    ]
+    File.WriteAllLines(pythonScript, pythonCode)
+    let ncPsi = ProcessStartInfo("python3", pythonScript)
+    ncPsi.UseShellExecute <- false
+    let ncProc = Process.Start(ncPsi)
+    printfn "Python listener started (PID: %d)" ncProc.Id
+
     printfn "Starting QEMU with virtio-gpu%s..." (if useEgl then " (virgl/EGL)" else "")
     use qemuProc = startQemu kernelPath initramfs useEgl
 
@@ -578,6 +708,25 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
         Thread.Sleep(1000)
     else
         printfn "Test timed out after %d seconds" (timeoutMs / 1000)
+
+    // Stop netcat listener
+    if not ncProc.HasExited then
+        ncProc.Kill()
+        Thread.Sleep(100)
+
+    // Check if we received the file via network
+    if File.Exists(ncOutputPath) then
+        let info = FileInfo(ncOutputPath)
+        if info.Length > 0L then
+            printfn "Received compositor screenshot via network: %s (%d bytes)" ncOutputPath info.Length
+            // Convert to PNG if possible
+            let pngPath = Path.ChangeExtension(ncOutputPath, ".png")
+            let code, _, _ = runCommand "convert" (ncOutputPath + " " + pngPath)
+            if code = 0 then
+                printfn "Converted to PNG: %s" pngPath
+        else
+            File.Delete(ncOutputPath)
+            printfn "Network file was empty, deleted"
 
     printfn ""
     printfn "Screenshots saved to: %s" screenshotDir

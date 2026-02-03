@@ -156,6 +156,12 @@ type DrmOutputState = {
     mutable CurrentFb: uint32
     mutable NextFb: uint32
     mutable WaitingForFlip: bool
+    // Dumb buffer for CPU rendering (alternative to GBM)
+    mutable DumbHandle: uint32
+    mutable DumbPitch: int
+    mutable DumbSize: uint64
+    mutable DumbPtr: nativeint
+    mutable DumbFb: uint32
 }
 
 // ============================================================================
@@ -178,6 +184,53 @@ module DrmBackendImpl =
         [0..15]
         |> List.map (fun i -> sprintf "/dev/dri/card%d" i)
         |> List.filter System.IO.File.Exists
+
+    /// Create a dumb buffer for CPU rendering
+    let createDumbBuffer (drmFd: int) (width: int) (height: int) : (uint32 * int * uint64 * nativeint * uint32) option =
+        let mutable create = Unchecked.defaultof<DrmModeCreateDumb>
+        create.width <- uint32 width
+        create.height <- uint32 height
+        create.bpp <- 32u
+        create.flags <- 0u
+
+        if ioctl_create_dumb(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &create) <> 0 then
+            printfn "[drm] Failed to create dumb buffer"
+            None
+        else
+            printfn "[drm] Created dumb buffer: handle=%d pitch=%d size=%d" create.handle create.pitch create.size
+
+            // Create framebuffer from the dumb buffer
+            let mutable fbId = 0u
+            if drmModeAddFB(drmFd, uint32 width, uint32 height, 24u, 32u, create.pitch, create.handle, &fbId) <> 0 then
+                printfn "[drm] Failed to add dumb FB"
+                let mutable destroy = Unchecked.defaultof<DrmModeDestroyDumb>
+                destroy.handle <- create.handle
+                ioctl_destroy_dumb(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) |> ignore
+                None
+            else
+                // Map the buffer for CPU access
+                let mutable map = Unchecked.defaultof<DrmModeMapDumb>
+                map.handle <- create.handle
+
+                if ioctl_map_dumb(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &map) <> 0 then
+                    printfn "[drm] Failed to map dumb buffer"
+                    drmModeRmFB(drmFd, fbId) |> ignore
+                    let mutable destroy = Unchecked.defaultof<DrmModeDestroyDumb>
+                    destroy.handle <- create.handle
+                    ioctl_destroy_dumb(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) |> ignore
+                    None
+                else
+                    let ptr = mmap(0n, create.size, PROT_READ ||| PROT_WRITE, MAP_SHARED, drmFd, int64 map.offset)
+                    if ptr = -1n then
+                        printfn "[drm] Failed to mmap dumb buffer"
+                        drmModeRmFB(drmFd, fbId) |> ignore
+                        let mutable destroy = Unchecked.defaultof<DrmModeDestroyDumb>
+                        destroy.handle <- create.handle
+                        ioctl_destroy_dumb(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) |> ignore
+                        None
+                    else
+                        printfn "[drm] Dumb buffer mapped at %x, FB=%d" (int64 ptr) fbId
+                        Some (create.handle, int create.pitch, create.size, ptr, fbId)
 
     /// Convert kernel mode to our mode type
     let private convertMode (m: DrmModeModeInfo) : DrmMode =
@@ -385,6 +438,11 @@ module DrmBackendImpl =
                         None
                     else
                         printfn "[drm] Mode set successfully"
+                        // Also create a dumb buffer for CPU rendering (more compatible)
+                        let dumbHandle, dumbPitch, dumbSize, dumbPtr, dumbFb =
+                            match createDumbBuffer drmFd mode.HDisplay mode.VDisplay with
+                            | Some (h, p, s, ptr, fb) -> h, p, s, ptr, fb
+                            | None -> 0u, 0, 0UL, 0n, 0u
                         Some {
                             Connector = {
                                 Id = connId
@@ -416,6 +474,11 @@ module DrmBackendImpl =
                             CurrentFb = fbId
                             NextFb = 0u
                             WaitingForFlip = false
+                            DumbHandle = dumbHandle
+                            DumbPitch = dumbPitch
+                            DumbSize = dumbSize
+                            DumbPtr = dumbPtr
+                            DumbFb = dumbFb
                         }
 
 /// Open DRM backend
