@@ -290,6 +290,65 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
             | Some buffer -> drawSurfaceBuffer fbPixels width height buffer x y
             | None -> ()
 
+/// Result of hit testing a point against toplevels with decorations
+type TopLevelHitResult =
+    | NoToplevelHit
+    | ClientAreaHit of toplevel: XdgToplevel * relX: int * relY: int
+    | DecorationHit of toplevel: XdgToplevel * hit: DecorationHit
+
+/// Find toplevel under cursor with decoration-aware hit testing
+let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLevelHitResult =
+    let px = int x
+    let py = int y
+
+    // Test in front-to-back order (first in list is topmost)
+    toplevels
+    |> List.tryPick (fun toplevel ->
+        let surface = toplevel.XdgSurface.Surface
+        if not surface.Mapped then None
+        else
+            // Check if window has decorations (not fullscreen)
+            let hasDecorations = not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+
+            if hasDecorations then
+                // Get client area dimensions from buffer
+                let clientWidth = toplevel.Width
+                let clientHeight = toplevel.Height
+
+                // Calculate geometry with decorations
+                let contentX = toplevel.X + WindowDecorations.BorderWidth
+                let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                let geom = WindowDecorations.calculateGeometry contentX contentY clientWidth clientHeight
+
+                // First check if within outer bounds (including decorations)
+                if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
+                   py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
+                    // Check what part was hit
+                    let hit = WindowDecorations.hitTest geom x y
+                    match hit with
+                    | WindowDecorations.NoHit ->
+                        // In client area
+                        let relX = px - contentX
+                        let relY = py - contentY
+                        if relX >= 0 && relX < clientWidth && relY >= 0 && relY < clientHeight then
+                            Some (ClientAreaHit(toplevel, relX, relY))
+                        else
+                            None
+                    | _ ->
+                        Some (DecorationHit(toplevel, hit))
+                else
+                    None
+            else
+                // No decorations - simple bounds check
+                if px >= toplevel.X && px < toplevel.X + toplevel.Width &&
+                   py >= toplevel.Y && py < toplevel.Y + toplevel.Height then
+                    let relX = px - toplevel.X
+                    let relY = py - toplevel.Y
+                    Some (ClientAreaHit(toplevel, relX, relY))
+                else
+                    None)
+    |> Option.defaultValue NoToplevelHit
+
 /// Render to headless framebuffer using Span for zero-copy access
 let renderToHeadlessBuffer (server: Server) =
     match server.HeadlessFramebuffer with
@@ -710,15 +769,14 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         // If locked, don't send regular motion events
         if isLocked then ()
         else
-            // Find surface under cursor (simple hit test - just pick topmost for now)
+            // Hit test with decoration awareness
+            let hitResult = hitTestToplevels server.CompositorState.Toplevels server.PointerX server.PointerY
+
+            // Determine surface under cursor (only client area hits count for pointer focus)
             let surfaceUnderCursor =
-                server.CompositorState.Toplevels
-                |> List.tryFind (fun tl ->
-                    let x = int server.PointerX
-                    let y = int server.PointerY
-                    x >= tl.X && x < tl.X + tl.Width &&
-                    y >= tl.Y && y < tl.Y + tl.Height)
-                |> Option.map (fun tl -> tl.XdgSurface.Surface)
+                match hitResult with
+                | ClientAreaHit(toplevel, _, _) -> Some toplevel.XdgSurface.Surface
+                | _ -> None
 
             // Handle pointer enter/leave events
             let previousSurface = server.CompositorState.PointerFocusedSurface
@@ -746,35 +804,30 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | Some newSurface ->
                     match findClientForSurface server.CompositorState.Clients newSurface.Id with
                     | Some newClient ->
-                        let toplevel = server.CompositorState.Toplevels |> List.find (fun tl -> tl.XdgSurface.Surface.Id = newSurface.Id)
-                        let relX = int server.PointerX - toplevel.X
-                        let relY = int server.PointerY - toplevel.Y
-                        sendPointerEnter newClient server.CompositorState newSurface relX relY
-                        sendPointerFrame newClient
-                        if newClient.SendOffset > 0 then
-                            sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                        match hitResult with
+                        | ClientAreaHit(_, relX, relY) ->
+                            sendPointerEnter newClient server.CompositorState newSurface relX relY
+                            sendPointerFrame newClient
+                            if newClient.SendOffset > 0 then
+                                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                        | _ -> ()
                     | None -> ()
                 | None -> ()
 
                 // Update pointer focus
                 server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
 
-            // Send motion event to current surface
-            match surfaceUnderCursor with
-            | Some surface ->
-                match findClientForSurface server.CompositorState.Clients surface.Id with
+            // Send motion event to current surface (only for client area)
+            match hitResult with
+            | ClientAreaHit(toplevel, relX, relY) ->
+                match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
                 | Some client ->
-                    // Calculate position relative to surface
-                    let toplevel = server.CompositorState.Toplevels |> List.find (fun tl -> tl.XdgSurface.Surface.Id = surface.Id)
-                    let relX = int server.PointerX - toplevel.X
-                    let relY = int server.PointerY - toplevel.Y
-
                     sendPointerMotion client evt.TimeMs relX relY
                     sendPointerFrame client
                     if client.SendOffset > 0 then
                         sendToClient client.Fd client.SendBuffer client.SendOffset
                 | None -> ()
-            | None -> ()
+            | _ -> ()
 
     | PointerButton evt ->
         let pressed = (evt.State = ButtonState.Pressed)
@@ -791,18 +844,13 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 server.Grab <- NoGrab
             | NoGrab -> ()
 
-        // Find surface under cursor
-        let surfaceUnderCursor =
-            server.CompositorState.Toplevels
-            |> List.tryFind (fun tl ->
-                let x = int server.PointerX
-                let y = int server.PointerY
-                x >= tl.X && x < tl.X + tl.Width &&
-                y >= tl.Y && y < tl.Y + tl.Height)
-            |> Option.map (fun tl -> tl.XdgSurface.Surface)
+        // Hit test with decoration awareness
+        let hitResult = hitTestToplevels server.CompositorState.Toplevels server.PointerX server.PointerY
 
-        match surfaceUnderCursor with
-        | Some surface ->
+        match hitResult with
+        | ClientAreaHit(toplevel, relX, relY) ->
+            let surface = toplevel.XdgSurface.Surface
+
             // Click focuses the surface
             if pressed && server.CompositorState.FocusedSurface <> Some surface then
                 // Send leave to old focused surface
@@ -836,14 +884,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
 
             // Raise window on click (move to front of Toplevels list)
             if pressed then
-                match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
-                    tl.XdgSurface.Surface.Id = surface.Id) with
-                | Some toplevel ->
-                    server.CompositorState.Toplevels <-
-                        toplevel :: (server.CompositorState.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
-                | None -> ()
+                server.CompositorState.Toplevels <-
+                    toplevel :: (server.CompositorState.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
 
-            // Send button event
+            // Send button event to client
             match findClientForSurface server.CompositorState.Clients surface.Id with
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
@@ -851,7 +895,102 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 if client.SendOffset > 0 then
                     sendToClient client.Fd client.SendBuffer client.SendOffset
             | None -> ()
-        | None -> ()
+
+        | DecorationHit(toplevel, decorationHit) ->
+            let surface = toplevel.XdgSurface.Surface
+
+            // Decoration clicks also focus and raise the window
+            if pressed then
+                // Focus the window
+                if server.CompositorState.FocusedSurface <> Some surface then
+                    match server.CompositorState.FocusedSurface with
+                    | Some oldSurface ->
+                        match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                        | Some oldClient ->
+                            sendKeyboardLeave oldClient server.CompositorState oldSurface
+                            if oldClient.SendOffset > 0 then
+                                sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                        | None -> ()
+                    | None -> ()
+
+                    server.CompositorState.FocusedSurface <- Some surface
+                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    | Some client ->
+                        sendKeyboardEnter client server.CompositorState surface
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        sendSelectionOffer client server.CompositorState
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                    | None -> ()
+
+                // Raise window
+                server.CompositorState.Toplevels <-
+                    toplevel :: (server.CompositorState.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
+
+                // Handle decoration-specific actions
+                match decorationHit with
+                | WindowDecorations.CloseButton ->
+                    printfn "[decoration] Close button clicked for '%s'" toplevel.Title
+                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    | Some client ->
+                        sendToplevelClose client toplevel
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                    | None -> ()
+
+                | WindowDecorations.MaximizeButton ->
+                    printfn "[decoration] Maximize button clicked for '%s'" toplevel.Title
+                    // Toggle maximized state
+                    let isMaximized = toplevel.States.Contains(XdgToplevelState.Maximized)
+                    if isMaximized then
+                        toplevel.States <- toplevel.States.Remove(XdgToplevelState.Maximized)
+                    else
+                        toplevel.States <- toplevel.States.Add(XdgToplevelState.Maximized)
+                    // Send configure with new state
+                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    | Some client ->
+                        let serial = CompositorState.nextSerial server.CompositorState
+                        toplevel.XdgSurface.ConfigureSerial <- serial
+                        let statesArray = toplevel.States |> Set.toArray
+                        let mutable off = 0
+                        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id toplevel.Width toplevel.Height statesArray
+                        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
+                        client.SendOffset <- off
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                    | None -> ()
+
+                | WindowDecorations.MinimizeButton ->
+                    printfn "[decoration] Minimize button clicked for '%s'" toplevel.Title
+                    // For now, just unmap the surface (basic minimize)
+                    surface.Mapped <- false
+
+                | WindowDecorations.TitleBar ->
+                    // Start move grab on left button press
+                    if evt.Button = 0x110u then  // BTN_LEFT
+                        server.Grab <- MoveGrab(toplevel, server.PointerX, server.PointerY, toplevel.X, toplevel.Y)
+                        printfn "[grab] Started move grab for '%s' via title bar" toplevel.Title
+
+                | WindowDecorations.Border edge ->
+                    // Start resize grab on left button press
+                    if evt.Button = 0x110u then  // BTN_LEFT
+                        let edges =
+                            match edge with
+                            | WindowDecorations.Top -> 1u
+                            | WindowDecorations.Bottom -> 2u
+                            | WindowDecorations.Left -> 4u
+                            | WindowDecorations.Right -> 8u
+                            | WindowDecorations.TopLeft -> 5u
+                            | WindowDecorations.TopRight -> 9u
+                            | WindowDecorations.BottomLeft -> 6u
+                            | WindowDecorations.BottomRight -> 10u
+                        server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
+                        printfn "[grab] Started resize grab for '%s' via border (edges=%d)" toplevel.Title edges
+
+                | WindowDecorations.NoHit -> ()
+
+        | NoToplevelHit -> ()
 
     | PointerScroll evt ->
         // Find surface under cursor for scroll events
