@@ -679,8 +679,14 @@ module Native =
     extern int drmModeAddFB2(int fd, uint32 width, uint32 height, uint32 format,
         uint32[] handles, uint32[] strides, uint32[] offsets, uint32& fbId, uint32 flags)
 
+    [<DllImport("libdrm.so.2", EntryPoint = "drmModeAddFB")>]
+    extern int drmModeAddFB(int fd, uint32 width, uint32 height, uint32 depth, uint32 bpp, uint32 pitch, uint32 handle, uint32& fbId)
+
     [<DllImport("libdrm.so.2", EntryPoint = "drmModeRmFB")>]
     extern int drmModeRmFB(int fd, uint32 fbId)
+
+    [<DllImport("libdrm.so.2", EntryPoint = "drmModeDirtyFB")>]
+    extern int drmModeDirtyFB(int fd, uint32 fbId, nativeint clips, uint32 numClips)
 
     [<DllImport("libdrm.so.2", EntryPoint = "drmModePageFlip")>]
     extern int drmModePageFlip(int fd, uint32 crtcId, uint32 fbId, uint32 flags, nativeint userData)
@@ -707,6 +713,55 @@ module Native =
 
     [<DllImport("libdrm.so.2", EntryPoint = "drmCloseBufferHandle")>]
     extern int drmCloseBufferHandle(int fd, uint32 handle)
+
+    // Dumb buffer structures
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type DrmModeCreateDumb =
+        val mutable height: uint32
+        val mutable width: uint32
+        val mutable bpp: uint32
+        val mutable flags: uint32
+        val mutable handle: uint32
+        val mutable pitch: uint32
+        val mutable size: uint64
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type DrmModeMapDumb =
+        val mutable handle: uint32
+        val mutable pad: uint32
+        val mutable offset: uint64
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type DrmModeDestroyDumb =
+        val mutable handle: uint32
+
+    // ioctl for dumb buffers
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int ioctl_create_dumb(int fd, uint64 request, DrmModeCreateDumb& arg)
+
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int ioctl_map_dumb(int fd, uint64 request, DrmModeMapDumb& arg)
+
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int ioctl_destroy_dumb(int fd, uint64 request, DrmModeDestroyDumb& arg)
+
+    // DRM ioctl numbers (from drm.h)
+    // _IOWR('d', 0xB2, struct drm_mode_create_dumb) = 0xC02064B2
+    let DRM_IOCTL_MODE_CREATE_DUMB = 0xC02064B2UL
+    // _IOWR('d', 0xB3, struct drm_mode_map_dumb) = 0xC01064B3
+    let DRM_IOCTL_MODE_MAP_DUMB = 0xC01064B3UL
+    // _IOWR('d', 0xB4, struct drm_mode_destroy_dumb) = 0xC00464B4
+    let DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4UL
+
+    [<DllImport("libc")>]
+    extern nativeint mmap(nativeint addr, uint64 length, int prot, int flags, int fd, int64 offset)
+
+    [<DllImport("libc")>]
+    extern int munmap(nativeint addr, uint64 length)
+
+    let PROT_READ = 1
+    let PROT_WRITE = 2
+    let MAP_SHARED = 1
 
     // Object type constants for drmModeObjectGetProperties
     let DRM_MODE_OBJECT_CRTC = 0xcccccccc

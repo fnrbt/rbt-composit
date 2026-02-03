@@ -102,6 +102,9 @@ type Server = {
     mutable ScreenHeight: int
     /// Headless framebuffer for software rendering
     mutable HeadlessFramebuffer: byte[] option
+    /// Direct fbdev pointer (for virtio-gpu compatibility)
+    mutable FbdevPtr: nativeint option
+    mutable FbdevFd: int
     /// Current grab mode for interactive move/resize
     mutable Grab: GrabMode
     /// Drag and drop state
@@ -220,6 +223,37 @@ let saveFramebufferAsPpm (path: string) (fb: byte[]) (width: int) (height: int) 
             rgb.[dstOff + 2] <- fb.[srcOff]      // B
     file.Write(rgb, 0, rgb.Length)
     printfn "[screenshot] Saved %s (%dx%d)" path width height
+
+/// Save a small thumbnail and output as base64 for serial extraction
+let saveFramebufferThumbnail (fb: byte[]) (width: int) (height: int) (scale: int) =
+    let thumbW = width / scale
+    let thumbH = height / scale
+
+    // Create PPM in memory
+    use ms = new System.IO.MemoryStream()
+    use writer = new System.IO.StreamWriter(ms)
+    writer.WriteLine("P6")
+    writer.WriteLine($"{thumbW} {thumbH}")
+    writer.WriteLine("255")
+    writer.Flush()
+
+    // Downscale and convert BGRA to RGB
+    for y in 0..thumbH-1 do
+        for x in 0..thumbW-1 do
+            let srcX = x * scale
+            let srcY = y * scale
+            let srcOff = (srcY * width + srcX) * 4
+            ms.WriteByte(fb.[srcOff + 2])  // R
+            ms.WriteByte(fb.[srcOff + 1])  // G
+            ms.WriteByte(fb.[srcOff])      // B
+
+    // Output as base64
+    let data = ms.ToArray()
+    let b64 = Convert.ToBase64String(data)
+    printfn "[thumbnail] Size: %dx%d, %d bytes, base64: %d chars" thumbW thumbH data.Length b64.Length
+    printfn "THUMBNAIL_BASE64_START"
+    printfn "%s" b64
+    printfn "THUMBNAIL_BASE64_END"
 
 /// Helper to draw a surface buffer at a given position
 let inline drawSurfaceBuffer (fbPixels: Span<uint32>) (width: int) (height: int) (buffer: WlBuffer) (dstX: int) (dstY: int) =
@@ -554,23 +588,47 @@ let renderFrame (server: Server) =
 
     match server.DrmBackend with
     | Some drm ->
-        // Render to DRM framebuffer
+        // Render to DRM framebuffer via dumb buffer (more compatible than GBM)
         for output in drm.Outputs do
-            match output.CurrentBo with
-            | Some bo ->
-                match Gbm.GbmBo.map bo 0 0 output.Mode.HDisplay output.Mode.VDisplay (int Gbm.GbmTransfer.Write) with
-                | Some (ptr, stride, mapData) ->
-                    compositeSurfaces server ptr stride output.Mode.HDisplay output.Mode.VDisplay
-                    Gbm.GbmBo.unmap bo mapData
+            if output.DumbPtr <> 0n && output.DumbFb <> 0u then
+                // Use dumb buffer - directly mapped, no GBM needed
+                if server.FrameCount = 1UL then
+                    printfn "[drm-debug] Using dumb buffer: ptr=%x pitch=%d FB=%d" (int64 output.DumbPtr) output.DumbPitch output.DumbFb
 
-                    // Send frame callbacks
-                    let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                    for (client, _, _) in server.Clients do
-                        sendFrameCallbacks client server.CompositorState time
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                compositeSurfaces server output.DumbPtr output.DumbPitch output.Mode.HDisplay output.Mode.VDisplay
+
+                // Debug: check first pixel after rendering
+                if server.FrameCount = 1UL then
+                    let pixel = NativePtr.read (NativePtr.ofNativeInt<uint32> output.DumbPtr)
+                    printfn "[drm-debug] First pixel after render: 0x%08X" pixel
+
+                // Set CRTC to display the dumb buffer
+                let ret = DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.DumbFb output.Connector.Id output.Mode
+                if server.FrameCount = 1UL then
+                    printfn "[drm-debug] setModeSync (dumb) returned: %d" ret
+
+                let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                for (client, _, _) in server.Clients do
+                    sendFrameCallbacks client server.CompositorState time
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+            else
+                // Fallback to GBM if dumb buffer not available
+                match output.CurrentBo with
+                | Some bo ->
+                    match Gbm.GbmBo.map bo 0 0 output.Mode.HDisplay output.Mode.VDisplay (int Gbm.GbmTransfer.Write) with
+                    | Some (ptr, stride, mapData) ->
+                        compositeSurfaces server ptr stride output.Mode.HDisplay output.Mode.VDisplay
+                        Gbm.GbmBo.unmap bo mapData
+                        if output.CurrentFb <> 0u then
+                            DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.CurrentFb output.Connector.Id output.Mode |> ignore
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        for (client, _, _) in server.Clients do
+                            sendFrameCallbacks client server.CompositorState time
+                            if client.SendOffset > 0 then
+                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                    | None -> ()
                 | None -> ()
-            | None -> ()
 
         // Log occasionally
         if server.FrameCount % 60UL = 0UL then
@@ -1163,6 +1221,9 @@ let main argv =
             else
                 None
 
+        // fbdev support (not implemented yet - virtio-gpu GBM path has issues)
+        let fbdevFd, fbdevPtr = -1, None
+
         // Server state
         let compState = CompositorState.create()
         compState.ScreenWidth <- screenW
@@ -1182,6 +1243,8 @@ let main argv =
             ScreenWidth = screenW
             ScreenHeight = screenH
             HeadlessFramebuffer = headlessFb
+            FbdevPtr = fbdevPtr
+            FbdevFd = fbdevFd
             Grab = NoGrab
             Drag = NoDrag
             RepeatKeycode = None
@@ -1299,15 +1362,18 @@ let main argv =
             // Save screenshot if requested
             if not screenshotSaved then
                 match screenshotPath with
-                | Some path when server.FrameCount >= screenshotFrame && server.CompositorState.Surfaces.Length > 0 ->
+                | Some path when server.FrameCount >= screenshotFrame ->
                     match server.HeadlessFramebuffer with
                     | Some fb ->
-                        // Wait for at least one mapped surface
-                        if server.CompositorState.Surfaces |> List.exists (fun s -> s.Mapped) then
-                            saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
-                            screenshotSaved <- true
-                            printfn "[compositor] Screenshot saved, exiting..."
-                            server.Running <- false
+                        // Save screenshot when we reach the target frame count
+                        // Built-in applets will always be visible, plus any client windows that have connected
+                        let mappedCount = server.CompositorState.Toplevels |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped) |> List.length
+                        saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
+                        // Also output a larger thumbnail via serial for extraction (640x360)
+                        saveFramebufferThumbnail fb server.ScreenWidth server.ScreenHeight 3  // 640x360 thumbnail
+                        screenshotSaved <- true
+                        printfn "[compositor] Screenshot saved (%d client windows + built-in applets)" mappedCount
+                        // Don't exit immediately - keep running so test can finish
                     | None -> ()
                 | _ -> ()
 
