@@ -130,6 +130,13 @@ let installPackages (rootfs: string) =
             "libwebp"
             // ICU for .NET globalization (if not using InvariantGlobalization)
             "icu-libs"
+            // Wayland client apps for testing
+            "foot"                // Wayland terminal
+            "weston"              // Provides weston-info, etc.
+            // Fonts for foot/terminal rendering
+            "font-dejavu"         // DejaVu fonts (common terminal font)
+            "fontconfig"          // Font configuration
+            "ttf-dejavu"          // TrueType DejaVu fonts
         |]
 
         let podmanArgs = $"run --rm -v {rootfs}:/mnt:Z alpine:3.21 sh -c \"apk --root /mnt --initdb add --no-cache {packages}\""
@@ -259,6 +266,109 @@ if [ -x /opt/composit/Composit ]; then
     else
         signal "test_failed"
     fi
+
+    # Now test the actual Wayland compositor with foot
+    echo ""
+    echo "=== Testing Wayland Compositor ==="
+    signal "compositor_start"
+
+    # Start compositor in background with headless mode (uses software buffer)
+    echo "Starting compositor in headless mode..."
+    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 180 &
+    COMPOSITOR_PID=$!
+    echo "Compositor PID: $COMPOSITOR_PID"
+
+    # Wait for Wayland socket to appear
+    echo "Waiting for Wayland socket..."
+    SOCKET_WAIT=0
+    while [ ! -e "$XDG_RUNTIME_DIR/wayland-0" ] && [ $SOCKET_WAIT -lt 30 ]; do
+        sleep 0.5
+        SOCKET_WAIT=$((SOCKET_WAIT + 1))
+    done
+
+    if [ -e "$XDG_RUNTIME_DIR/wayland-0" ]; then
+        echo "Wayland socket ready: $XDG_RUNTIME_DIR/wayland-0"
+        ls -la "$XDG_RUNTIME_DIR/"
+
+        # Set WAYLAND_DISPLAY for clients
+        export WAYLAND_DISPLAY=wayland-0
+
+        # Give compositor a moment to finish initialization
+        sleep 1
+
+        # Try to launch foot terminal
+        echo ""
+        echo "Launching foot terminal..."
+        signal "launching_foot"
+
+        # Run foot and capture output
+        foot --version 2>&1 || echo "foot --version failed"
+
+        # Start foot with a simple command, timeout after 5 seconds
+        timeout 5 foot -e sh -c 'echo "Hello from foot!"; sleep 3' 2>&1 &
+        FOOT_PID=$!
+        echo "Foot PID: $FOOT_PID"
+
+        # Wait a moment for foot to connect and render
+        sleep 2
+        signal "foot_running"
+
+        # Check if foot is still running
+        if kill -0 $FOOT_PID 2>/dev/null; then
+            echo "Foot is running"
+        else
+            echo "Foot exited early"
+            wait $FOOT_PID 2>/dev/null
+            FOOT_EXIT=$?
+            echo "Foot exit code: $FOOT_EXIT"
+        fi
+
+        # Wait for foot to finish
+        sleep 3
+        signal "foot_done"
+
+        # Check compositor state
+        echo ""
+        echo "Compositor state:"
+        if kill -0 $COMPOSITOR_PID 2>/dev/null; then
+            echo "Compositor still running"
+        else
+            echo "Compositor exited"
+            wait $COMPOSITOR_PID 2>/dev/null
+            echo "Compositor exit code: $?"
+        fi
+
+        # Wait for compositor to save screenshot
+        sleep 2
+
+        # Check if screenshot was saved
+        if [ -f /tmp/compositor.ppm ]; then
+            echo "Screenshot saved to /tmp/compositor.ppm"
+            ls -la /tmp/compositor.ppm
+            # Copy to a location the test can find
+            cp /tmp/compositor.ppm /opt/composit/compositor_screenshot.ppm 2>/dev/null || true
+            signal "compositor_screenshot"
+        else
+            echo "No screenshot saved"
+        fi
+
+        # Stop compositor
+        kill $COMPOSITOR_PID 2>/dev/null || true
+        wait $COMPOSITOR_PID 2>/dev/null || true
+        signal "compositor_done"
+    else
+        echo "ERROR: Wayland socket not created after 15 seconds"
+        # Check if compositor is still running
+        if kill -0 $COMPOSITOR_PID 2>/dev/null; then
+            echo "Compositor is running but no socket"
+            kill $COMPOSITOR_PID 2>/dev/null || true
+        else
+            echo "Compositor crashed"
+            wait $COMPOSITOR_PID 2>/dev/null
+            echo "Compositor exit code: $?"
+        fi
+        signal "compositor_failed"
+    fi
 else
     echo "Composit not found at /opt/composit/Composit"
     echo "Contents of /opt:"
@@ -354,7 +464,8 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
                 | Some cb -> cb name
                 | None -> ()
                 // Signal test complete when we receive "done"
-                if name = "done" || name = "test_success" || name = "test_failed" || name = "no_binary" then
+                // Only stop on "done" or "no_binary" - let compositor test run after graphics test
+                if name = "done" || name = "no_binary" || name = "compositor_done" || name = "compositor_failed" then
                     signalTestComplete()
     )
     proc.ErrorDataReceived.Add(fun e -> if e.Data <> null then eprintfn "[QEMU ERR] %s" e.Data)
