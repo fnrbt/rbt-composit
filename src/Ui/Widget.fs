@@ -53,6 +53,14 @@ module Colors =
 // Widget Tree
 // =============================================================================
 
+/// Reference to client surface buffer data
+type SurfaceBuffer = {
+    Data: nativeint          // Pointer to pixel data (BGRA8888)
+    Width: int
+    Height: int
+    Stride: int
+}
+
 type Widget =
     // Layout
     | Row of MainAlign * CrossAlign * float32 * Widget list    // main, cross, spacing, children
@@ -65,6 +73,7 @@ type Widget =
     // Primitives
     | Box of SKColor * float32 * Widget                        // color, cornerRadius, child
     | Text of string * float32 * SKColor * bool                // text, size, color, bold
+    | Image of SurfaceBuffer                                   // client surface (dmabuf or shm)
     | Empty
 
     // Interactive
@@ -108,6 +117,7 @@ let textSized size s = Text(s, size, Colors.text, false)
 let textStyled size color s = Text(s, size, color, false)
 let textBold s = Text(s, 14.0f, Colors.text, true)
 let textBoldStyled size color s = Text(s, size, color, true)
+let image buffer = Image(buffer)
 let empty = Empty
 
 // Interactive

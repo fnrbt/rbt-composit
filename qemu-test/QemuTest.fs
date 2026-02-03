@@ -286,7 +286,7 @@ if [ -x /opt/composit/Composit ]; then
 
     # Start compositor with headless mode and screenshot
     echo "Starting compositor with headless mode..."
-    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 80 &
+    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 10 &
     COMPOSITOR_PID=$!
     echo "Compositor PID: $COMPOSITOR_PID"
 
