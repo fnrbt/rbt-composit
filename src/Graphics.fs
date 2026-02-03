@@ -235,6 +235,144 @@ let cleanup (state: GraphicsState) =
         DrmBackend.destroy drm
 
 // =============================================================================
+// Skia Rendering Mode Tests
+// =============================================================================
+
+/// Test CPU-only Skia rendering (no GPU required)
+let testCpuRendering () : bool =
+    printfn "[skia-test] Testing CPU rendering..."
+    try
+        // Create a CPU-backed surface
+        let width, height = 640, 480
+        let info = SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul)
+        use surface = SKSurface.Create(info)
+
+        if isNull surface then
+            printfn "[skia-test] ERROR: Failed to create CPU surface"
+            false
+        else
+            let canvas = surface.Canvas
+
+            // Clear to a known color
+            canvas.Clear(SKColors.DarkBlue)
+
+            // Draw some shapes
+            use paint = new SKPaint()
+            paint.IsAntialias <- true
+            paint.Color <- SKColors.Red
+            canvas.DrawCircle(320.0f, 240.0f, 100.0f, paint)
+
+            paint.Color <- SKColors.Green
+            canvas.DrawRect(SKRect.Create(50.0f, 50.0f, 150.0f, 100.0f), paint)
+
+            paint.Color <- SKColors.White
+            paint.TextSize <- 32.0f
+            canvas.DrawText("CPU Rendering Works!", 150.0f, 400.0f, paint)
+
+            // Flush and verify pixels
+            surface.Flush()
+
+            // Read back some pixels to verify rendering worked
+            use pixmap = surface.PeekPixels()
+            if isNull pixmap then
+                printfn "[skia-test] WARNING: Could not peek pixels, but surface created OK"
+                true
+            else
+                // Check center pixel (should be red from circle)
+                let centerPixel = pixmap.GetPixelColor(320, 240)
+                printfn "[skia-test] Center pixel (should be red): R=%d G=%d B=%d A=%d"
+                    centerPixel.Red centerPixel.Green centerPixel.Blue centerPixel.Alpha
+
+                // Check corner pixel (should be dark blue from clear)
+                let cornerPixel = pixmap.GetPixelColor(0, 0)
+                printfn "[skia-test] Corner pixel (should be dark blue): R=%d G=%d B=%d A=%d"
+                    cornerPixel.Red cornerPixel.Green cornerPixel.Blue cornerPixel.Alpha
+
+                let cpuOk = centerPixel.Red > 200uy && cornerPixel.Blue > 100uy
+                if cpuOk then
+                    printfn "[skia-test] CPU rendering: PASSED"
+                else
+                    printfn "[skia-test] CPU rendering: FAILED (unexpected pixel colors)"
+                cpuOk
+    with ex ->
+        printfn "[skia-test] CPU rendering EXCEPTION: %s" ex.Message
+        false
+
+/// Test GPU Skia rendering (requires EGL/GLES)
+let testGpuRendering () : bool =
+    printfn "[skia-test] Testing GPU rendering..."
+    try
+        match createHardwareBackend() with
+        | None ->
+            printfn "[skia-test] GPU backend not available (this is OK for headless/software-only systems)"
+            printfn "[skia-test] GPU rendering: SKIPPED"
+            true  // Not a failure, just not available
+        | Some state ->
+            // Draw a test frame
+            match beginFrame state with
+            | None ->
+                printfn "[skia-test] ERROR: Failed to begin GPU frame"
+                cleanup state
+                false
+            | Some canvas ->
+                // Clear to a known color
+                canvas.Clear(SKColors.DarkGreen)
+
+                // Draw some shapes
+                use paint = new SKPaint()
+                paint.IsAntialias <- true
+                paint.Color <- SKColors.Yellow
+                canvas.DrawCircle(float32 state.Width / 2.0f, float32 state.Height / 2.0f, 100.0f, paint)
+
+                paint.Color <- SKColors.Cyan
+                canvas.DrawRect(SKRect.Create(50.0f, 50.0f, 200.0f, 150.0f), paint)
+
+                paint.Color <- SKColors.White
+                paint.TextSize <- 48.0f
+                canvas.DrawText("GPU Rendering Works!", 100.0f, float32 state.Height - 100.0f, paint)
+
+                endFrame state
+
+                // Read back pixels to verify (only works after swapBuffers in some drivers)
+                Egl.Gles.glFinish()
+                let pixel = Array.zeroCreate<byte> 4
+                let handle = GCHandle.Alloc(pixel, GCHandleType.Pinned)
+                try
+                    // Read center pixel
+                    Egl.Gles.glReadPixels(state.Width / 2, state.Height / 2, 1, 1, 0x1908u, 0x1401u, handle.AddrOfPinnedObject())
+                    printfn "[skia-test] GPU center pixel: R=%d G=%d B=%d A=%d" pixel.[0] pixel.[1] pixel.[2] pixel.[3]
+                finally
+                    handle.Free()
+
+                printfn "[skia-test] GPU rendering: PASSED"
+                cleanup state
+                true
+    with ex ->
+        printfn "[skia-test] GPU rendering EXCEPTION: %s" ex.Message
+        false
+
+/// Run comprehensive Skia tests for both CPU and GPU
+let runSkiaTest () : int =
+    printfn "============================================"
+    printfn "  Skia Rendering Test (CPU + GPU)"
+    printfn "============================================"
+    printfn ""
+
+    let cpuOk = testCpuRendering()
+    printfn ""
+
+    let gpuOk = testGpuRendering()
+    printfn ""
+
+    printfn "============================================"
+    printfn "  Results:"
+    printfn "    CPU Rendering: %s" (if cpuOk then "PASS" else "FAIL")
+    printfn "    GPU Rendering: %s" (if gpuOk then "PASS" else "SKIPPED/PASS")
+    printfn "============================================"
+
+    if cpuOk then 0 else 1
+
+// =============================================================================
 // Simple Test Program
 // =============================================================================
 

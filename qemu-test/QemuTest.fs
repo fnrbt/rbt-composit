@@ -230,10 +230,24 @@ export EGL_PLATFORM=drm
 export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
 
 if [ -x /opt/composit/Composit ]; then
-    echo "Running graphics test..."
     cd /opt/composit
 
-    # Run the graphics test (not the full compositor)
+    # First run Skia rendering test (CPU + GPU)
+    echo "Running Skia rendering test..."
+    ./Composit --skia-test 2>&1
+    SKIA_EXIT=$?
+    echo ""
+    echo "Skia test exited with code: $SKIA_EXIT"
+
+    if [ $SKIA_EXIT -eq 0 ]; then
+        signal "skia_passed"
+    else
+        signal "skia_failed"
+    fi
+
+    # Then run full graphics test
+    echo ""
+    echo "Running graphics test..."
     ./Composit --graphics-test 2>&1
     EXIT_CODE=$?
 
