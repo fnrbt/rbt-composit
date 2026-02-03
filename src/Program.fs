@@ -1,0 +1,1124 @@
+/// Composit - F# Wayland Compositor
+/// A minimal compositor that can display real Wayland clients
+module Composit.Program
+
+open System
+open System.Buffers.Binary
+open System.Runtime.InteropServices
+open System.Runtime.CompilerServices
+open FSharp.NativeInterop
+open Composit.WlCore
+open Composit.EventLoop
+open Composit.Output
+open Composit.Backend
+open Composit.Display
+open Composit.DrmBackend
+open Composit.Compositor
+open Composit.Libinput
+
+#nowarn "9"
+
+// ============================================================================
+// Native I/O Helpers
+// ============================================================================
+
+module Native =
+    [<DllImport("libc")>]
+    extern int read(int fd, nativeint buf, unativeint count)
+
+    [<DllImport("libc")>]
+    extern int write(int fd, nativeint buf, unativeint count)
+
+    [<DllImport("libc")>]
+    extern nativeint memcpy(nativeint dest, nativeint src, unativeint n)
+
+    [<DllImport("libc")>]
+    extern int mincore(nativeint addr, unativeint length, byte[] vec)
+
+    [<DllImport("libc")>]
+    extern int close(int fd)
+
+    [<DllImport("libc")>]
+    extern int poll(nativeint fds, uint32 nfds, int timeout)
+
+    // CMSG helpers for receiving file descriptors
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type Iovec =
+        val mutable iov_base: nativeint
+        val mutable iov_len: unativeint
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type Msghdr =
+        val mutable msg_name: nativeint
+        val mutable msg_namelen: uint32
+        val mutable msg_iov: nativeint
+        val mutable msg_iovlen: unativeint
+        val mutable msg_control: nativeint
+        val mutable msg_controllen: unativeint
+        val mutable msg_flags: int
+
+    [<DllImport("libc", EntryPoint = "recvmsg")>]
+    extern int recvmsg(int fd, Msghdr& msg, int flags)
+
+    [<DllImport("libc", EntryPoint = "sendmsg")>]
+    extern int sendmsg(int fd, Msghdr& msg, int flags)
+
+    // Non-blocking flag
+    let MSG_DONTWAIT = 0x40
+
+// ============================================================================
+// Compositor Server
+// ============================================================================
+
+/// Grab mode for interactive window operations
+type GrabMode =
+    | NoGrab
+    | MoveGrab of toplevel: XdgToplevel * startX: float * startY: float * origX: int * origY: int
+    | ResizeGrab of toplevel: XdgToplevel * startX: float * startY: float * origW: int * origH: int * edges: uint32
+
+/// Drag and drop state
+type DragState =
+    | NoDrag
+    | Dragging of source: WlDataSource option * origin: WlSurface * icon: WlSurface option * serial: uint32 * enterSurface: WlSurface option
+
+type Server = {
+    Loop: IoUringEventLoop
+    WlDisplay: WlDisplay
+    mutable DrmBackend: DrmBackendState option
+    CompositorState: CompositorState
+    mutable Clients: (Client * int * EventLoop.EventSource option) list  // Client, fd, event source
+    mutable Running: bool
+    mutable FrameCount: uint64
+    mutable UseDrm: bool
+    mutable LibinputCtx: LibinputContext option
+    /// Pointer position (accumulated from relative motion)
+    mutable PointerX: float
+    mutable PointerY: float
+    /// Screen dimensions for pointer clamping
+    mutable ScreenWidth: int
+    mutable ScreenHeight: int
+    /// Headless framebuffer for software rendering
+    mutable HeadlessFramebuffer: byte[] option
+    /// Current grab mode for interactive move/resize
+    mutable Grab: GrabMode
+    /// Drag and drop state
+    mutable Drag: DragState
+    /// Keyboard repeat state
+    mutable RepeatKeycode: uint32 option
+    mutable RepeatNextTime: int64  // Unix milliseconds for next repeat
+    mutable RepeatInDelay: bool    // True if in initial delay, false if in repeat rate
+    /// Modifier key state (for keybindings)
+    mutable SuperPressed: bool
+}
+
+/// Read message from client with possible file descriptors
+let readClientMessage (fd: int) : (byte[] * int * int[]) option =
+    // Buffer for message data
+    let buf = Array.zeroCreate<byte> 4096
+    let controlBuf = Array.zeroCreate<byte> 64
+
+    use bufPin = fixed buf
+    use controlPin = fixed controlBuf
+
+    let mutable iov = Native.Iovec()
+    iov.iov_base <- NativePtr.toNativeInt bufPin
+    iov.iov_len <- unativeint buf.Length
+
+    use iovPin = fixed &iov
+
+    let mutable msg = Native.Msghdr()
+    msg.msg_iov <- NativePtr.toNativeInt iovPin
+    msg.msg_iovlen <- 1un
+    msg.msg_control <- NativePtr.toNativeInt controlPin
+    msg.msg_controllen <- unativeint controlBuf.Length
+
+    let n = Native.recvmsg(fd, &msg, Native.MSG_DONTWAIT)
+    if n <= 0 then
+        // n = 0 means disconnected, n < 0 means error (including EAGAIN/EWOULDBLOCK for no data)
+        // Return None only for disconnect (n = 0)
+        if n = 0 then None else Some (buf, 0, [||])  // Empty read for EAGAIN
+    else
+        // Check for file descriptor in control message
+        // Multiple fds may be packed in the control buffer
+        let recvFds =
+            if msg.msg_controllen > 0un then
+                // CMSG header: len (8 bytes), level (4), type (4), then data
+                // For SCM_RIGHTS, data is one or more fds (4 bytes each)
+                let cmsgLen = int (NativePtr.read (NativePtr.ofNativeInt<unativeint> msg.msg_control))
+                if cmsgLen >= 20 then  // Header (16) + at least one fd (4)
+                    let dataLen = cmsgLen - 16  // Number of bytes of fd data
+                    let numFds = dataLen / 4
+                    [|
+                        for i in 0 .. numFds - 1 do
+                            let fdPtr = msg.msg_control + nativeint (16 + i * 4)
+                            NativePtr.read (NativePtr.ofNativeInt<int> fdPtr)
+                    |]
+                else [||]
+            else [||]
+
+        Some (buf, n, recvFds)
+
+/// Send data to client
+let sendToClient (fd: int) (data: byte[]) (len: int) =
+    use pin = fixed data
+    Native.write(fd, NativePtr.toNativeInt pin, unativeint len) |> ignore
+
+/// Send data to client with a file descriptor via SCM_RIGHTS
+let sendToClientWithFd (clientFd: int) (data: byte[]) (len: int) (sendFd: int) =
+    use dataPin = fixed data
+
+    let mutable iov = Native.Iovec()
+    iov.iov_base <- NativePtr.toNativeInt dataPin
+    iov.iov_len <- unativeint len
+
+    use iovPin = fixed &iov
+
+    // Control message buffer: cmsghdr (16 bytes on 64-bit) + fd (4 bytes)
+    // cmsghdr: cmsg_len (8 bytes), cmsg_level (4), cmsg_type (4)
+    let controlBuf = Array.zeroCreate<byte> 24
+    use controlPin = fixed controlBuf
+
+    // Write cmsg_len = 20 (header size 16 + data size 4)
+    BinaryPrimitives.WriteUInt64LittleEndian(Span(controlBuf, 0, 8), 20UL)
+    // Write cmsg_level = SOL_SOCKET = 1
+    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 8, 4), 1)
+    // Write cmsg_type = SCM_RIGHTS = 1
+    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 12, 4), 1)
+    // Write the fd
+    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 16, 4), sendFd)
+
+    let mutable msg = Native.Msghdr()
+    msg.msg_iov <- NativePtr.toNativeInt iovPin
+    msg.msg_iovlen <- 1un
+    msg.msg_control <- NativePtr.toNativeInt controlPin
+    msg.msg_controllen <- 24un
+
+    Native.sendmsg(clientFd, &msg, 0) |> ignore
+
+/// Save framebuffer as PPM (easily converted to PNG)
+let saveFramebufferAsPpm (path: string) (fb: byte[]) (width: int) (height: int) =
+    use file = System.IO.File.Create(path)
+    use writer = new System.IO.StreamWriter(file)
+    writer.WriteLine($"P6")
+    writer.WriteLine($"{width} {height}")
+    writer.WriteLine("255")
+    writer.Flush()
+
+    // Convert BGRA to RGB
+    let rgb = Array.zeroCreate<byte> (width * height * 3)
+    for y in 0..height-1 do
+        for x in 0..width-1 do
+            let srcOff = (y * width + x) * 4
+            let dstOff = (y * width + x) * 3
+            rgb.[dstOff] <- fb.[srcOff + 2]      // R (from BGRA position 2)
+            rgb.[dstOff + 1] <- fb.[srcOff + 1]  // G
+            rgb.[dstOff + 2] <- fb.[srcOff]      // B
+    file.Write(rgb, 0, rgb.Length)
+    printfn "[screenshot] Saved %s (%dx%d)" path width height
+
+/// Helper to draw a surface buffer at a given position
+let inline drawSurfaceBuffer (fbPixels: Span<uint32>) (width: int) (height: int) (buffer: WlBuffer) (dstX: int) (dstY: int) =
+    if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
+        let bufferSize = buffer.Height * buffer.Stride
+        if bufferSize > 0 && bufferSize < 100_000_000 then
+            let srcSpan = Span<byte>(buffer.Data.ToPointer(), bufferSize)
+            for y in 0..buffer.Height-1 do
+                let dstRowY = dstY + y
+                if dstRowY >= 0 && dstRowY < height then
+                    let srcRow = srcSpan.Slice(y * buffer.Stride, buffer.Width * 4)
+                    let srcPixels = MemoryMarshal.Cast<byte, uint32>(srcRow)
+                    for x in 0..buffer.Width-1 do
+                        let dstColX = dstX + x
+                        if dstColX >= 0 && dstColX < width then
+                            let pixel = srcPixels.[x]
+                            // Simple alpha blending (if alpha < 255, blend)
+                            let alpha = int ((pixel >>> 24) &&& 0xffu)
+                            if alpha = 255 then
+                                fbPixels.[dstRowY * width + dstColX] <- pixel
+                            elif alpha > 0 then
+                                let dst = fbPixels.[dstRowY * width + dstColX]
+                                let srcR = int ((pixel >>> 16) &&& 0xffu)
+                                let srcG = int ((pixel >>> 8) &&& 0xffu)
+                                let srcB = int (pixel &&& 0xffu)
+                                let dstR = int ((dst >>> 16) &&& 0xffu)
+                                let dstG = int ((dst >>> 8) &&& 0xffu)
+                                let dstB = int (dst &&& 0xffu)
+                                let outR = (srcR * alpha + dstR * (255 - alpha)) / 255
+                                let outG = (srcG * alpha + dstG * (255 - alpha)) / 255
+                                let outB = (srcB * alpha + dstB * (255 - alpha)) / 255
+                                fbPixels.[dstRowY * width + dstColX] <- 0xff000000u ||| (uint32 outR <<< 16) ||| (uint32 outG <<< 8) ||| uint32 outB
+
+/// Calculate layer surface position based on anchor and margins
+let calculateLayerSurfacePosition (ls: WlLayerSurface) (screenW: int) (screenH: int) =
+    let anchor = ls.Anchor
+    let mutable x = 0
+    let mutable y = 0
+
+    // Horizontal positioning
+    if anchor &&& LayerShellAnchor.Left <> 0u && anchor &&& LayerShellAnchor.Right <> 0u then
+        // Anchored both left and right - stretch
+        x <- ls.MarginLeft
+    elif anchor &&& LayerShellAnchor.Left <> 0u then
+        x <- ls.MarginLeft
+    elif anchor &&& LayerShellAnchor.Right <> 0u then
+        x <- screenW - ls.Width - ls.MarginRight
+    else
+        // Centered horizontally
+        x <- (screenW - ls.Width) / 2
+
+    // Vertical positioning
+    if anchor &&& LayerShellAnchor.Top <> 0u && anchor &&& LayerShellAnchor.Bottom <> 0u then
+        // Anchored both top and bottom - stretch
+        y <- ls.MarginTop
+    elif anchor &&& LayerShellAnchor.Top <> 0u then
+        y <- ls.MarginTop
+    elif anchor &&& LayerShellAnchor.Bottom <> 0u then
+        y <- screenH - ls.Height - ls.MarginBottom
+    else
+        // Centered vertically
+        y <- (screenH - ls.Height) / 2
+
+    (x, y)
+
+/// Draw layer surfaces for a specific layer
+let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (server: Server) (layer: uint32) =
+    for ls in server.CompositorState.LayerSurfaces do
+        if ls.Layer = layer && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            match ls.Surface.Current.Buffer with
+            | Some buffer -> drawSurfaceBuffer fbPixels width height buffer x y
+            | None -> ()
+
+/// Render to headless framebuffer using Span for zero-copy access
+let renderToHeadlessBuffer (server: Server) =
+    match server.HeadlessFramebuffer with
+    | Some fb ->
+        let width = server.ScreenWidth
+        let height = server.ScreenHeight
+        let fbSpan = Span<byte>(fb)
+
+        // Clear to dark blue (BGRA: 0x2e, 0x1a, 0x1a, 0xff)
+        let clearColor = 0xff1a1a2eu  // ARGB as uint32
+        let fbPixels = MemoryMarshal.Cast<byte, uint32>(fbSpan)
+        fbPixels.Fill(clearColor)
+
+        // Layer shell z-order: background → bottom → toplevels → popups → top → overlay → cursor
+
+        // Draw background layer
+        drawLayerSurfaces fbPixels width height server LayerShellLayer.Background
+
+        // Draw bottom layer
+        drawLayerSurfaces fbPixels width height server LayerShellLayer.Bottom
+
+        // Draw each mapped toplevel surface (reverse to draw back-to-front, newest on top)
+        for toplevel in List.rev server.CompositorState.Toplevels do
+            let surface = toplevel.XdgSurface.Surface
+            if surface.Mapped then
+                // Draw main surface
+                match surface.Current.Buffer with
+                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer toplevel.X toplevel.Y
+                | None -> ()
+
+                // Draw subsurfaces relative to this surface
+                for subsurface in server.CompositorState.Subsurfaces do
+                    if subsurface.Parent.Id = surface.Id then
+                        match subsurface.Surface.Current.Buffer with
+                        | Some buffer ->
+                            let subX = toplevel.X + subsurface.X
+                            let subY = toplevel.Y + subsurface.Y
+                            drawSurfaceBuffer fbPixels width height buffer subX subY
+                        | None -> ()
+
+        // Draw popups on top of their parents
+        for popup in List.rev server.CompositorState.Popups do
+            let surface = popup.XdgSurface.Surface
+            if surface.Mapped then
+                match surface.Current.Buffer with
+                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer popup.X popup.Y
+                | None -> ()
+
+        // Draw top layer
+        drawLayerSurfaces fbPixels width height server LayerShellLayer.Top
+
+        // Draw overlay layer
+        drawLayerSurfaces fbPixels width height server LayerShellLayer.Overlay
+
+        // Draw drag icon if dragging
+        match server.Drag with
+        | Dragging(_, _, Some iconSurface, _, _) when iconSurface.Current.Buffer.IsSome ->
+            let buffer = iconSurface.Current.Buffer.Value
+            let iconX = int server.PointerX
+            let iconY = int server.PointerY
+            drawSurfaceBuffer fbPixels width height buffer iconX iconY
+        | _ -> ()
+
+        // Draw cursor on top (use client-set cursor if available)
+        match server.CompositorState.Cursor.Surface with
+        | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
+            let buffer = cursorSurface.Current.Buffer.Value
+            let cursorX = int server.PointerX - server.CompositorState.Cursor.HotspotX
+            let cursorY = int server.PointerY - server.CompositorState.Cursor.HotspotY
+            drawSurfaceBuffer fbPixels width height buffer cursorX cursorY
+        | _ ->
+            // Draw default cursor (small white square) if no cursor surface
+            let cx = int server.PointerX
+            let cy = int server.PointerY
+            for dy in 0..7 do
+                for dx in 0..7 do
+                    let px = cx + dx
+                    let py = cy + dy
+                    if px >= 0 && px < width && py >= 0 && py < height then
+                        fbPixels.[py * width + px] <- 0xffffffffu  // White
+    | None -> ()
+
+/// Composite surfaces to framebuffer
+let compositeSurfaces (server: Server) (fb: nativeint) (fbStride: int) (fbWidth: int) (fbHeight: int) =
+    // Clear to dark blue
+    for y in 0..fbHeight-1 do
+        let rowPtr = fb + nativeint (y * fbStride)
+        for x in 0..fbWidth-1 do
+            NativePtr.set (NativePtr.ofNativeInt<uint32> rowPtr) x 0xFF1a1a2eu
+
+    // Draw each mapped surface (reverse to draw back-to-front, newest on top)
+    for toplevel in List.rev server.CompositorState.Toplevels do
+        let surface = toplevel.XdgSurface.Surface
+        if surface.Mapped then
+            match surface.Current.Buffer with
+            | Some buffer ->
+                // Copy buffer to framebuffer
+                let srcPtr = buffer.Data
+                let dstX = toplevel.X
+                let dstY = toplevel.Y
+
+                for y in 0..buffer.Height-1 do
+                    let dstRowY = dstY + y
+                    if dstRowY >= 0 && dstRowY < fbHeight then
+                        let srcRow = srcPtr + nativeint (y * buffer.Stride)
+                        let dstRow = fb + nativeint (dstRowY * fbStride)
+
+                        for x in 0..buffer.Width-1 do
+                            let dstColX = dstX + x
+                            if dstColX >= 0 && dstColX < fbWidth then
+                                let pixel = NativePtr.get (NativePtr.ofNativeInt<uint32> srcRow) x
+                                NativePtr.set (NativePtr.ofNativeInt<uint32> dstRow) dstColX pixel
+            | None -> ()
+
+/// Auto-focus first mapped surface if nothing is focused
+let updateFocus (server: Server) =
+    if server.CompositorState.FocusedSurface.IsNone then
+        // Find first mapped surface and focus it
+        match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Mapped) with
+        | Some toplevel ->
+            let surface = toplevel.XdgSurface.Surface
+            server.CompositorState.FocusedSurface <- Some surface
+            printfn "[focus] Auto-focused surface %d" surface.Id
+
+            // Send keyboard enter and selection offer
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                sendKeyboardEnter client server.CompositorState surface
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                // Send current clipboard selection if any
+                sendSelectionOffer client server.CompositorState
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | None -> ()
+
+/// Main render loop iteration
+let renderFrame (server: Server) =
+    server.FrameCount <- server.FrameCount + 1UL
+
+    // Check for surfaces that need focus
+    updateFocus server
+
+    match server.DrmBackend with
+    | Some drm ->
+        // Render to DRM framebuffer
+        for output in drm.Outputs do
+            match output.CurrentBo with
+            | Some bo ->
+                match Gbm.GbmBo.map bo 0 0 output.Mode.HDisplay output.Mode.VDisplay (int Gbm.GbmTransfer.Write) with
+                | Some (ptr, stride, mapData) ->
+                    compositeSurfaces server ptr stride output.Mode.HDisplay output.Mode.VDisplay
+                    Gbm.GbmBo.unmap bo mapData
+
+                    // Send frame callbacks
+                    let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                    for (client, _, _) in server.Clients do
+                        sendFrameCallbacks client server.CompositorState time
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+            | None -> ()
+
+        // Log occasionally
+        if server.FrameCount % 60UL = 0UL then
+            printfn "[compositor] Frame %d, %d surfaces" server.FrameCount server.CompositorState.Surfaces.Length
+
+    | None ->
+        // Headless mode - render to software buffer
+        renderToHeadlessBuffer server
+
+        // Send frame callbacks
+        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+        for (client, _, _) in server.Clients do
+            sendFrameCallbacks client server.CompositorState time
+            if client.SendOffset > 0 then
+                sendToClient client.Fd client.SendBuffer client.SendOffset
+
+        // Log occasionally
+        if server.FrameCount % 60UL = 0UL then
+            printfn "[compositor] Frame %d (headless), %d surfaces" server.FrameCount server.CompositorState.Surfaces.Length
+
+/// Process messages from a client (callback version for event loop)
+let processClientData (server: Server) (client: Client) =
+    match readClientMessage client.Fd with
+    | None ->
+        printfn "[server] Client %d disconnected" client.Fd
+        false
+    | Some (buf, len, _) when len = 0 ->
+        // No data available (EAGAIN) - this shouldn't happen with event loop, but handle it
+        true
+    | Some (buf, len, fds) ->
+        // Add received fds to client's queue
+        for fd in fds do
+            client.ReceivedFds.Enqueue(fd)
+
+        // Parse messages
+        let mutable off = 0
+        while off + 8 <= len do
+            let objectId = BitConverter.ToUInt32(buf, off)
+            let sizeOp = BitConverter.ToUInt32(buf, off + 4)
+            let size = int (sizeOp >>> 16)
+            let opcode = uint16 (sizeOp &&& 0xFFFFu)
+
+            if off + size <= len then
+                // Reset send buffer
+                client.SendOffset <- 0
+
+                // Dispatch message (fd is now obtained from client.ReceivedFds queue inside dispatch)
+                dispatchMessage client server.CompositorState objectId opcode buf (off + 8) None
+
+                // Send response if any
+                if client.SendOffset > 0 then
+                    if client.FdsToSend.Count > 0 then
+                        let sendFd = client.FdsToSend.Dequeue()
+                        sendToClientWithFd client.Fd client.SendBuffer client.SendOffset sendFd
+                    else
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+
+            off <- off + size
+        true
+
+/// Handle libinput events
+let handleInputEvent (server: Server) (evt: InputEvent) =
+    match evt with
+    | DeviceAdded(name, hasKb, hasPtr) ->
+        printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
+
+    | DeviceRemoved name ->
+        printfn "[input] Device removed: %s" name
+
+    | KeyboardKey evt ->
+        let pressed = (evt.State = KeyState.Pressed)
+        printfn "[input] Key %d %s" evt.Keycode (if pressed then "pressed" else "released")
+
+        // Track Super key state (KEY_LEFTMETA = 125, KEY_RIGHTMETA = 126)
+        if evt.Keycode = 125u || evt.Keycode = 126u then
+            server.SuperPressed <- pressed
+
+        // Handle compositor keybindings (Super+Q = close window)
+        // KEY_Q = 16
+        let mutable consumedByCompositor = false
+        if pressed && server.SuperPressed && evt.Keycode = 16u then
+            // Close focused window
+            match server.CompositorState.FocusedSurface with
+            | Some surface ->
+                match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
+                    tl.XdgSurface.Surface.Id = surface.Id) with
+                | Some toplevel ->
+                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    | Some client ->
+                        sendToplevelClose client toplevel
+                        if client.SendOffset > 0 then
+                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        printfn "[keybind] Super+Q: Requesting close for '%s'" toplevel.Title
+                        consumedByCompositor <- true
+                    | None -> ()
+                | None -> ()
+            | None -> ()
+
+        // Handle keyboard repeat setup (only for non-consumed keys)
+        if not consumedByCompositor && pressed then
+            // Start repeat timer: delay=600ms, then rate=25Hz (40ms)
+            let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            server.RepeatKeycode <- Some evt.Keycode
+            server.RepeatNextTime <- now + 600L  // Initial delay
+            server.RepeatInDelay <- true
+        else
+            // On release, cancel repeat if it matches the key
+            match server.RepeatKeycode with
+            | Some keycode when keycode = evt.Keycode ->
+                server.RepeatKeycode <- None
+            | _ -> ()
+
+        // Send to focused surface's client (unless consumed by compositor)
+        if not consumedByCompositor then
+            match server.CompositorState.FocusedSurface with
+            | Some surface ->
+                match findClientForSurface server.CompositorState.Clients surface.Id with
+                | Some client ->
+                    sendKeyboardKey client server.CompositorState evt.TimeMs evt.Keycode pressed
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+            | None -> ()
+
+    | PointerMotion evt ->
+        // Check for pointer lock
+        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+
+        // Update pointer position (with clamping) unless locked
+        if not isLocked then
+            server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
+            server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
+
+        // Handle active grab (move/resize)
+        match server.Grab with
+        | MoveGrab(toplevel, startX, startY, origX, origY) ->
+            // Update toplevel position based on pointer delta
+            toplevel.X <- origX + int (server.PointerX - startX)
+            toplevel.Y <- origY + int (server.PointerY - startY)
+        | ResizeGrab(toplevel, startX, startY, origW, origH, edges) ->
+            // Calculate new size based on pointer delta and edges
+            // Edges: 1=top, 2=bottom, 4=left, 8=right (can be combined)
+            let dx = int (server.PointerX - startX)
+            let dy = int (server.PointerY - startY)
+
+            let mutable newW = origW
+            let mutable newH = origH
+            let mutable newX = toplevel.X
+            let mutable newY = toplevel.Y
+
+            // Right edge
+            if edges &&& 8u <> 0u then
+                newW <- max 1 (origW + dx)
+            // Left edge
+            if edges &&& 4u <> 0u then
+                newW <- max 1 (origW - dx)
+                newX <- toplevel.X + dx
+            // Bottom edge
+            if edges &&& 2u <> 0u then
+                newH <- max 1 (origH + dy)
+            // Top edge
+            if edges &&& 1u <> 0u then
+                newH <- max 1 (origH - dy)
+                newY <- toplevel.Y + dy
+
+            // Apply min/max constraints
+            if toplevel.MinWidth > 0 then newW <- max toplevel.MinWidth newW
+            if toplevel.MinHeight > 0 then newH <- max toplevel.MinHeight newH
+            if toplevel.MaxWidth > 0 then newW <- min toplevel.MaxWidth newW
+            if toplevel.MaxHeight > 0 then newH <- min toplevel.MaxHeight newH
+
+            toplevel.Width <- newW
+            toplevel.Height <- newH
+            if edges &&& 4u <> 0u then toplevel.X <- newX
+            if edges &&& 1u <> 0u then toplevel.Y <- newY
+
+            // Send configure to notify client of new size
+            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+            | Some client ->
+                let serial = CompositorState.nextSerial server.CompositorState
+                toplevel.XdgSurface.ConfigureSerial <- serial
+                let statesArray = toplevel.States |> Set.toArray
+                let mutable off = 0
+                off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id newW newH statesArray
+                off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
+                client.SendOffset <- off
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | NoGrab -> ()
+
+        // Send relative pointer motion to all registered relative pointers
+        let timestampUs = uint64 evt.TimeMs * 1000UL
+        let timestampHi = uint32 (timestampUs >>> 32)
+        let timestampLo = uint32 timestampUs
+        let dxFixed = int (evt.Dx * 256.0)
+        let dyFixed = int (evt.Dy * 256.0)
+
+        for relPtr in server.CompositorState.RelativePointers do
+            // Find the client that owns this relative pointer
+            for client in server.CompositorState.Clients do
+                if client.Objects.ContainsKey(relPtr.Id) then
+                    let off = Events.relativePointerRelativeMotion client.SendBuffer 0 relPtr.Id timestampHi timestampLo dxFixed dyFixed dxFixed dyFixed
+                    client.SendOffset <- off
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+
+        // If locked, don't send regular motion events
+        if isLocked then ()
+        else
+            // Find surface under cursor (simple hit test - just pick topmost for now)
+            let surfaceUnderCursor =
+                server.CompositorState.Toplevels
+                |> List.tryFind (fun tl ->
+                    let x = int server.PointerX
+                    let y = int server.PointerY
+                    x >= tl.X && x < tl.X + tl.Width &&
+                    y >= tl.Y && y < tl.Y + tl.Height)
+                |> Option.map (fun tl -> tl.XdgSurface.Surface)
+
+            // Handle pointer enter/leave events
+            let previousSurface = server.CompositorState.PointerFocusedSurface
+            let surfaceChanged =
+                match previousSurface, surfaceUnderCursor with
+                | None, None -> false
+                | Some prev, Some curr -> prev.Id <> curr.Id
+                | _ -> true
+
+            if surfaceChanged then
+                // Send leave event to old surface
+                match previousSurface with
+                | Some oldSurface ->
+                    match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                    | Some oldClient ->
+                        sendPointerLeave oldClient server.CompositorState oldSurface
+                        sendPointerFrame oldClient
+                        if oldClient.SendOffset > 0 then
+                            sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                    | None -> ()
+                | None -> ()
+
+                // Send enter event to new surface
+                match surfaceUnderCursor with
+                | Some newSurface ->
+                    match findClientForSurface server.CompositorState.Clients newSurface.Id with
+                    | Some newClient ->
+                        let toplevel = server.CompositorState.Toplevels |> List.find (fun tl -> tl.XdgSurface.Surface.Id = newSurface.Id)
+                        let relX = int server.PointerX - toplevel.X
+                        let relY = int server.PointerY - toplevel.Y
+                        sendPointerEnter newClient server.CompositorState newSurface relX relY
+                        sendPointerFrame newClient
+                        if newClient.SendOffset > 0 then
+                            sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                    | None -> ()
+                | None -> ()
+
+                // Update pointer focus
+                server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
+
+            // Send motion event to current surface
+            match surfaceUnderCursor with
+            | Some surface ->
+                match findClientForSurface server.CompositorState.Clients surface.Id with
+                | Some client ->
+                    // Calculate position relative to surface
+                    let toplevel = server.CompositorState.Toplevels |> List.find (fun tl -> tl.XdgSurface.Surface.Id = surface.Id)
+                    let relX = int server.PointerX - toplevel.X
+                    let relY = int server.PointerY - toplevel.Y
+
+                    sendPointerMotion client evt.TimeMs relX relY
+                    sendPointerFrame client
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+            | None -> ()
+
+    | PointerButton evt ->
+        let pressed = (evt.State = ButtonState.Pressed)
+        printfn "[input] Button %d %s at (%.0f, %.0f)" evt.Button (if pressed then "pressed" else "released") server.PointerX server.PointerY
+
+        // Release grab on button release (left button = 0x110 = BTN_LEFT)
+        if not pressed && evt.Button = 0x110u then
+            match server.Grab with
+            | MoveGrab(toplevel, _, _, _, _) ->
+                printfn "[grab] Ended move grab for toplevel %d" toplevel.Id
+                server.Grab <- NoGrab
+            | ResizeGrab(toplevel, _, _, _, _, _) ->
+                printfn "[grab] Ended resize grab for toplevel %d" toplevel.Id
+                server.Grab <- NoGrab
+            | NoGrab -> ()
+
+        // Find surface under cursor
+        let surfaceUnderCursor =
+            server.CompositorState.Toplevels
+            |> List.tryFind (fun tl ->
+                let x = int server.PointerX
+                let y = int server.PointerY
+                x >= tl.X && x < tl.X + tl.Width &&
+                y >= tl.Y && y < tl.Y + tl.Height)
+            |> Option.map (fun tl -> tl.XdgSurface.Surface)
+
+        match surfaceUnderCursor with
+        | Some surface ->
+            // Click focuses the surface
+            if pressed && server.CompositorState.FocusedSurface <> Some surface then
+                // Send leave to old focused surface
+                match server.CompositorState.FocusedSurface with
+                | Some oldSurface ->
+                    match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                    | Some oldClient ->
+                        sendKeyboardLeave oldClient server.CompositorState oldSurface
+                        if oldClient.SendOffset > 0 then
+                            sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                    | None -> ()
+                | None -> ()
+
+                // Set new focus and send enter
+                server.CompositorState.FocusedSurface <- Some surface
+                match findClientForSurface server.CompositorState.Clients surface.Id with
+                | Some client ->
+                    sendKeyboardEnter client server.CompositorState surface
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    // Send current clipboard selection
+                    sendSelectionOffer client server.CompositorState
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    // Send primary selection
+                    sendPrimarySelectionOffer client server.CompositorState
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+                printfn "[input] Focus changed to surface %d" surface.Id
+
+            // Raise window on click (move to front of Toplevels list)
+            if pressed then
+                match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
+                    tl.XdgSurface.Surface.Id = surface.Id) with
+                | Some toplevel ->
+                    server.CompositorState.Toplevels <-
+                        toplevel :: (server.CompositorState.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
+                | None -> ()
+
+            // Send button event
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
+                sendPointerFrame client
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | None -> ()
+
+    | PointerScroll evt ->
+        // Find surface under cursor for scroll events
+        match server.CompositorState.PointerFocusedSurface with
+        | Some surface ->
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                // Send axis events for each axis that has data
+                // Convert scroll value to fixed 24.8 format (multiply by 256)
+                // Wayland expects values in surface-local pixels
+                match evt.Vertical with
+                | Some v ->
+                    let fixedValue = int (v * 256.0 * 10.0)  // Scale up for better precision
+                    sendPointerAxis client evt.TimeMs 0u fixedValue  // 0 = vertical
+                | None -> ()
+
+                match evt.Horizontal with
+                | Some h ->
+                    let fixedValue = int (h * 256.0 * 10.0)
+                    sendPointerAxis client evt.TimeMs 1u fixedValue  // 1 = horizontal
+                | None -> ()
+
+                sendPointerFrame client
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | None -> ()
+
+/// Handle new client connection
+let handleNewClient (server: Server) (clientFd: int) =
+    printfn "[server] New client connected: fd=%d" clientFd
+    let client = createClient clientFd
+
+    // Add client fd to event loop for monitoring
+    let eventSource = server.Loop.AddFd(clientFd, EventLoop.PollFlags.In, fun (fd, flags, _) ->
+        if flags.HasFlag(EventLoop.PollFlags.Hup) || flags.HasFlag(EventLoop.PollFlags.Err) then
+            printfn "[server] Client %d error/hangup" fd
+            // Mark client for removal
+            server.Clients <- server.Clients |> List.filter (fun (c, f, _) -> f <> fd)
+            Native.close(fd) |> ignore
+        else if flags.HasFlag(EventLoop.PollFlags.In) then
+            if not (processClientData server client) then
+                // Client disconnected
+                server.Clients <- server.Clients |> List.filter (fun (c, f, _) -> f <> fd)
+                Native.close(fd) |> ignore
+    )
+
+    server.Clients <- (client, clientFd, Some eventSource) :: server.Clients
+    server.CompositorState.Clients <- client :: server.CompositorState.Clients
+
+/// Main entry point
+[<EntryPoint>]
+let main argv =
+    printfn "==================================="
+    printfn "  Composit - F# Wayland Compositor"
+    printfn "==================================="
+    printfn ""
+
+    // Check for graphics test mode (standalone, no compositor)
+    if argv |> Array.contains "--graphics-test" then
+        printfn "Running graphics test..."
+        Composit.Graphics.runTest()
+        0
+    // Check for QEMU test mode
+    elif argv |> Array.contains "--qemu-test" then
+        printfn "Running QEMU EGL/GLES test..."
+        let useEgl = argv |> Array.contains "--egl"
+        let compositorPath =
+            argv |> Array.tryFindIndex ((=) "--compositor")
+            |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+            |> Option.orElseWith (fun () ->
+                // Auto-detect publish directory - prefer musl build for Alpine VM
+                let muslDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish-musl")
+                let glibcDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish")
+                if System.IO.Directory.Exists(muslDir) &&
+                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Composit")) then
+                    printfn "Auto-detected musl publish directory: %s" muslDir
+                    Some muslDir
+                elif System.IO.Directory.Exists(glibcDir) &&
+                     System.IO.File.Exists(System.IO.Path.Combine(glibcDir, "Composit")) then
+                    printfn "Warning: Using glibc build - may not work on Alpine. Run 'dotnet publish -r linux-musl-x64 --self-contained -o publish-musl' for better compatibility."
+                    Some glibcDir
+                else
+                    printfn "Warning: No publish directory found. Run 'dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
+                    None)
+        Composit.QemuTest.Runner.runTest compositorPath useEgl
+        0
+    else
+
+    // Check for flags
+    let headless = argv |> Array.contains "--headless"
+    let screenshotPath =
+        argv |> Array.tryFindIndex ((=) "--screenshot")
+        |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+    let screenshotFrame =
+        argv |> Array.tryFindIndex ((=) "--screenshot-frame")
+        |> Option.bind (fun i -> if i + 1 < argv.Length then Some (uint64 argv.[i + 1]) else None)
+        |> Option.defaultValue 120UL  // Default: save after 2 seconds at 60fps
+
+    try
+        // Create event loop
+        printfn "[init] Creating io_uring event loop..."
+        use loop = new IoUringEventLoop(256u)
+
+        // Create Wayland display
+        printfn "[init] Creating Wayland display..."
+        use wlDisplay = new WlDisplay(loop)
+        let socketName = wlDisplay.AddSocketAuto()
+        printfn "[init] Listening on WAYLAND_DISPLAY=%s" socketName
+
+        // Try to create DRM backend
+        let drmBackend =
+            if headless then
+                printfn "[init] Headless mode requested"
+                None
+            else
+                printfn "[init] Trying DRM backend..."
+                match DrmBackend.tryCreate() with
+                | Some drm ->
+                    printfn "[init] DRM backend initialized"
+                    for output in drm.Outputs do
+                        printfn "[init] Output: %dx%d" output.Mode.HDisplay output.Mode.VDisplay
+                    Some drm
+                | None ->
+                    printfn "[init] DRM backend failed, falling back to headless"
+                    None
+
+        // Try to create libinput context for input devices
+        printfn "[init] Trying libinput..."
+        let libinputCtx =
+            if headless then
+                printfn "[init] Skipping libinput in headless mode"
+                None
+            else
+                match LibinputContext.CreateUdev("seat0") with
+                | Some ctx ->
+                    printfn "[init] Libinput initialized (fd=%d)" ctx.Fd
+                    Some ctx
+                | None ->
+                    printfn "[init] Libinput failed (may need root/input group)"
+                    None
+
+        // Get screen dimensions
+        let screenW, screenH =
+            match drmBackend with
+            | Some drm when drm.Outputs.Length > 0 ->
+                drm.Outputs.[0].Mode.HDisplay, drm.Outputs.[0].Mode.VDisplay
+            | _ -> 1920, 1080
+
+        // Allocate headless framebuffer if not using DRM
+        let headlessFb =
+            if drmBackend.IsNone then
+                printfn "[init] Allocating headless framebuffer (%dx%d)" screenW screenH
+                Some (Array.zeroCreate<byte> (screenW * screenH * 4))
+            else
+                None
+
+        // Server state
+        let compState = CompositorState.create()
+        compState.ScreenWidth <- screenW
+        compState.ScreenHeight <- screenH
+        let server = {
+            Loop = loop
+            WlDisplay = wlDisplay
+            DrmBackend = drmBackend
+            CompositorState = compState
+            Clients = []
+            Running = true
+            FrameCount = 0UL
+            UseDrm = drmBackend.IsSome
+            LibinputCtx = libinputCtx
+            PointerX = float screenW / 2.0
+            PointerY = float screenH / 2.0
+            ScreenWidth = screenW
+            ScreenHeight = screenH
+            HeadlessFramebuffer = headlessFb
+            Grab = NoGrab
+            Drag = NoDrag
+            RepeatKeycode = None
+            RepeatNextTime = 0L
+            RepeatInDelay = true
+            SuperPressed = false
+        }
+
+        // Set environment
+        Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
+
+        printfn ""
+        printfn "[compositor] Running!"
+        printfn "[compositor] WAYLAND_DISPLAY=%s" socketName
+        if server.UseDrm then
+            printfn "[compositor] Mode: DRM (real display)"
+        else
+            printfn "[compositor] Mode: Headless"
+        printfn "[compositor] Press Ctrl+C to exit"
+        printfn ""
+        printfn "To test, run in another terminal:"
+        printfn "  WAYLAND_DISPLAY=%s weston-simple-shm" socketName
+        printfn ""
+
+        // Ctrl+C handler
+        Console.CancelKeyPress.Add(fun args ->
+            printfn ""
+            printfn "[compositor] Shutting down..."
+            args.Cancel <- true
+            server.Running <- false
+        )
+
+        // Listen for client connections
+        wlDisplay.AddClientConnectedHandler(fun fd ->
+            handleNewClient server fd
+        )
+
+        // Add libinput to event loop
+        match server.LibinputCtx with
+        | Some ctx ->
+            server.Loop.AddFd(ctx.Fd, EventLoop.PollFlags.In, fun (fd, flags, _) ->
+                if flags.HasFlag(EventLoop.PollFlags.In) then
+                    ctx.ProcessEvents(handleInputEvent server)
+            ) |> ignore
+            printfn "[init] Libinput added to event loop"
+        | None -> ()
+
+        // Start accepting connections
+        wlDisplay.Start()
+
+        // Main loop
+        let frameTime = 1000 / 60  // 60 fps target
+        let mutable screenshotSaved = false
+        while server.Running do
+            // Poll for events - this handles client connections and data via io_uring callbacks
+            loop.Dispatch(frameTime) |> ignore
+
+            // Process display events (new clients)
+            wlDisplay.FlushClients()
+
+            // Process keyboard repeat
+            match server.RepeatKeycode with
+            | Some keycode ->
+                let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                if now >= server.RepeatNextTime then
+                    // Send repeat key event
+                    let time = uint32 (now &&& 0xFFFFFFFFL)
+                    match server.CompositorState.FocusedSurface with
+                    | Some surface ->
+                        match findClientForSurface server.CompositorState.Clients surface.Id with
+                        | Some client ->
+                            sendKeyboardKey client server.CompositorState time keycode true
+                            if client.SendOffset > 0 then
+                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                        | None -> ()
+                    | None -> ()
+
+                    // Schedule next repeat
+                    if server.RepeatInDelay then
+                        // Switch from delay to rate interval (40ms = 25Hz)
+                        server.RepeatInDelay <- false
+                        server.RepeatNextTime <- now + 40L
+                    else
+                        server.RepeatNextTime <- now + 40L
+            | None -> ()
+
+            // Check for pending grab activation
+            match server.CompositorState.PendingGrab with
+            | MoveRequest(toplevelId, _) ->
+                // Find the toplevel and start move grab
+                match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = toplevelId) with
+                | Some toplevel ->
+                    server.Grab <- MoveGrab(toplevel, server.PointerX, server.PointerY, toplevel.X, toplevel.Y)
+                    printfn "[grab] Started move grab for toplevel %d" toplevelId
+                | None -> ()
+                server.CompositorState.PendingGrab <- NoGrabRequest
+            | ResizeRequest(toplevelId, _, edges) ->
+                // Find the toplevel and start resize grab
+                match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = toplevelId) with
+                | Some toplevel ->
+                    server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
+                    printfn "[grab] Started resize grab for toplevel %d (edges=%d)" toplevelId edges
+                | None -> ()
+                server.CompositorState.PendingGrab <- NoGrabRequest
+            | NoGrabRequest -> ()
+
+            // Render frame
+            renderFrame server
+
+            // Save screenshot if requested
+            if not screenshotSaved then
+                match screenshotPath with
+                | Some path when server.FrameCount >= screenshotFrame && server.CompositorState.Surfaces.Length > 0 ->
+                    match server.HeadlessFramebuffer with
+                    | Some fb ->
+                        // Wait for at least one mapped surface
+                        if server.CompositorState.Surfaces |> List.exists (fun s -> s.Mapped) then
+                            saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
+                            screenshotSaved <- true
+                            printfn "[compositor] Screenshot saved, exiting..."
+                            server.Running <- false
+                    | None -> ()
+                | _ -> ()
+
+        // Cleanup
+        printfn "[cleanup] Shutting down..."
+
+        match server.LibinputCtx with
+        | Some ctx -> (ctx :> IDisposable).Dispose()
+        | None -> ()
+
+        match server.DrmBackend with
+        | Some drm -> DrmBackend.destroy drm
+        | None -> ()
+
+        printfn "[cleanup] Done!"
+        0
+
+    with ex ->
+        printfn "[error] %s" ex.Message
+        printfn "[error] %s" ex.StackTrace
+        1
