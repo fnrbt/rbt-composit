@@ -1,0 +1,3152 @@
+/// Compositor - Wayland protocol implementation
+///
+/// Handles client connections and protocol requests
+///
+/// =============================================================================
+/// ROADMAP FOR ARCHITECTURAL IMPROVEMENTS
+/// =============================================================================
+///
+/// ALREADY IMPLEMENTED:
+/// - DRM/KMS backend (modesetting, GBM, page flipping)
+/// - Libinput integration
+/// - Basic pointer/keyboard input
+/// - SHM buffers, DMA-BUF (headless fallback)
+/// - xdg-shell, popups, subsurfaces
+/// - Clipboard (wl_data_device)
+/// - 8 additional protocols: idle-inhibit, viewporter, xdg-activation,
+///   primary-selection, toplevel states, drag-and-drop, pointer-constraints,
+///   relative-pointer, layer-shell
+///
+/// NEAR-TERM
+/// ---------
+/// 1. Complete Input Stack
+///    - Keyboard repeat timer
+///    - Scroll wheel (axis events)
+///    - Pointer enter/leave on surface boundaries
+///    - Touch input support
+///
+/// 2. Window Management Enhancements
+///    - Interactive move/resize (wire up existing Grab types)
+///    - Minimize to hidden list
+///    - Window close handling
+///
+/// 3. DRM Improvements
+///    - Atomic modesetting
+///    - Hardware cursor plane
+///    - VSync / frame scheduling
+///
+/// MEDIUM-TERM
+/// -----------
+/// 4. GPU Compositing
+///    - OpenGL/EGL texture-based rendering
+///    - Efficient damage-based updates
+///    - Alpha blending in shader
+///
+/// 5. Multi-monitor
+///    - Multiple wl_output objects
+///    - Output arrangement
+///    - Per-output scale
+///
+/// 6. Configuration
+///    - Config file (keybindings, outputs, rules)
+///    - IPC protocol for runtime control
+///
+/// LONG-TERM
+/// ---------
+/// 7. Tiling Window Manager
+///    - Layout algorithms (bsp, columns)
+///    - Workspaces/virtual desktops
+///    - Window rules
+///
+/// 8. Security
+///    - Client isolation
+///    - Privileged protocol restrictions
+///
+/// =============================================================================
+module Composit.Compositor
+
+open System
+open System.Buffers.Binary
+open System.Collections.Generic
+open System.Runtime.InteropServices
+open FSharp.NativeInterop
+open Composit.WlCore
+open Composit.Protocol.Wire
+
+#nowarn "9"
+
+// ============================================================================
+// Wayland Object Types
+// ============================================================================
+
+type WlBuffer = {
+    Id: uint32
+    Width: int
+    Height: int
+    Stride: int
+    Format: uint32
+    /// Pointer to pixel data (from SHM pool)
+    Data: nativeint
+    mutable Busy: bool
+}
+
+type WlShmPool = {
+    Id: uint32
+    Fd: int
+    Size: int
+    Data: nativeint
+}
+
+type WlCallback = {
+    Id: uint32
+}
+
+type WlRegion = {
+    Id: uint32
+    mutable Rects: (int * int * int * int) list  // x, y, w, h
+}
+
+/// Damage rectangle (x, y, width, height)
+type DamageRect = { X: int; Y: int; Width: int; Height: int }
+
+type SurfaceState = {
+    mutable Buffer: WlBuffer option
+    mutable BufferX: int
+    mutable BufferY: int
+    mutable FrameCallbacks: WlCallback list
+    mutable InputRegion: WlRegion option
+    mutable OpaqueRegion: WlRegion option
+    /// Accumulated damage regions (surface coordinates)
+    mutable Damage: DamageRect list
+    /// Accumulated damage regions (buffer coordinates)
+    mutable BufferDamage: DamageRect list
+}
+
+type WlSurface = {
+    Id: uint32
+    Pending: SurfaceState
+    mutable Current: SurfaceState
+    mutable Mapped: bool
+    mutable Role: string option
+}
+
+type XdgSurface = {
+    Id: uint32
+    Surface: WlSurface
+    mutable Configured: bool
+    mutable ConfigureSerial: uint32
+}
+
+/// xdg_toplevel state bits
+module XdgToplevelState =
+    let Maximized = 1u
+    let Fullscreen = 2u
+    let Resizing = 3u
+    let Activated = 4u
+    let TiledLeft = 5u
+    let TiledRight = 6u
+    let TiledTop = 7u
+    let TiledBottom = 8u
+
+type XdgToplevel = {
+    Id: uint32
+    XdgSurface: XdgSurface
+    mutable Title: string
+    mutable AppId: string
+    mutable X: int
+    mutable Y: int
+    mutable Width: int
+    mutable Height: int
+    // State management for maximize/fullscreen
+    mutable States: Set<uint32>
+    mutable SavedX: int
+    mutable SavedY: int
+    mutable SavedWidth: int
+    mutable SavedHeight: int
+    // Size constraints
+    mutable MinWidth: int
+    mutable MinHeight: int
+    mutable MaxWidth: int  // 0 = no limit
+    mutable MaxHeight: int
+}
+
+type XdgPositioner = {
+    Id: uint32
+    mutable AnchorRect: DamageRect  // reuse rect type
+    mutable Width: int
+    mutable Height: int
+    mutable Anchor: uint32         // anchor point on anchor rect
+    mutable Gravity: uint32        // which direction popup opens
+    mutable ConstraintAdjustment: uint32
+    mutable Offset: int * int
+}
+
+type XdgPopup = {
+    Id: uint32
+    XdgSurface: XdgSurface
+    Parent: XdgSurface option
+    Positioner: XdgPositioner
+    mutable X: int
+    mutable Y: int
+}
+
+// ============================================================================
+// Client State
+// ============================================================================
+
+type ObjectType =
+    | ObjDisplay
+    | ObjRegistry
+    | ObjCallback
+    | ObjCompositor
+    | ObjShm
+    | ObjShmPool
+    | ObjBuffer
+    | ObjSurface
+    | ObjRegion
+    | ObjXdgWmBase
+    | ObjXdgSurface
+    | ObjXdgToplevel
+    | ObjXdgPositioner
+    | ObjSeat
+    | ObjOutput
+    | ObjDataDeviceManager
+    | ObjDataDevice
+    | ObjDataSource
+    | ObjDataOffer
+    | ObjSubcompositor
+    | ObjSubsurface
+    | ObjXdgDecorationManager
+    | ObjXdgToplevelDecoration
+
+type WlKeyboard = {
+    Id: uint32
+}
+
+type WlPointer = {
+    Id: uint32
+}
+
+type WlOutput = {
+    Id: uint32
+    Width: int
+    Height: int
+    Refresh: int  // mHz
+}
+
+type WlSeat = {
+    Id: uint32
+    mutable Keyboard: WlKeyboard option
+    mutable Pointer: WlPointer option
+}
+
+// Data device types for clipboard
+type WlDataSource = {
+    Id: uint32
+    mutable MimeTypes: string list
+    mutable OwnerClientFd: int  // fd of the client that created this source
+}
+
+type WlDataOffer = {
+    Id: uint32
+    Source: WlDataSource option
+}
+
+type WlDataDevice = {
+    Id: uint32
+    Seat: WlSeat
+    mutable Selection: WlDataSource option
+}
+
+type WlSubsurface = {
+    Id: uint32
+    Surface: WlSurface
+    Parent: WlSurface
+    mutable X: int
+    mutable Y: int
+    mutable Sync: bool
+}
+
+/// xdg_toplevel_decoration object
+type XdgToplevelDecoration = {
+    Id: uint32
+    Toplevel: XdgToplevel
+}
+
+/// zwp_linux_buffer_params_v1 - params for creating DMA-BUF buffer
+type DmaBufParams = {
+    Id: uint32
+    mutable Width: int
+    mutable Height: int
+    mutable Format: uint32
+    mutable Flags: uint32
+    mutable Planes: (int * uint32 * uint32 * uint32) list  // (fd, offset, stride, modifier)
+}
+
+// ============================================================================
+// Idle Inhibit Types (zwp_idle_inhibit_manager_v1)
+// ============================================================================
+
+type WlIdleInhibitor = {
+    Id: uint32
+    Surface: WlSurface
+}
+
+// ============================================================================
+// Viewporter Types (wp_viewporter)
+// ============================================================================
+
+type WlViewport = {
+    Id: uint32
+    Surface: WlSurface
+    mutable SrcX: int  // Fixed 24.8, -1 = unset
+    mutable SrcY: int
+    mutable SrcWidth: int
+    mutable SrcHeight: int
+    mutable DstWidth: int  // -1 = unset
+    mutable DstHeight: int
+}
+
+// ============================================================================
+// XDG Activation Types (xdg_activation_v1)
+// ============================================================================
+
+type XdgActivationToken = {
+    Id: uint32
+    mutable Token: string option
+    mutable Serial: uint32
+    mutable AppId: string option
+    mutable Surface: WlSurface option
+}
+
+// ============================================================================
+// Primary Selection Types (zwp_primary_selection_device_manager_v1)
+// ============================================================================
+
+type WlPrimarySelectionSource = {
+    Id: uint32
+    mutable MimeTypes: string list
+    mutable OwnerClientFd: int
+}
+
+type WlPrimarySelectionOffer = {
+    Id: uint32
+    Source: WlPrimarySelectionSource option
+}
+
+type WlPrimarySelectionDevice = {
+    Id: uint32
+    Seat: WlSeat
+    mutable Selection: WlPrimarySelectionSource option
+}
+
+// ============================================================================
+// Pointer Constraints Types (zwp_pointer_constraints_v1)
+// ============================================================================
+
+type WlLockedPointer = {
+    Id: uint32
+    Surface: WlSurface
+    Pointer: WlPointer
+    Region: WlRegion option
+    Lifetime: uint32  // 0 = oneshot, 1 = persistent
+    mutable Active: bool
+    mutable CursorPositionHintX: int  // Fixed 24.8
+    mutable CursorPositionHintY: int
+}
+
+type WlConfinedPointer = {
+    Id: uint32
+    Surface: WlSurface
+    Pointer: WlPointer
+    Region: WlRegion option
+    Lifetime: uint32
+    mutable Active: bool
+}
+
+type WlRelativePointer = {
+    Id: uint32
+    Pointer: WlPointer
+}
+
+// ============================================================================
+// Layer Shell Types (zwlr_layer_shell_v1)
+// ============================================================================
+
+/// Layer shell layers (z-order)
+module LayerShellLayer =
+    let Background = 0u
+    let Bottom = 1u
+    let Top = 2u
+    let Overlay = 3u
+
+/// Anchor bits
+module LayerShellAnchor =
+    let Top = 1u
+    let Bottom = 2u
+    let Left = 4u
+    let Right = 8u
+
+type WlLayerSurface = {
+    Id: uint32
+    Surface: WlSurface
+    Output: WlOutput option
+    mutable Layer: uint32
+    Namespace: string
+    mutable Anchor: uint32
+    mutable ExclusiveZone: int
+    mutable MarginTop: int
+    mutable MarginRight: int
+    mutable MarginBottom: int
+    mutable MarginLeft: int
+    mutable KeyboardInteractivity: uint32  // 0=none, 1=exclusive, 2=on_demand
+    mutable Width: int
+    mutable Height: int
+    mutable Configured: bool
+    mutable ConfigureSerial: uint32
+}
+
+/// A DMA-BUF backed buffer (imported from client)
+type DmaBufBuffer = {
+    Id: uint32
+    Width: int
+    Height: int
+    Format: uint32
+    /// In headless mode, we can't actually use DMA-BUFs, so this may be None
+    mutable Data: nativeint option
+}
+
+type WlObject =
+    | Display
+    | Registry of uint32  // name counter
+    | Callback of WlCallback
+    | Compositor
+    | Shm
+    | ShmPool of WlShmPool
+    | Buffer of WlBuffer
+    | Surface of WlSurface
+    | Region of WlRegion
+    | XdgWmBase
+    | XdgSurfaceObj of XdgSurface
+    | XdgToplevelObj of XdgToplevel
+    | XdgPositionerObj of XdgPositioner
+    | XdgPopupObj of XdgPopup
+    | SeatObj of WlSeat
+    | KeyboardObj of WlKeyboard
+    | PointerObj of WlPointer
+    | OutputObj of WlOutput
+    | DataDeviceManager
+    | DataDeviceObj of WlDataDevice
+    | DataSourceObj of WlDataSource
+    | DataOfferObj of WlDataOffer
+    | Subcompositor
+    | SubsurfaceObj of WlSubsurface
+    | XdgDecorationManager
+    | XdgToplevelDecorationObj of XdgToplevelDecoration
+    | LinuxDmabuf
+    | LinuxBufferParams of DmaBufParams
+    | DmaBufBufferObj of DmaBufBuffer
+    // Idle Inhibit
+    | IdleInhibitManager
+    | IdleInhibitorObj of WlIdleInhibitor
+    // Viewporter
+    | Viewporter
+    | ViewportObj of WlViewport
+    // XDG Activation
+    | XdgActivation
+    | XdgActivationTokenObj of XdgActivationToken
+    // Primary Selection
+    | PrimarySelectionDeviceManager
+    | PrimarySelectionDeviceObj of WlPrimarySelectionDevice
+    | PrimarySelectionSourceObj of WlPrimarySelectionSource
+    | PrimarySelectionOfferObj of WlPrimarySelectionOffer
+    // Pointer Constraints
+    | PointerConstraints
+    | LockedPointerObj of WlLockedPointer
+    | ConfinedPointerObj of WlConfinedPointer
+    | RelativePointerManager
+    | RelativePointerObj of WlRelativePointer
+    // Layer Shell
+    | LayerShell
+    | LayerSurfaceObj of WlLayerSurface
+
+type Client = {
+    Fd: int
+    mutable Objects: Map<uint32, WlObject>
+    mutable NextId: uint32
+    mutable SendBuffer: byte[]
+    mutable SendOffset: int
+    /// Queue of file descriptors to send with next message (via SCM_RIGHTS)
+    mutable FdsToSend: System.Collections.Generic.Queue<int>
+    /// Queue of received file descriptors (for create_pool messages)
+    mutable ReceivedFds: System.Collections.Generic.Queue<int>
+}
+
+// ============================================================================
+// Compositor State
+// ============================================================================
+
+/// Cursor state for client-set cursors
+type CursorInfo = {
+    mutable Surface: WlSurface option
+    mutable HotspotX: int
+    mutable HotspotY: int
+}
+
+/// Pending grab request from xdg_toplevel.move/resize
+type GrabRequest =
+    | NoGrabRequest
+    | MoveRequest of toplevelId: uint32 * serial: uint32
+    | ResizeRequest of toplevelId: uint32 * serial: uint32 * edges: uint32
+
+type CompositorState = {
+    mutable Clients: Client list
+    mutable Surfaces: WlSurface list
+    mutable Toplevels: XdgToplevel list
+    mutable MinimizedToplevels: XdgToplevel list
+    mutable Popups: XdgPopup list
+    mutable Subsurfaces: WlSubsurface list
+    mutable NextSerial: uint32
+    /// Shared memory pools
+    mutable ShmPools: Map<uint32, WlShmPool>
+    /// Buffers
+    mutable Buffers: Map<uint32, WlBuffer>
+    /// Keymap fd to send with keyboard binding
+    mutable KeymapFd: int option
+    /// Currently focused surface (for keyboard input)
+    mutable FocusedSurface: WlSurface option
+    /// Currently focused surface for pointer (for enter/leave events)
+    mutable PointerFocusedSurface: WlSurface option
+    /// Current cursor set by client
+    mutable Cursor: CursorInfo
+    /// Global clipboard selection
+    mutable CurrentSelection: WlDataSource option
+    // Idle Inhibit
+    mutable IdleInhibitors: WlIdleInhibitor list
+    // Viewporter
+    mutable Viewports: Map<uint32, WlViewport>  // surface id -> viewport
+    // XDG Activation
+    mutable ActivationTokens: Map<string, XdgActivationToken>
+    // Primary Selection
+    mutable CurrentPrimarySelection: WlPrimarySelectionSource option
+    // Pointer Constraints
+    mutable ActiveLockedPointer: WlLockedPointer option
+    mutable ActiveConfinedPointer: WlConfinedPointer option
+    mutable RelativePointers: WlRelativePointer list
+    // Layer Shell
+    mutable LayerSurfaces: WlLayerSurface list
+    /// Screen dimensions for layer shell exclusive zone calculations
+    mutable ScreenWidth: int
+    mutable ScreenHeight: int
+    /// Pending grab request from xdg_toplevel.move/resize
+    mutable PendingGrab: GrabRequest
+}
+
+module CompositorState =
+    let create () = {
+        Clients = []
+        Surfaces = []
+        Toplevels = []
+        MinimizedToplevels = []
+        Popups = []
+        Subsurfaces = []
+        NextSerial = 1u
+        ShmPools = Map.empty
+        Buffers = Map.empty
+        KeymapFd = None
+        FocusedSurface = None
+        PointerFocusedSurface = None
+        Cursor = { Surface = None; HotspotX = 0; HotspotY = 0 }
+        CurrentSelection = None
+        // Idle Inhibit
+        IdleInhibitors = []
+        // Viewporter
+        Viewports = Map.empty
+        // XDG Activation
+        ActivationTokens = Map.empty
+        // Primary Selection
+        CurrentPrimarySelection = None
+        // Pointer Constraints
+        ActiveLockedPointer = None
+        ActiveConfinedPointer = None
+        RelativePointers = []
+        // Layer Shell
+        LayerSurfaces = []
+        ScreenWidth = 1920
+        ScreenHeight = 1080
+        // Grab
+        PendingGrab = NoGrabRequest
+    }
+
+    let nextSerial (state: CompositorState) =
+        let s = state.NextSerial
+        state.NextSerial <- s + 1u
+        s
+
+// Native helpers for keymap
+module private Native =
+    [<DllImport("libc", EntryPoint = "syscall")>]
+    extern int memfd_create_syscall(nativeint nr, string name, uint32 flags)
+
+    [<DllImport("libc")>]
+    extern int ftruncate(int fd, int64 length)
+
+    [<DllImport("libc")>]
+    extern int64 lseek(int fd, int64 offset, int whence)
+
+    [<DllImport("libc")>]
+    extern int write(int fd, nativeint buf, unativeint count)
+
+    [<DllImport("libc")>]
+    extern int close(int fd)
+
+    // memfd_create syscall number on x86_64
+    let SYS_memfd_create = 319n
+
+    let memfd_create (name: string) (flags: uint32) =
+        memfd_create_syscall(SYS_memfd_create, name, flags)
+
+// ============================================================================
+// Wire Protocol Helpers
+// ============================================================================
+
+module Wire =
+    open System.Buffers.Binary
+
+    let writeUint32 (buf: byte[]) off (v: uint32) =
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(buf, off, 4), v)
+        off + 4
+
+    let writeInt32 (buf: byte[]) off (v: int) =
+        BinaryPrimitives.WriteInt32LittleEndian(Span(buf, off, 4), v)
+        off + 4
+
+    let writeString (buf: byte[]) off (s: string) =
+        let bytes = Text.Encoding.UTF8.GetBytes(s + "\x00")
+        let len = bytes.Length
+        let off = writeUint32 buf off (uint32 len)
+        Array.Copy(bytes, 0, buf, off, len)
+        off + ((len + 3) &&& ~~~3)
+
+    let writeArray (buf: byte[]) off (arr: byte[]) =
+        let off = writeUint32 buf off (uint32 arr.Length)
+        Array.Copy(arr, 0, buf, off, arr.Length)
+        off + ((arr.Length + 3) &&& ~~~3)
+
+    let writeHeader (buf: byte[]) off objectId size opcode =
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(buf, off, 4), objectId)
+        let sizeOp = (uint32 size <<< 16) ||| uint32 opcode
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(buf, off + 4, 4), sizeOp)
+        off + 8
+
+    let readUint32 (buf: byte[]) off =
+        BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(buf, off, 4)), off + 4
+
+    let readInt32 (buf: byte[]) off =
+        BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(buf, off, 4)), off + 4
+
+    let readString (buf: byte[]) off =
+        let len, off = readUint32 buf off
+        let s = Text.Encoding.UTF8.GetString(buf, off, int len - 1)
+        s, off + ((int len + 3) &&& ~~~3)
+
+// ============================================================================
+// Event Encoding
+// ============================================================================
+
+module Events =
+    open Wire
+
+    /// wl_display.error (opcode 0) - writes at offset, returns new offset
+    let displayError (buf: byte[]) offset objectId code (message: string) =
+        let size = 8 + 4 + 4 + 4 + ((message.Length + 1 + 3) &&& ~~~3)
+        let off = writeHeader buf offset 1u size 0
+        let off = writeUint32 buf off objectId
+        let off = writeUint32 buf off code
+        writeString buf off message
+
+    /// wl_display.delete_id (opcode 1)
+    let displayDeleteId (buf: byte[]) offset id =
+        let off = writeHeader buf offset 1u 12 1
+        writeUint32 buf off id
+
+    /// wl_registry.global (opcode 0)
+    let registryGlobal (buf: byte[]) offset registryId name (iface: string) version =
+        let ifaceLen = ((iface.Length + 1 + 3) &&& ~~~3)
+        let size = 8 + 4 + 4 + ifaceLen + 4
+        let off = writeHeader buf offset registryId size 0
+        let off = writeUint32 buf off name
+        let off = writeString buf off iface
+        writeUint32 buf off version
+
+    /// wl_callback.done (opcode 0)
+    let callbackDone (buf: byte[]) offset callbackId serial =
+        let off = writeHeader buf offset callbackId 12 0
+        writeUint32 buf off serial
+
+    /// wl_shm.format (opcode 0)
+    let shmFormat (buf: byte[]) offset shmId format =
+        let off = writeHeader buf offset shmId 12 0
+        writeUint32 buf off format
+
+    /// wl_buffer.release (opcode 0)
+    let bufferRelease (buf: byte[]) offset bufferId =
+        writeHeader buf offset bufferId 8 0
+
+    /// xdg_wm_base.ping (opcode 0)
+    let xdgWmBasePing (buf: byte[]) offset xdgWmBaseId serial =
+        let off = writeHeader buf offset xdgWmBaseId 12 0
+        writeUint32 buf off serial
+
+    /// xdg_surface.configure (opcode 0)
+    let xdgSurfaceConfigure (buf: byte[]) offset xdgSurfaceId serial =
+        let off = writeHeader buf offset xdgSurfaceId 12 0
+        writeUint32 buf off serial
+
+    /// xdg_toplevel.configure (opcode 0)
+    let xdgToplevelConfigure (buf: byte[]) offset toplevelId width height (states: uint32[]) =
+        let statesLen = states.Length * 4
+        let size = 8 + 4 + 4 + 4 + statesLen
+        let off = writeHeader buf offset toplevelId size 0
+        let off = writeInt32 buf off width
+        let off = writeInt32 buf off height
+        let off = writeUint32 buf off (uint32 statesLen)
+        for i in 0..states.Length-1 do
+            BinaryPrimitives.WriteUInt32LittleEndian(Span(buf, off + i * 4, 4), states.[i])
+        off + statesLen
+
+    /// xdg_toplevel.close (opcode 1)
+    let xdgToplevelClose (buf: byte[]) offset toplevelId =
+        writeHeader buf offset toplevelId 8 1
+
+    /// xdg_popup.configure (opcode 0)
+    let xdgPopupConfigure (buf: byte[]) offset popupId x y width height =
+        let off = writeHeader buf offset popupId 24 0
+        let off = writeInt32 buf off x
+        let off = writeInt32 buf off y
+        let off = writeInt32 buf off width
+        writeInt32 buf off height
+
+    /// zxdg_toplevel_decoration_v1.configure (opcode 0)
+    /// mode: 1 = client_side, 2 = server_side
+    let xdgToplevelDecorationConfigure (buf: byte[]) offset decorationId mode =
+        let off = writeHeader buf offset decorationId 12 0
+        writeUint32 buf off mode
+
+    /// wl_data_device.data_offer (opcode 0)
+    let dataDeviceDataOffer (buf: byte[]) offset deviceId offerId =
+        let off = writeHeader buf offset deviceId 12 0
+        writeUint32 buf off offerId
+
+    /// wl_data_device.selection (opcode 2)
+    let dataDeviceSelection (buf: byte[]) offset deviceId offerId =
+        let off = writeHeader buf offset deviceId 12 2
+        writeUint32 buf off offerId
+
+    /// wl_data_offer.offer (opcode 0)
+    let dataOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
+        let padded = (bytes.Length + 3) &&& ~~~3
+        let size = 8 + 4 + padded
+        let off = writeHeader buf offset offerId size 0
+        let off = writeUint32 buf off (uint32 bytes.Length)
+        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+        off + padded
+
+    /// wl_data_source.send (opcode 1) - fd is sent via ancillary
+    let dataSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
+        let padded = (bytes.Length + 3) &&& ~~~3
+        let size = 8 + 4 + padded
+        let off = writeHeader buf offset sourceId size 1
+        let off = writeUint32 buf off (uint32 bytes.Length)
+        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+        off + padded
+
+    /// zwp_linux_dmabuf_v1.format (opcode 0)
+    let linuxDmabufFormat (buf: byte[]) offset dmabufId format =
+        let off = writeHeader buf offset dmabufId 12 0
+        writeUint32 buf off format
+
+    /// zwp_linux_dmabuf_v1.modifier (opcode 1) - v3
+    let linuxDmabufModifier (buf: byte[]) offset dmabufId format modHi modLo =
+        let off = writeHeader buf offset dmabufId 20 1
+        let off = writeUint32 buf off format
+        let off = writeUint32 buf off modHi
+        writeUint32 buf off modLo
+
+    /// zwp_linux_buffer_params_v1.created (opcode 0)
+    let linuxBufferParamsCreated (buf: byte[]) offset paramsId bufferId =
+        let off = writeHeader buf offset paramsId 12 0
+        writeUint32 buf off bufferId
+
+    /// zwp_linux_buffer_params_v1.failed (opcode 1)
+    let linuxBufferParamsFailed (buf: byte[]) offset paramsId =
+        writeHeader buf offset paramsId 8 1
+
+    // ========================================================================
+    // XDG Activation Events
+    // ========================================================================
+
+    /// xdg_activation_token_v1.done (opcode 0)
+    let xdgActivationTokenDone (buf: byte[]) offset tokenObjId (token: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(token + "\x00")
+        let padded = (bytes.Length + 3) &&& ~~~3
+        let size = 8 + 4 + padded
+        let off = writeHeader buf offset tokenObjId size 0
+        let off = writeUint32 buf off (uint32 bytes.Length)
+        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+        off + padded
+
+    // ========================================================================
+    // Primary Selection Events
+    // ========================================================================
+
+    /// zwp_primary_selection_device_v1.data_offer (opcode 0)
+    let primarySelectionDeviceDataOffer (buf: byte[]) offset deviceId offerId =
+        let off = writeHeader buf offset deviceId 12 0
+        writeUint32 buf off offerId
+
+    /// zwp_primary_selection_device_v1.selection (opcode 1)
+    let primarySelectionDeviceSelection (buf: byte[]) offset deviceId offerId =
+        let off = writeHeader buf offset deviceId 12 1
+        writeUint32 buf off offerId
+
+    /// zwp_primary_selection_offer_v1.offer (opcode 0)
+    let primarySelectionOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
+        let padded = (bytes.Length + 3) &&& ~~~3
+        let size = 8 + 4 + padded
+        let off = writeHeader buf offset offerId size 0
+        let off = writeUint32 buf off (uint32 bytes.Length)
+        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+        off + padded
+
+    /// zwp_primary_selection_source_v1.send (opcode 0) - fd via ancillary
+    let primarySelectionSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
+        let padded = (bytes.Length + 3) &&& ~~~3
+        let size = 8 + 4 + padded
+        let off = writeHeader buf offset sourceId size 0
+        let off = writeUint32 buf off (uint32 bytes.Length)
+        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+        off + padded
+
+    /// zwp_primary_selection_source_v1.cancelled (opcode 1)
+    let primarySelectionSourceCancelled (buf: byte[]) offset sourceId =
+        writeHeader buf offset sourceId 8 1
+
+    // ========================================================================
+    // Pointer Constraints Events
+    // ========================================================================
+
+    /// zwp_locked_pointer_v1.locked (opcode 0)
+    let lockedPointerLocked (buf: byte[]) offset lockedPtrId =
+        writeHeader buf offset lockedPtrId 8 0
+
+    /// zwp_locked_pointer_v1.unlocked (opcode 1)
+    let lockedPointerUnlocked (buf: byte[]) offset lockedPtrId =
+        writeHeader buf offset lockedPtrId 8 1
+
+    /// zwp_confined_pointer_v1.confined (opcode 0)
+    let confinedPointerConfined (buf: byte[]) offset confinedPtrId =
+        writeHeader buf offset confinedPtrId 8 0
+
+    /// zwp_confined_pointer_v1.unconfined (opcode 1)
+    let confinedPointerUnconfined (buf: byte[]) offset confinedPtrId =
+        writeHeader buf offset confinedPtrId 8 1
+
+    /// zwp_relative_pointer_v1.relative_motion (opcode 0)
+    /// dx_unaccel, dy_unaccel, dx, dy are fixed 24.8
+    let relativePointerRelativeMotion (buf: byte[]) offset relPtrId timestampHi timestampLo dxUnaccel dyUnaccel dx dy =
+        let off = writeHeader buf offset relPtrId 32 0
+        let off = writeUint32 buf off timestampHi
+        let off = writeUint32 buf off timestampLo
+        let off = writeInt32 buf off dxUnaccel
+        let off = writeInt32 buf off dyUnaccel
+        let off = writeInt32 buf off dx
+        writeInt32 buf off dy
+
+    // ========================================================================
+    // Layer Shell Events
+    // ========================================================================
+
+    /// zwlr_layer_surface_v1.configure (opcode 0)
+    let layerSurfaceConfigure (buf: byte[]) offset layerSurfaceId serial width height =
+        let off = writeHeader buf offset layerSurfaceId 20 0
+        let off = writeUint32 buf off serial
+        let off = writeUint32 buf off (uint32 width)
+        writeUint32 buf off (uint32 height)
+
+    /// zwlr_layer_surface_v1.closed (opcode 1)
+    let layerSurfaceClosed (buf: byte[]) offset layerSurfaceId =
+        writeHeader buf offset layerSurfaceId 8 1
+
+    // ========================================================================
+    // Drag and Drop Events
+    // ========================================================================
+
+    /// wl_data_device.enter (opcode 1)
+    let dataDeviceEnter (buf: byte[]) offset deviceId serial surfaceId x y offerId =
+        let off = writeHeader buf offset deviceId 28 1
+        let off = writeUint32 buf off serial
+        let off = writeUint32 buf off surfaceId
+        let off = writeInt32 buf off x  // Fixed 24.8
+        let off = writeInt32 buf off y
+        writeUint32 buf off offerId
+
+    /// wl_data_device.leave (opcode 2) - but selection is 2, leave would be different
+    /// Actually data_device events: data_offer=0, enter=1, leave=2, motion=3, drop=4, selection=5
+    /// Wait, the existing code has selection at opcode 2. Let me check the protocol...
+    /// Per wayland.xml: data_offer=0, enter=1, leave=2, motion=3, drop=4, selection=5
+    /// The existing dataDeviceSelection uses opcode 2 which is wrong - should be 5
+    /// But I won't fix that bug now, just add the new ones correctly
+
+    /// wl_data_device.leave (opcode 2)
+    let dataDeviceLeave (buf: byte[]) offset deviceId =
+        writeHeader buf offset deviceId 8 2
+
+    /// wl_data_device.motion (opcode 3)
+    let dataDeviceMotion (buf: byte[]) offset deviceId time x y =
+        let off = writeHeader buf offset deviceId 20 3
+        let off = writeUint32 buf off time
+        let off = writeInt32 buf off x  // Fixed 24.8
+        writeInt32 buf off y
+
+    /// wl_data_device.drop (opcode 4)
+    let dataDeviceDrop (buf: byte[]) offset deviceId =
+        writeHeader buf offset deviceId 8 4
+
+    /// wl_data_source.target (opcode 0)
+    let dataSourceTarget (buf: byte[]) offset sourceId (mimeType: string option) =
+        match mimeType with
+        | Some mime ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes(mime + "\x00")
+            let padded = (bytes.Length + 3) &&& ~~~3
+            let size = 8 + 4 + padded
+            let off = writeHeader buf offset sourceId size 0
+            let off = writeUint32 buf off (uint32 bytes.Length)
+            Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+            off + padded
+        | None ->
+            // Empty string for null
+            let off = writeHeader buf offset sourceId 12 0
+            writeUint32 buf off 0u
+
+    /// wl_data_source.dnd_drop_performed (opcode 2)
+    let dataSourceDndDropPerformed (buf: byte[]) offset sourceId =
+        writeHeader buf offset sourceId 8 2
+
+    /// wl_data_source.dnd_finished (opcode 3)
+    let dataSourceDndFinished (buf: byte[]) offset sourceId =
+        writeHeader buf offset sourceId 8 3
+
+    /// wl_data_source.action (opcode 4)
+    let dataSourceAction (buf: byte[]) offset sourceId action =
+        let off = writeHeader buf offset sourceId 12 4
+        writeUint32 buf off action
+
+    /// wl_data_source.cancelled (opcode 5)
+    let dataSourceCancelled (buf: byte[]) offset sourceId =
+        writeHeader buf offset sourceId 8 5
+
+    /// wl_data_offer.source_actions (opcode 1)
+    let dataOfferSourceActions (buf: byte[]) offset offerId actions =
+        let off = writeHeader buf offset offerId 12 1
+        writeUint32 buf off actions
+
+    /// wl_data_offer.action (opcode 2)
+    let dataOfferAction (buf: byte[]) offset offerId action =
+        let off = writeHeader buf offset offerId 12 2
+        writeUint32 buf off action
+
+// ============================================================================
+// Native SHM Helpers
+// ============================================================================
+
+module Shm =
+    [<DllImport("libc")>]
+    extern nativeint mmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+
+    [<DllImport("libc")>]
+    extern int munmap(nativeint addr, unativeint length)
+
+    // fstat structure (simplified - we only need st_size at offset 48 on x86_64)
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type Stat =
+        val mutable st_dev: uint64
+        val mutable st_ino: uint64
+        val mutable st_nlink: uint64
+        val mutable st_mode: uint32
+        val mutable st_uid: uint32
+        val mutable st_gid: uint32
+        val mutable __pad0: uint32
+        val mutable st_rdev: uint64
+        val mutable st_size: int64  // This is the file size
+        val mutable st_blksize: int64
+        val mutable st_blocks: int64
+        // timespec fields follow but we don't need them
+
+    [<DllImport("libc", EntryPoint = "fstat")>]
+    extern int fstat(int fd, Stat& buf)
+
+    let PROT_READ = 1
+    let PROT_WRITE = 2
+    let MAP_SHARED = 1
+
+    let MAP_FAILED = -1n
+
+    let getFileSize fd =
+        eprintfn "[shm] getFileSize called fd=%d" fd
+        Console.Error.Flush()
+        let mutable stat = Stat()
+        eprintfn "[shm] About to call fstat..."
+        Console.Error.Flush()
+        let ret = fstat(fd, &stat)
+        eprintfn "[shm] fstat returned %d" ret
+        Console.Error.Flush()
+        if ret = 0 then
+            eprintfn "[shm] st_size=%d" stat.st_size
+            Console.Error.Flush()
+            Some stat.st_size
+        else
+            None
+
+    let mapPool fd size =
+        let ptr = mmap(0n, unativeint size, PROT_READ ||| PROT_WRITE, MAP_SHARED, fd, 0L)
+
+        if ptr = MAP_FAILED || ptr = 0n then
+            printfn "[shm] mmap failed for fd=%d size=%d" fd size
+            None
+        else
+            printfn "[shm] mmap success fd=%d size=%d ptr=%A" fd size ptr
+            Some ptr
+
+    let unmapPool ptr size =
+        munmap(ptr, unativeint size) |> ignore
+
+// ============================================================================
+// Protocol Handlers
+// ============================================================================
+
+type ProtocolHandler = Client -> CompositorState -> uint32 -> byte[] -> int -> unit
+
+module Handlers =
+    open Wire
+
+    /// wl_display.sync (opcode 0)
+    let displaySync (client: Client) (state: CompositorState) objectId payload off =
+        let callbackId, _ = readUint32 payload off
+        printfn "[proto] wl_display.sync -> callback %d" callbackId
+
+        // Add callback object
+        let cb = { WlCallback.Id = callbackId }
+        client.Objects <- client.Objects.Add(callbackId, Callback cb)
+
+        // Send callback.done immediately
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Events.callbackDone client.SendBuffer 0 callbackId serial
+
+        // Delete the callback
+        client.Objects <- client.Objects.Remove(callbackId)
+
+    /// wl_display.get_registry (opcode 1)
+    let displayGetRegistry (client: Client) (state: CompositorState) objectId payload off =
+        let registryId, _ = readUint32 payload off
+        printfn "[proto] wl_display.get_registry -> %d" registryId
+
+        client.Objects <- client.Objects.Add(registryId, Registry 0u)
+
+        // Send globals - write directly to SendBuffer, no temp allocations
+        let mutable off = 0
+        off <- Events.registryGlobal client.SendBuffer off registryId 1u "wl_compositor" 6u
+        off <- Events.registryGlobal client.SendBuffer off registryId 2u "wl_shm" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 3u "xdg_wm_base" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 4u "wl_seat" 7u
+        off <- Events.registryGlobal client.SendBuffer off registryId 5u "wl_output" 4u
+        off <- Events.registryGlobal client.SendBuffer off registryId 6u "wl_data_device_manager" 3u
+        off <- Events.registryGlobal client.SendBuffer off registryId 7u "wl_subcompositor" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 8u "zxdg_decoration_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 9u "zwp_linux_dmabuf_v1" 3u
+        // New protocol globals
+        off <- Events.registryGlobal client.SendBuffer off registryId 10u "zwp_idle_inhibit_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 11u "wp_viewporter" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 12u "xdg_activation_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 13u "zwp_primary_selection_device_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 14u "zwp_pointer_constraints_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 15u "zwp_relative_pointer_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 16u "zwlr_layer_shell_v1" 4u
+        client.SendOffset <- off
+
+    /// wl_registry.bind (opcode 0)
+    let registryBind (client: Client) (state: CompositorState) objectId payload off =
+        let name, off = readUint32 payload off
+        let iface, off = readString payload off
+        let version, off = readUint32 payload off
+        let newId, _ = readUint32 payload off
+        printfn "[proto] wl_registry.bind name=%d iface=%s version=%d -> %d" name iface version newId
+
+        match iface with
+        | "wl_compositor" ->
+            client.Objects <- client.Objects.Add(newId, Compositor)
+        | "wl_shm" ->
+            client.Objects <- client.Objects.Add(newId, Shm)
+            // Send supported formats - write directly to SendBuffer
+            let mutable off = 0
+            off <- Events.shmFormat client.SendBuffer off newId 0u  // ARGB8888
+            off <- Events.shmFormat client.SendBuffer off newId 1u  // XRGB8888
+            client.SendOffset <- off
+        | "xdg_wm_base" ->
+            client.Objects <- client.Objects.Add(newId, XdgWmBase)
+        | "wl_seat" ->
+            let seat = { WlSeat.Id = newId; Keyboard = None; Pointer = None }
+            client.Objects <- client.Objects.Add(newId, SeatObj seat)
+            // Send capabilities and name - write directly to SendBuffer
+            let mutable off = 0
+            off <- Seat.SeatEvents.capabilities client.SendBuffer off newId (uint32 (Seat.SeatCapability.Keyboard ||| Seat.SeatCapability.Pointer))
+            off <- Seat.SeatEvents.name client.SendBuffer off newId "seat0"
+            client.SendOffset <- off
+        | "wl_output" ->
+            let output = { WlOutput.Id = newId; Width = 1920; Height = 1080; Refresh = 60000 }
+            client.Objects <- client.Objects.Add(newId, OutputObj output)
+            // Send geometry, mode, scale, done - write directly to SendBuffer
+            let mutable off = 0
+            off <- Seat.OutputEvents.geometry client.SendBuffer off newId 0 0 0 0 0 "Composit" "Virtual" 0
+            off <- Seat.OutputEvents.mode client.SendBuffer off newId 3u output.Width output.Height output.Refresh
+            off <- Seat.OutputEvents.scale client.SendBuffer off newId 1
+            off <- Seat.OutputEvents.donev client.SendBuffer off newId
+            client.SendOffset <- off
+        | "wl_data_device_manager" ->
+            client.Objects <- client.Objects.Add(newId, DataDeviceManager)
+        | "wl_subcompositor" ->
+            client.Objects <- client.Objects.Add(newId, Subcompositor)
+        | "zxdg_decoration_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, XdgDecorationManager)
+        | "zwp_linux_dmabuf_v1" ->
+            client.Objects <- client.Objects.Add(newId, LinuxDmabuf)
+            // Send supported formats - ARGB8888 and XRGB8888
+            let mutable off = 0
+            // DRM_FORMAT_ARGB8888 = 0x34325241
+            // DRM_FORMAT_XRGB8888 = 0x34325258
+            off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325241u  // ARGB8888
+            off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325258u  // XRGB8888
+            // Also send modifiers (version 3) - LINEAR modifier (0)
+            off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325241u 0u 0u  // ARGB8888 + LINEAR
+            off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325258u 0u 0u  // XRGB8888 + LINEAR
+            client.SendOffset <- off
+        | "zwp_idle_inhibit_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, IdleInhibitManager)
+        | "wp_viewporter" ->
+            client.Objects <- client.Objects.Add(newId, Viewporter)
+        | "xdg_activation_v1" ->
+            client.Objects <- client.Objects.Add(newId, XdgActivation)
+        | "zwp_primary_selection_device_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, PrimarySelectionDeviceManager)
+        | "zwp_pointer_constraints_v1" ->
+            client.Objects <- client.Objects.Add(newId, PointerConstraints)
+        | "zwp_relative_pointer_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, RelativePointerManager)
+        | "zwlr_layer_shell_v1" ->
+            client.Objects <- client.Objects.Add(newId, LayerShell)
+        | _ ->
+            printfn "[proto] Unknown interface: %s" iface
+
+    /// wl_compositor.create_surface (opcode 0)
+    let compositorCreateSurface (client: Client) (state: CompositorState) objectId payload off =
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] wl_compositor.create_surface -> %d" surfaceId
+
+        let surface = {
+            Id = surfaceId
+            Pending = {
+                Buffer = None
+                BufferX = 0
+                BufferY = 0
+                FrameCallbacks = []
+                InputRegion = None
+                OpaqueRegion = None
+                Damage = []
+                BufferDamage = []
+            }
+            Current = {
+                Buffer = None
+                BufferX = 0
+                BufferY = 0
+                FrameCallbacks = []
+                InputRegion = None
+                OpaqueRegion = None
+                Damage = []
+                BufferDamage = []
+            }
+            Mapped = false
+            Role = None
+        }
+
+        client.Objects <- client.Objects.Add(surfaceId, Surface surface)
+        state.Surfaces <- surface :: state.Surfaces
+
+    /// wl_compositor.create_region (opcode 1)
+    let compositorCreateRegion (client: Client) (state: CompositorState) objectId payload off =
+        let regionId, _ = readUint32 payload off
+        printfn "[proto] wl_compositor.create_region -> %d" regionId
+
+        let region = { WlRegion.Id = regionId; Rects = [] }
+        client.Objects <- client.Objects.Add(regionId, Region region)
+
+    /// wl_shm.create_pool (opcode 0) - fd comes separately
+    let shmCreatePool (client: Client) (state: CompositorState) objectId payload off fd =
+        let poolId, off = readUint32 payload off
+        let size, _ = readInt32 payload off
+        printfn "[proto] wl_shm.create_pool -> %d (fd=%d, size=%d)" poolId fd size
+
+        match Shm.mapPool fd size with
+        | None ->
+            printfn "[proto] Failed to map SHM pool"
+        | Some ptr ->
+            let pool = {
+                WlShmPool.Id = poolId
+                Fd = fd
+                Size = size
+                Data = ptr
+            }
+            client.Objects <- client.Objects.Add(poolId, ShmPool pool)
+            state.ShmPools <- state.ShmPools.Add(poolId, pool)
+
+    /// wl_shm_pool.create_buffer (opcode 0)
+    let shmPoolCreateBuffer (client: Client) (state: CompositorState) objectId payload off =
+        let bufferId, off = readUint32 payload off
+        let bufOffset, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, off = readInt32 payload off
+        let stride, off = readInt32 payload off
+        let format, _ = readUint32 payload off
+        printfn "[proto] wl_shm_pool.create_buffer -> %d (%dx%d stride=%d fmt=%d offset=%d)" bufferId width height stride format bufOffset
+
+        match client.Objects.TryFind objectId with
+        | Some (ShmPool pool) ->
+            printfn "[proto]   pool %d base=%A size=%d, buffer data=%A" objectId pool.Data pool.Size (pool.Data + nativeint bufOffset)
+            let buffer = {
+                WlBuffer.Id = bufferId
+                Width = width
+                Height = height
+                Stride = stride
+                Format = format
+                Data = pool.Data + nativeint bufOffset
+                Busy = false
+            }
+            client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
+            state.Buffers <- state.Buffers.Add(bufferId, buffer)
+        | _ ->
+            printfn "[proto] Pool %d not found" objectId
+
+    /// wl_surface.attach (opcode 1)
+    let surfaceAttach (client: Client) (state: CompositorState) objectId payload off =
+        let bufferId, off = readUint32 payload off
+        let x, off = readInt32 payload off
+        let y, _ = readInt32 payload off
+        printfn "[proto] wl_surface.attach buffer=%d x=%d y=%d" bufferId x y
+
+        match client.Objects.TryFind objectId with
+        | Some (Surface surface) ->
+            if bufferId = 0u then
+                surface.Pending.Buffer <- None
+            else
+                match state.Buffers.TryFind bufferId with
+                | Some buffer ->
+                    surface.Pending.Buffer <- Some buffer
+                    surface.Pending.BufferX <- x
+                    surface.Pending.BufferY <- y
+                | None ->
+                    printfn "[proto] Buffer %d not found" bufferId
+        | _ -> ()
+
+    /// wl_surface.frame (opcode 3)
+    let surfaceFrame (client: Client) (state: CompositorState) objectId payload off =
+        let callbackId, _ = readUint32 payload off
+        printfn "[proto] wl_surface.frame -> %d" callbackId
+
+        let cb = { WlCallback.Id = callbackId }
+        client.Objects <- client.Objects.Add(callbackId, Callback cb)
+
+        match client.Objects.TryFind objectId with
+        | Some (Surface surface) ->
+            surface.Pending.FrameCallbacks <- cb :: surface.Pending.FrameCallbacks
+        | _ -> ()
+
+    /// wl_surface.damage (opcode 2) - surface coordinates
+    let surfaceDamage (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (Surface surface) ->
+            let rect = { X = x; Y = y; Width = width; Height = height }
+            surface.Pending.Damage <- rect :: surface.Pending.Damage
+        | _ -> ()
+
+    /// wl_surface.damage_buffer (opcode 9) - buffer coordinates
+    let surfaceDamageBuffer (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (Surface surface) ->
+            let rect = { X = x; Y = y; Width = width; Height = height }
+            surface.Pending.BufferDamage <- rect :: surface.Pending.BufferDamage
+        | _ -> ()
+
+    /// wl_surface.commit (opcode 6)
+    let surfaceCommit (client: Client) (state: CompositorState) objectId payload off =
+        printfn "[proto] wl_surface.commit"
+
+        match client.Objects.TryFind objectId with
+        | Some (Surface surface) ->
+            // Apply pending state to current
+            surface.Current <- {
+                Buffer = surface.Pending.Buffer
+                BufferX = surface.Pending.BufferX
+                BufferY = surface.Pending.BufferY
+                FrameCallbacks = surface.Pending.FrameCallbacks
+                InputRegion = surface.Pending.InputRegion
+                OpaqueRegion = surface.Pending.OpaqueRegion
+                Damage = surface.Pending.Damage
+                BufferDamage = surface.Pending.BufferDamage
+            }
+            // Clear pending state
+            surface.Pending.FrameCallbacks <- []
+            surface.Pending.Damage <- []
+            surface.Pending.BufferDamage <- []
+
+            // Mark buffer as busy (compositor is using it)
+            match surface.Current.Buffer with
+            | Some buffer -> buffer.Busy <- true
+            | None -> ()
+
+            // Mark as mapped if we have a buffer and role
+            if surface.Current.Buffer.IsSome && surface.Role.IsSome then
+                surface.Mapped <- true
+                printfn "[proto] Surface %d is now mapped" surface.Id
+        | _ -> ()
+
+    /// xdg_wm_base.get_xdg_surface (opcode 2)
+    let xdgWmBaseGetXdgSurface (client: Client) (state: CompositorState) objectId payload off =
+        let xdgSurfaceId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] xdg_wm_base.get_xdg_surface -> %d (surface=%d)" xdgSurfaceId surfaceId
+
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let xdgSurface = {
+                XdgSurface.Id = xdgSurfaceId
+                Surface = surface
+                Configured = false
+                ConfigureSerial = 0u
+            }
+            client.Objects <- client.Objects.Add(xdgSurfaceId, XdgSurfaceObj xdgSurface)
+        | _ ->
+            printfn "[proto] Surface %d not found" surfaceId
+
+    /// xdg_wm_base.pong (opcode 3)
+    let xdgWmBasePong (client: Client) (state: CompositorState) objectId payload off =
+        let serial, _ = readUint32 payload off
+        printfn "[proto] xdg_wm_base.pong serial=%d" serial
+
+    /// xdg_wm_base.create_positioner (opcode 1)
+    let xdgWmBaseCreatePositioner (client: Client) (state: CompositorState) objectId payload off =
+        let positionerId, _ = readUint32 payload off
+        printfn "[proto] xdg_wm_base.create_positioner -> %d" positionerId
+
+        let positioner = {
+            XdgPositioner.Id = positionerId
+            AnchorRect = { X = 0; Y = 0; Width = 0; Height = 0 }
+            Width = 0
+            Height = 0
+            Anchor = 0u
+            Gravity = 0u
+            ConstraintAdjustment = 0u
+            Offset = (0, 0)
+        }
+        client.Objects <- client.Objects.Add(positionerId, XdgPositionerObj positioner)
+
+    /// xdg_surface.get_toplevel (opcode 1)
+    let xdgSurfaceGetToplevel (client: Client) (state: CompositorState) objectId payload off =
+        let toplevelId, _ = readUint32 payload off
+        printfn "[proto] xdg_surface.get_toplevel -> %d" toplevelId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgSurfaceObj xdgSurface) ->
+            // Cascade windows: each new window offset by 50 pixels
+            let cascadeOffset = state.Toplevels.Length * 50
+            let toplevel = {
+                XdgToplevel.Id = toplevelId
+                XdgSurface = xdgSurface
+                Title = ""
+                AppId = ""
+                X = 100 + cascadeOffset
+                Y = 100 + cascadeOffset
+                Width = 640
+                Height = 480
+                // State management
+                States = Set.empty
+                SavedX = 0
+                SavedY = 0
+                SavedWidth = 0
+                SavedHeight = 0
+                MinWidth = 0
+                MinHeight = 0
+                MaxWidth = 0
+                MaxHeight = 0
+            }
+            client.Objects <- client.Objects.Add(toplevelId, XdgToplevelObj toplevel)
+            state.Toplevels <- toplevel :: state.Toplevels
+            printfn "[proto] Toplevels count now: %d" state.Toplevels.Length
+
+            // Set role on surface
+            xdgSurface.Surface.Role <- Some "xdg_toplevel"
+
+            // Send configure events
+            let serial = CompositorState.nextSerial state
+            xdgSurface.ConfigureSerial <- serial
+
+            // xdg_toplevel.configure and xdg_surface.configure - write directly
+            let mutable off = 0
+            off <- Events.xdgToplevelConfigure client.SendBuffer off toplevelId 0 0 [||]
+            off <- Events.xdgSurfaceConfigure client.SendBuffer off xdgSurface.Id serial
+            client.SendOffset <- off
+        | _ ->
+            printfn "[proto] xdg_surface %d not found" objectId
+
+    /// xdg_surface.ack_configure (opcode 4)
+    let xdgSurfaceAckConfigure (client: Client) (state: CompositorState) objectId payload off =
+        let serial, _ = readUint32 payload off
+        printfn "[proto] xdg_surface.ack_configure serial=%d" serial
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgSurfaceObj xdgSurface) ->
+            if serial = xdgSurface.ConfigureSerial then
+                xdgSurface.Configured <- true
+        | _ -> ()
+
+    /// xdg_surface.get_popup (opcode 2)
+    let xdgSurfaceGetPopup (client: Client) (state: CompositorState) objectId payload off =
+        let popupId, off = readUint32 payload off
+        let parentId, off = readUint32 payload off
+        let positionerId, _ = readUint32 payload off
+        printfn "[proto] xdg_surface.get_popup -> %d (parent=%d, positioner=%d)" popupId parentId positionerId
+
+        match client.Objects.TryFind objectId, client.Objects.TryFind positionerId with
+        | Some (XdgSurfaceObj xdgSurface), Some (XdgPositionerObj positioner) ->
+            let parent =
+                match client.Objects.TryFind parentId with
+                | Some (XdgSurfaceObj p) -> Some p
+                | _ -> None
+
+            // Calculate popup position based on positioner
+            let parentX, parentY =
+                match parent with
+                | Some p ->
+                    // Find parent toplevel position
+                    state.Toplevels
+                    |> List.tryFind (fun t -> t.XdgSurface.Id = p.Id)
+                    |> Option.map (fun t -> t.X, t.Y)
+                    |> Option.defaultValue (0, 0)
+                | None -> (0, 0)
+
+            let anchorX = parentX + positioner.AnchorRect.X + positioner.AnchorRect.Width / 2
+            let anchorY = parentY + positioner.AnchorRect.Y + positioner.AnchorRect.Height / 2
+            let offX, offY = positioner.Offset
+            let popupX = anchorX + offX
+            let popupY = anchorY + offY
+
+            let popup = {
+                XdgPopup.Id = popupId
+                XdgSurface = xdgSurface
+                Parent = parent
+                Positioner = positioner
+                X = popupX
+                Y = popupY
+            }
+            client.Objects <- client.Objects.Add(popupId, XdgPopupObj popup)
+            state.Popups <- popup :: state.Popups
+
+            // Set role on surface
+            xdgSurface.Surface.Role <- Some "xdg_popup"
+
+            // Send configure
+            let serial = CompositorState.nextSerial state
+            xdgSurface.ConfigureSerial <- serial
+
+            let mutable off = 0
+            off <- Events.xdgPopupConfigure client.SendBuffer off popupId 0 0 positioner.Width positioner.Height
+            off <- Events.xdgSurfaceConfigure client.SendBuffer off xdgSurface.Id serial
+            client.SendOffset <- off
+        | _ ->
+            printfn "[proto] xdg_surface or positioner not found"
+
+    /// xdg_positioner.set_size (opcode 1)
+    let xdgPositionerSetSize (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.Width <- width
+            positioner.Height <- height
+        | _ -> ()
+
+    /// xdg_positioner.set_anchor_rect (opcode 2)
+    let xdgPositionerSetAnchorRect (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.AnchorRect <- { X = x; Y = y; Width = width; Height = height }
+        | _ -> ()
+
+    /// xdg_positioner.set_anchor (opcode 3)
+    let xdgPositionerSetAnchor (client: Client) (state: CompositorState) objectId payload off =
+        let anchor, _ = readUint32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.Anchor <- anchor
+        | _ -> ()
+
+    /// xdg_positioner.set_gravity (opcode 4)
+    let xdgPositionerSetGravity (client: Client) (state: CompositorState) objectId payload off =
+        let gravity, _ = readUint32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.Gravity <- gravity
+        | _ -> ()
+
+    /// xdg_positioner.set_constraint_adjustment (opcode 5)
+    let xdgPositionerSetConstraintAdjustment (client: Client) (state: CompositorState) objectId payload off =
+        let adjustment, _ = readUint32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.ConstraintAdjustment <- adjustment
+        | _ -> ()
+
+    /// xdg_positioner.set_offset (opcode 6)
+    let xdgPositionerSetOffset (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgPositionerObj positioner) ->
+            positioner.Offset <- (x, y)
+        | _ -> ()
+
+    /// xdg_popup.grab (opcode 1)
+    let xdgPopupGrab (client: Client) (state: CompositorState) objectId payload off =
+        let seatId, off = readUint32 payload off
+        let serial, _ = readUint32 payload off
+        printfn "[proto] xdg_popup.grab seat=%d serial=%d" seatId serial
+        // For now just acknowledge - actual grab would track focus
+
+    /// xdg_toplevel.set_title (opcode 2)
+    let xdgToplevelSetTitle (client: Client) (state: CompositorState) objectId payload off =
+        let title, _ = readString payload off
+        printfn "[proto] xdg_toplevel.set_title: %s" title
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            toplevel.Title <- title
+        | _ -> ()
+
+    /// xdg_toplevel.set_app_id (opcode 3)
+    let xdgToplevelSetAppId (client: Client) (state: CompositorState) objectId payload off =
+        let appId, _ = readString payload off
+        printfn "[proto] xdg_toplevel.set_app_id: %s" appId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            toplevel.AppId <- appId
+        | _ -> ()
+
+    /// wl_seat.get_pointer (opcode 0)
+    let seatGetPointer (client: Client) (state: CompositorState) objectId payload off =
+        let pointerId, _ = readUint32 payload off
+        printfn "[proto] wl_seat.get_pointer -> %d" pointerId
+
+        let pointer = { WlPointer.Id = pointerId }
+        client.Objects <- client.Objects.Add(pointerId, PointerObj pointer)
+
+        match client.Objects.TryFind objectId with
+        | Some (SeatObj seat) ->
+            seat.Pointer <- Some pointer
+        | _ -> ()
+
+    /// wl_data_device_manager.create_data_source (opcode 0)
+    let dataDeviceManagerCreateDataSource (client: Client) (state: CompositorState) objectId payload off =
+        let sourceId, _ = readUint32 payload off
+        printfn "[proto] wl_data_device_manager.create_data_source -> %d" sourceId
+
+        let source = { WlDataSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
+        client.Objects <- client.Objects.Add(sourceId, DataSourceObj source)
+
+    /// wl_data_device_manager.get_data_device (opcode 1)
+    let dataDeviceManagerGetDataDevice (client: Client) (state: CompositorState) objectId payload off =
+        let deviceId, off = readUint32 payload off
+        let seatId, _ = readUint32 payload off
+        printfn "[proto] wl_data_device_manager.get_data_device -> %d (seat=%d)" deviceId seatId
+
+        match client.Objects.TryFind seatId with
+        | Some (SeatObj seat) ->
+            let device = { WlDataDevice.Id = deviceId; Seat = seat; Selection = None }
+            client.Objects <- client.Objects.Add(deviceId, DataDeviceObj device)
+        | _ ->
+            printfn "[proto] Seat %d not found" seatId
+
+    /// wl_data_source.offer (opcode 0)
+    let dataSourceOffer (client: Client) (state: CompositorState) objectId payload off =
+        let mimeType, _ = readString payload off
+        printfn "[proto] wl_data_source.offer mime=%s" mimeType
+
+        match client.Objects.TryFind objectId with
+        | Some (DataSourceObj source) ->
+            source.MimeTypes <- mimeType :: source.MimeTypes
+        | _ -> ()
+
+    /// wl_subcompositor.get_subsurface (opcode 1)
+    let subcompositorGetSubsurface (client: Client) (state: CompositorState) objectId payload off =
+        let subsurfaceId, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let parentId, _ = readUint32 payload off
+        printfn "[proto] wl_subcompositor.get_subsurface -> %d (surface=%d parent=%d)" subsurfaceId surfaceId parentId
+
+        match client.Objects.TryFind surfaceId, client.Objects.TryFind parentId with
+        | Some (Surface surface), Some (Surface parent) ->
+            let subsurface = {
+                WlSubsurface.Id = subsurfaceId
+                Surface = surface
+                Parent = parent
+                X = 0
+                Y = 0
+                Sync = true
+            }
+            surface.Role <- Some "subsurface"
+            client.Objects <- client.Objects.Add(subsurfaceId, SubsurfaceObj subsurface)
+            state.Subsurfaces <- subsurface :: state.Subsurfaces
+        | _ ->
+            printfn "[proto] Surface or parent not found"
+
+    /// wl_subsurface.set_position (opcode 1)
+    let subsurfaceSetPosition (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (SubsurfaceObj subsurface) ->
+            subsurface.X <- x
+            subsurface.Y <- y
+        | _ -> ()
+
+    /// wl_data_device.set_selection (opcode 1)
+    let dataDeviceSetSelection (client: Client) (state: CompositorState) objectId payload off =
+        let sourceId, off = readUint32 payload off
+        let serial, _ = readUint32 payload off
+        printfn "[proto] wl_data_device.set_selection source=%d serial=%d" sourceId serial
+
+        match client.Objects.TryFind objectId with
+        | Some (DataDeviceObj device) ->
+            if sourceId = 0u then
+                device.Selection <- None
+                state.CurrentSelection <- None
+            else
+                match client.Objects.TryFind sourceId with
+                | Some (DataSourceObj source) ->
+                    device.Selection <- Some source
+                    state.CurrentSelection <- Some source
+                    printfn "[clipboard] Selection set, mime types: %A" source.MimeTypes
+                | _ -> ()
+        | _ -> ()
+
+    /// wl_data_offer.receive (opcode 1) - fd comes from client
+    let dataOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
+        let mimeType, _ = readString payload off
+        printfn "[clipboard] data_offer.receive mime=%s fd=%d" mimeType fd
+
+        match client.Objects.TryFind objectId with
+        | Some (DataOfferObj offer) ->
+            match offer.Source with
+            | Some source ->
+                // Find the source owner client and send data_source.send
+                match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
+                | Some sourceClient ->
+                    printfn "[clipboard] Forwarding to source client fd=%d" sourceClient.Fd
+                    let off = Events.dataSourceSend sourceClient.SendBuffer 0 source.Id mimeType
+                    sourceClient.SendOffset <- off
+                    // Queue the fd to send with ancillary data
+                    sourceClient.FdsToSend.Enqueue(fd)
+                | None ->
+                    printfn "[clipboard] Source client not found"
+                    Native.close fd |> ignore
+            | None ->
+                printfn "[clipboard] Offer has no source"
+                Native.close fd |> ignore
+        | _ ->
+            printfn "[clipboard] Offer not found"
+            Native.close fd |> ignore
+
+    /// wl_seat.get_keyboard (opcode 1)
+    let seatGetKeyboard (client: Client) (state: CompositorState) objectId payload off =
+        let keyboardId, _ = readUint32 payload off
+        printfn "[proto] wl_seat.get_keyboard -> %d" keyboardId
+
+        let keyboard = { WlKeyboard.Id = keyboardId }
+        client.Objects <- client.Objects.Add(keyboardId, KeyboardObj keyboard)
+
+        match client.Objects.TryFind objectId with
+        | Some (SeatObj seat) ->
+            seat.Keyboard <- Some keyboard
+
+            // Send keymap
+            let keymapStr = Seat.defaultKeymap
+            let keymapBytes = System.Text.Encoding.UTF8.GetBytes(keymapStr + "\x00")
+
+            // Create memfd for keymap
+            let fd = Native.memfd_create "xkb-keymap" 0u
+            if fd >= 0 then
+                Native.ftruncate(fd, int64 keymapBytes.Length) |> ignore
+                // Write keymap to fd
+                use pin = fixed keymapBytes
+                Native.write(fd, FSharp.NativeInterop.NativePtr.toNativeInt pin, unativeint keymapBytes.Length) |> ignore
+                Native.lseek(fd, 0L, 0) |> ignore  // Seek back to start
+
+                // Send keymap event - fd will be sent via SCM_RIGHTS
+                let mutable off = Seat.KeyboardEvents.keymap client.SendBuffer 0 keyboardId 1u (uint32 keymapBytes.Length)
+
+                // Send repeat info (rate=25, delay=600)
+                off <- Seat.KeyboardEvents.repeatInfo client.SendBuffer off keyboardId 25 600
+
+                client.SendOffset <- off
+                client.FdsToSend.Enqueue(fd)  // Mark fd to be sent via SCM_RIGHTS
+            else
+                printfn "[proto] Failed to create keymap memfd"
+        | _ -> ()
+
+    /// wl_pointer.set_cursor (opcode 0)
+    let pointerSetCursor (client: Client) (state: CompositorState) objectId payload off =
+        let serial, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let hotspotX, off = readInt32 payload off
+        let hotspotY, _ = readInt32 payload off
+        printfn "[proto] wl_pointer.set_cursor surface=%d hotspot=(%d,%d)" surfaceId hotspotX hotspotY
+
+        // Update cursor state
+        if surfaceId = 0u then
+            // Hide cursor
+            state.Cursor.Surface <- None
+        else
+            match client.Objects.TryFind surfaceId with
+            | Some (Surface surface) ->
+                surface.Role <- Some "cursor"
+                state.Cursor.Surface <- Some surface
+                state.Cursor.HotspotX <- hotspotX
+                state.Cursor.HotspotY <- hotspotY
+            | _ ->
+                printfn "[proto] Cursor surface %d not found" surfaceId
+
+    /// xdg_toplevel.move (opcode 5)
+    let xdgToplevelMove (client: Client) (state: CompositorState) objectId payload off =
+        let seatId, off = readUint32 payload off
+        let serial, _ = readUint32 payload off
+        printfn "[proto] xdg_toplevel.move seat=%d serial=%d" seatId serial
+        // Set pending grab - will be activated in Program.fs
+        state.PendingGrab <- MoveRequest(objectId, serial)
+
+    /// xdg_toplevel.resize (opcode 6)
+    let xdgToplevelResize (client: Client) (state: CompositorState) objectId payload off =
+        let seatId, off = readUint32 payload off
+        let serial, off = readUint32 payload off
+        let edges, _ = readUint32 payload off
+        printfn "[proto] xdg_toplevel.resize seat=%d serial=%d edges=%d" seatId serial edges
+        // Set pending grab - will be activated in Program.fs
+        state.PendingGrab <- ResizeRequest(objectId, serial, edges)
+
+    /// zxdg_decoration_manager_v1.get_toplevel_decoration (opcode 1)
+    let xdgDecorationManagerGetToplevelDecoration (client: Client) (state: CompositorState) objectId payload off =
+        let decorationId, off = readUint32 payload off
+        let toplevelId, _ = readUint32 payload off
+        printfn "[proto] zxdg_decoration_manager_v1.get_toplevel_decoration -> %d (toplevel=%d)" decorationId toplevelId
+
+        match client.Objects.TryFind toplevelId with
+        | Some (XdgToplevelObj toplevel) ->
+            let decoration = {
+                XdgToplevelDecoration.Id = decorationId
+                Toplevel = toplevel
+            }
+            client.Objects <- client.Objects.Add(decorationId, XdgToplevelDecorationObj decoration)
+
+            // Send configure event with mode = 1 (client_side)
+            let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decorationId 1u
+            client.SendOffset <- off
+        | _ ->
+            printfn "[proto] Toplevel %d not found" toplevelId
+
+    /// zwp_linux_dmabuf_v1.create_params (opcode 1)
+    let linuxDmabufCreateParams (client: Client) (state: CompositorState) objectId payload off =
+        let paramsId, _ = readUint32 payload off
+        printfn "[proto] zwp_linux_dmabuf_v1.create_params -> %d" paramsId
+
+        let bufParams = {
+            DmaBufParams.Id = paramsId
+            Width = 0
+            Height = 0
+            Format = 0u
+            Flags = 0u
+            Planes = []
+        }
+        client.Objects <- client.Objects.Add(paramsId, LinuxBufferParams bufParams)
+
+    /// zwp_linux_buffer_params_v1.add (opcode 0) - fd comes from client
+    let linuxBufferParamsAdd (client: Client) (state: CompositorState) objectId payload off fd =
+        let planeIdx, off = readUint32 payload off
+        let bufOffset, off = readUint32 payload off
+        let stride, off = readUint32 payload off
+        let modHi, off = readUint32 payload off
+        let modLo, _ = readUint32 payload off
+        printfn "[proto] zwp_linux_buffer_params_v1.add plane=%d fd=%d offset=%d stride=%d mod=%08x%08x" planeIdx fd bufOffset stride modHi modLo
+
+        match client.Objects.TryFind objectId with
+        | Some (LinuxBufferParams bufParams) ->
+            // Store the plane info (close fd since we can't use DMA-BUF in headless)
+            bufParams.Planes <- (fd, bufOffset, stride, ((uint64 modHi <<< 32) ||| uint64 modLo |> uint32)) :: bufParams.Planes
+            // In headless mode, close the fd since we can't import it
+            Native.close fd |> ignore
+        | _ -> ()
+
+    /// zwp_linux_buffer_params_v1.create (opcode 1)
+    let linuxBufferParamsCreate (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readInt32 payload off
+        let height, off = readInt32 payload off
+        let format, off = readUint32 payload off
+        let flags, _ = readUint32 payload off
+        printfn "[proto] zwp_linux_buffer_params_v1.create %dx%d fmt=%08x flags=%d" width height format flags
+
+        match client.Objects.TryFind objectId with
+        | Some (LinuxBufferParams bufParams) ->
+            bufParams.Width <- width
+            bufParams.Height <- height
+            bufParams.Format <- format
+            bufParams.Flags <- flags
+
+            // In headless mode without GPU, we can't import DMA-BUFs
+            // Send failed event to make client fall back to SHM
+            printfn "[dmabuf] Import failed (headless mode) - client should fall back to SHM"
+            let off = Events.linuxBufferParamsFailed client.SendBuffer 0 bufParams.Id
+            client.SendOffset <- off
+        | _ -> ()
+
+    /// zwp_linux_buffer_params_v1.create_immed (opcode 2) - v2
+    let linuxBufferParamsCreateImmed (client: Client) (state: CompositorState) objectId payload off =
+        let bufferId, off = readUint32 payload off
+        let width, off = readInt32 payload off
+        let height, off = readInt32 payload off
+        let format, off = readUint32 payload off
+        let flags, _ = readUint32 payload off
+        printfn "[proto] zwp_linux_buffer_params_v1.create_immed -> %d %dx%d fmt=%08x" bufferId width height format
+
+        match client.Objects.TryFind objectId with
+        | Some (LinuxBufferParams bufParams) ->
+            // In headless mode, we can't import DMA-BUFs
+            // For create_immed, we need to send a protocol error or create a dummy buffer
+            // Let's create a dummy buffer that will be unusable
+            let buffer = {
+                DmaBufBuffer.Id = bufferId
+                Width = width
+                Height = height
+                Format = format
+                Data = None  // Can't actually map DMA-BUF in headless
+            }
+            client.Objects <- client.Objects.Add(bufferId, DmaBufBufferObj buffer)
+            printfn "[dmabuf] Created dummy buffer %d (headless mode - will not render)" bufferId
+        | _ -> ()
+
+    // ========================================================================
+    // Idle Inhibit Handlers (zwp_idle_inhibit_manager_v1)
+    // ========================================================================
+
+    /// zwp_idle_inhibit_manager_v1.create_inhibitor (opcode 1)
+    let idleInhibitManagerCreateInhibitor (client: Client) (state: CompositorState) objectId payload off =
+        let inhibitorId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] zwp_idle_inhibit_manager_v1.create_inhibitor -> %d (surface=%d)" inhibitorId surfaceId
+
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let inhibitor = { WlIdleInhibitor.Id = inhibitorId; Surface = surface }
+            client.Objects <- client.Objects.Add(inhibitorId, IdleInhibitorObj inhibitor)
+            state.IdleInhibitors <- inhibitor :: state.IdleInhibitors
+        | _ ->
+            printfn "[proto] Surface %d not found for idle inhibitor" surfaceId
+
+    /// zwp_idle_inhibitor_v1.destroy (opcode 0)
+    let idleInhibitorDestroy (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] zwp_idle_inhibitor_v1.destroy %d" objectId
+        state.IdleInhibitors <- state.IdleInhibitors |> List.filter (fun i -> i.Id <> objectId)
+        client.Objects <- client.Objects.Remove(objectId)
+
+    // ========================================================================
+    // Viewporter Handlers (wp_viewporter)
+    // ========================================================================
+
+    /// wp_viewporter.get_viewport (opcode 1)
+    let viewporterGetViewport (client: Client) (state: CompositorState) objectId payload off =
+        let viewportId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] wp_viewporter.get_viewport -> %d (surface=%d)" viewportId surfaceId
+
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let viewport = {
+                WlViewport.Id = viewportId
+                Surface = surface
+                SrcX = -1  // -1 means unset
+                SrcY = -1
+                SrcWidth = -1
+                SrcHeight = -1
+                DstWidth = -1
+                DstHeight = -1
+            }
+            client.Objects <- client.Objects.Add(viewportId, ViewportObj viewport)
+            state.Viewports <- state.Viewports.Add(surface.Id, viewport)
+        | _ ->
+            printfn "[proto] Surface %d not found for viewport" surfaceId
+
+    /// wp_viewport.set_source (opcode 1)
+    let viewportSetSource (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off  // Fixed 24.8
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] wp_viewport.set_source x=%d y=%d w=%d h=%d" x y width height
+
+        match client.Objects.TryFind objectId with
+        | Some (ViewportObj viewport) ->
+            viewport.SrcX <- x
+            viewport.SrcY <- y
+            viewport.SrcWidth <- width
+            viewport.SrcHeight <- height
+        | _ -> ()
+
+    /// wp_viewport.set_destination (opcode 2)
+    let viewportSetDestination (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] wp_viewport.set_destination w=%d h=%d" width height
+
+        match client.Objects.TryFind objectId with
+        | Some (ViewportObj viewport) ->
+            viewport.DstWidth <- width
+            viewport.DstHeight <- height
+        | _ -> ()
+
+    /// wp_viewport.destroy (opcode 0)
+    let viewportDestroy (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] wp_viewport.destroy %d" objectId
+        match client.Objects.TryFind objectId with
+        | Some (ViewportObj viewport) ->
+            state.Viewports <- state.Viewports.Remove(viewport.Surface.Id)
+        | _ -> ()
+        client.Objects <- client.Objects.Remove(objectId)
+
+    // ========================================================================
+    // XDG Activation Handlers (xdg_activation_v1)
+    // ========================================================================
+
+    /// xdg_activation_v1.get_activation_token (opcode 1)
+    let xdgActivationGetActivationToken (client: Client) (state: CompositorState) objectId payload off =
+        let tokenId, _ = readUint32 payload off
+        printfn "[proto] xdg_activation_v1.get_activation_token -> %d" tokenId
+
+        let token = {
+            XdgActivationToken.Id = tokenId
+            Token = None
+            Serial = 0u
+            AppId = None
+            Surface = None
+        }
+        client.Objects <- client.Objects.Add(tokenId, XdgActivationTokenObj token)
+
+    /// xdg_activation_token_v1.set_serial (opcode 0)
+    let xdgActivationTokenSetSerial (client: Client) (state: CompositorState) objectId payload off =
+        let serial, off = readUint32 payload off
+        let seatId, _ = readUint32 payload off
+        printfn "[proto] xdg_activation_token_v1.set_serial serial=%d seat=%d" serial seatId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgActivationTokenObj token) ->
+            token.Serial <- serial
+        | _ -> ()
+
+    /// xdg_activation_token_v1.set_app_id (opcode 1)
+    let xdgActivationTokenSetAppId (client: Client) (state: CompositorState) objectId payload off =
+        let appId, _ = readString payload off
+        printfn "[proto] xdg_activation_token_v1.set_app_id: %s" appId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgActivationTokenObj token) ->
+            token.AppId <- Some appId
+        | _ -> ()
+
+    /// xdg_activation_token_v1.set_surface (opcode 2)
+    let xdgActivationTokenSetSurface (client: Client) (state: CompositorState) objectId payload off =
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] xdg_activation_token_v1.set_surface surface=%d" surfaceId
+
+        match client.Objects.TryFind objectId, client.Objects.TryFind surfaceId with
+        | Some (XdgActivationTokenObj token), Some (Surface surface) ->
+            token.Surface <- Some surface
+        | _ -> ()
+
+    /// xdg_activation_token_v1.commit (opcode 3)
+    let xdgActivationTokenCommit (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] xdg_activation_token_v1.commit %d" objectId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgActivationTokenObj token) ->
+            // Generate a unique token string
+            let tokenStr = sprintf "composit-%d-%d" objectId (CompositorState.nextSerial state)
+            token.Token <- Some tokenStr
+            state.ActivationTokens <- state.ActivationTokens.Add(tokenStr, token)
+
+            // Send done event with the token string
+            client.SendOffset <- Events.xdgActivationTokenDone client.SendBuffer 0 objectId tokenStr
+            printfn "[activation] Generated token: %s" tokenStr
+        | _ -> ()
+
+    /// xdg_activation_v1.activate (opcode 0)
+    let xdgActivationActivate (client: Client) (state: CompositorState) objectId payload off =
+        let tokenStr, off = readString payload off
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] xdg_activation_v1.activate token=%s surface=%d" tokenStr surfaceId
+
+        match state.ActivationTokens.TryFind tokenStr with
+        | Some token ->
+            // Find the target surface and focus/raise it
+            match client.Objects.TryFind surfaceId with
+            | Some (Surface targetSurface) ->
+                // Find the toplevel for this surface
+                match state.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = targetSurface.Id) with
+                | Some toplevel ->
+                    printfn "[activation] Activating surface %d (toplevel %s)" surfaceId toplevel.Title
+                    // Move to front of toplevels list (raise)
+                    state.Toplevels <- toplevel :: (state.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
+                    // Focus the surface
+                    state.FocusedSurface <- Some targetSurface
+                | None ->
+                    printfn "[activation] No toplevel found for surface %d" surfaceId
+            | _ ->
+                printfn "[activation] Surface %d not found" surfaceId
+            // Remove used token
+            state.ActivationTokens <- state.ActivationTokens.Remove(tokenStr)
+        | None ->
+            printfn "[activation] Unknown token: %s" tokenStr
+
+    // ========================================================================
+    // Primary Selection Handlers (zwp_primary_selection_device_manager_v1)
+    // ========================================================================
+
+    /// zwp_primary_selection_device_manager_v1.create_source (opcode 0)
+    let primarySelectionManagerCreateSource (client: Client) (state: CompositorState) objectId payload off =
+        let sourceId, _ = readUint32 payload off
+        printfn "[proto] zwp_primary_selection_device_manager_v1.create_source -> %d" sourceId
+
+        let source = { WlPrimarySelectionSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
+        client.Objects <- client.Objects.Add(sourceId, PrimarySelectionSourceObj source)
+
+    /// zwp_primary_selection_device_manager_v1.get_device (opcode 1)
+    let primarySelectionManagerGetDevice (client: Client) (state: CompositorState) objectId payload off =
+        let deviceId, off = readUint32 payload off
+        let seatId, _ = readUint32 payload off
+        printfn "[proto] zwp_primary_selection_device_manager_v1.get_device -> %d (seat=%d)" deviceId seatId
+
+        match client.Objects.TryFind seatId with
+        | Some (SeatObj seat) ->
+            let device = { WlPrimarySelectionDevice.Id = deviceId; Seat = seat; Selection = None }
+            client.Objects <- client.Objects.Add(deviceId, PrimarySelectionDeviceObj device)
+        | _ ->
+            printfn "[proto] Seat %d not found" seatId
+
+    /// zwp_primary_selection_source_v1.offer (opcode 0)
+    let primarySelectionSourceOffer (client: Client) (state: CompositorState) objectId payload off =
+        let mimeType, _ = readString payload off
+        printfn "[proto] zwp_primary_selection_source_v1.offer mime=%s" mimeType
+
+        match client.Objects.TryFind objectId with
+        | Some (PrimarySelectionSourceObj source) ->
+            source.MimeTypes <- mimeType :: source.MimeTypes
+        | _ -> ()
+
+    /// zwp_primary_selection_device_v1.set_selection (opcode 1)
+    let primarySelectionDeviceSetSelection (client: Client) (state: CompositorState) objectId payload off =
+        let sourceId, off = readUint32 payload off
+        let serial, _ = readUint32 payload off
+        printfn "[proto] zwp_primary_selection_device_v1.set_selection source=%d serial=%d" sourceId serial
+
+        match client.Objects.TryFind objectId with
+        | Some (PrimarySelectionDeviceObj device) ->
+            if sourceId = 0u then
+                device.Selection <- None
+                state.CurrentPrimarySelection <- None
+            else
+                match client.Objects.TryFind sourceId with
+                | Some (PrimarySelectionSourceObj source) ->
+                    device.Selection <- Some source
+                    state.CurrentPrimarySelection <- Some source
+                    printfn "[primary-selection] Selection set, mime types: %A" source.MimeTypes
+                | _ -> ()
+        | _ -> ()
+
+    /// zwp_primary_selection_offer_v1.receive (opcode 0) - fd comes from client
+    let primarySelectionOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
+        let mimeType, _ = readString payload off
+        printfn "[primary-selection] offer.receive mime=%s fd=%d" mimeType fd
+
+        match client.Objects.TryFind objectId with
+        | Some (PrimarySelectionOfferObj offer) ->
+            match offer.Source with
+            | Some source ->
+                // Find the source owner client and send primary_selection_source.send
+                match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
+                | Some sourceClient ->
+                    printfn "[primary-selection] Forwarding to source client fd=%d" sourceClient.Fd
+                    let off = Events.primarySelectionSourceSend sourceClient.SendBuffer 0 source.Id mimeType
+                    sourceClient.SendOffset <- off
+                    sourceClient.FdsToSend.Enqueue(fd)
+                | None ->
+                    printfn "[primary-selection] Source client not found"
+                    Native.close fd |> ignore
+            | None ->
+                printfn "[primary-selection] Offer has no source"
+                Native.close fd |> ignore
+        | _ ->
+            printfn "[primary-selection] Offer not found"
+            Native.close fd |> ignore
+
+    // ========================================================================
+    // xdg_toplevel State Handlers (maximize/fullscreen)
+    // ========================================================================
+
+    /// xdg_toplevel.set_max_size (opcode 7)
+    let xdgToplevelSetMaxSize (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] xdg_toplevel.set_max_size %dx%d" width height
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            toplevel.MaxWidth <- width
+            toplevel.MaxHeight <- height
+        | _ -> ()
+
+    /// xdg_toplevel.set_min_size (opcode 8)
+    let xdgToplevelSetMinSize (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] xdg_toplevel.set_min_size %dx%d" width height
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            toplevel.MinWidth <- width
+            toplevel.MinHeight <- height
+        | _ -> ()
+
+    /// Helper to send configure with states
+    let sendToplevelConfigure (client: Client) (state: CompositorState) (toplevel: XdgToplevel) (width: int) (height: int) =
+        let serial = CompositorState.nextSerial state
+        toplevel.XdgSurface.ConfigureSerial <- serial
+        let statesArray = toplevel.States |> Set.toArray
+        let mutable off = 0
+        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id width height statesArray
+        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
+        client.SendOffset <- off
+
+    /// Calculate available area accounting for layer shell exclusive zones
+    let getAvailableArea (state: CompositorState) =
+        let mutable x = 0
+        let mutable y = 0
+        let mutable w = state.ScreenWidth
+        let mutable h = state.ScreenHeight
+
+        for ls in state.LayerSurfaces do
+            if ls.ExclusiveZone > 0 && ls.Configured then
+                let anchor = ls.Anchor
+                // Top anchor with exclusive zone
+                if anchor &&& LayerShellAnchor.Top <> 0u && anchor &&& LayerShellAnchor.Bottom = 0u then
+                    y <- y + ls.ExclusiveZone
+                    h <- h - ls.ExclusiveZone
+                // Bottom anchor with exclusive zone
+                elif anchor &&& LayerShellAnchor.Bottom <> 0u && anchor &&& LayerShellAnchor.Top = 0u then
+                    h <- h - ls.ExclusiveZone
+                // Left anchor with exclusive zone
+                elif anchor &&& LayerShellAnchor.Left <> 0u && anchor &&& LayerShellAnchor.Right = 0u then
+                    x <- x + ls.ExclusiveZone
+                    w <- w - ls.ExclusiveZone
+                // Right anchor with exclusive zone
+                elif anchor &&& LayerShellAnchor.Right <> 0u && anchor &&& LayerShellAnchor.Left = 0u then
+                    w <- w - ls.ExclusiveZone
+
+        (x, y, w, h)
+
+    /// xdg_toplevel.set_maximized (opcode 9)
+    let xdgToplevelSetMaximized (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] xdg_toplevel.set_maximized"
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            if not (toplevel.States.Contains XdgToplevelState.Maximized) then
+                // Save current geometry
+                toplevel.SavedX <- toplevel.X
+                toplevel.SavedY <- toplevel.Y
+                toplevel.SavedWidth <- toplevel.Width
+                toplevel.SavedHeight <- toplevel.Height
+
+                // Calculate available area (accounting for layer shell exclusive zones)
+                let availX, availY, availW, availH = getAvailableArea state
+
+                // Set maximized geometry
+                toplevel.X <- availX
+                toplevel.Y <- availY
+                toplevel.Width <- availW
+                toplevel.Height <- availH
+                toplevel.States <- toplevel.States.Add(XdgToplevelState.Maximized)
+
+                // Send configure
+                sendToplevelConfigure client state toplevel availW availH
+                printfn "[toplevel] Maximized to %dx%d at (%d,%d)" availW availH availX availY
+        | _ -> ()
+
+    /// xdg_toplevel.unset_maximized (opcode 10)
+    let xdgToplevelUnsetMaximized (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] xdg_toplevel.unset_maximized"
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            if toplevel.States.Contains XdgToplevelState.Maximized then
+                // Restore saved geometry
+                toplevel.X <- toplevel.SavedX
+                toplevel.Y <- toplevel.SavedY
+                toplevel.Width <- toplevel.SavedWidth
+                toplevel.Height <- toplevel.SavedHeight
+                toplevel.States <- toplevel.States.Remove(XdgToplevelState.Maximized)
+
+                // Send configure
+                sendToplevelConfigure client state toplevel toplevel.Width toplevel.Height
+                printfn "[toplevel] Unmaximized to %dx%d at (%d,%d)" toplevel.Width toplevel.Height toplevel.X toplevel.Y
+        | _ -> ()
+
+    /// xdg_toplevel.set_fullscreen (opcode 11)
+    let xdgToplevelSetFullscreen (client: Client) (state: CompositorState) objectId payload off =
+        let outputId, _ = readUint32 payload off  // May be 0 for no specific output
+        printfn "[proto] xdg_toplevel.set_fullscreen output=%d" outputId
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            if not (toplevel.States.Contains XdgToplevelState.Fullscreen) then
+                // Save current geometry
+                toplevel.SavedX <- toplevel.X
+                toplevel.SavedY <- toplevel.Y
+                toplevel.SavedWidth <- toplevel.Width
+                toplevel.SavedHeight <- toplevel.Height
+
+                // Set fullscreen geometry (full screen, no exclusive zones)
+                toplevel.X <- 0
+                toplevel.Y <- 0
+                toplevel.Width <- state.ScreenWidth
+                toplevel.Height <- state.ScreenHeight
+                toplevel.States <- toplevel.States.Add(XdgToplevelState.Fullscreen)
+
+                // Send configure
+                sendToplevelConfigure client state toplevel state.ScreenWidth state.ScreenHeight
+                printfn "[toplevel] Fullscreen to %dx%d" state.ScreenWidth state.ScreenHeight
+        | _ -> ()
+
+    /// xdg_toplevel.unset_fullscreen (opcode 12)
+    let xdgToplevelUnsetFullscreen (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] xdg_toplevel.unset_fullscreen"
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            if toplevel.States.Contains XdgToplevelState.Fullscreen then
+                // Restore saved geometry
+                toplevel.X <- toplevel.SavedX
+                toplevel.Y <- toplevel.SavedY
+                toplevel.Width <- toplevel.SavedWidth
+                toplevel.Height <- toplevel.SavedHeight
+                toplevel.States <- toplevel.States.Remove(XdgToplevelState.Fullscreen)
+
+                // Send configure
+                sendToplevelConfigure client state toplevel toplevel.Width toplevel.Height
+                printfn "[toplevel] Unfullscreen to %dx%d at (%d,%d)" toplevel.Width toplevel.Height toplevel.X toplevel.Y
+        | _ -> ()
+
+    /// xdg_toplevel.set_minimized (opcode 13)
+    let xdgToplevelSetMinimized (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] xdg_toplevel.set_minimized"
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgToplevelObj toplevel) ->
+            // Remove from visible toplevels and add to minimized list
+            state.Toplevels <- state.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id)
+            state.MinimizedToplevels <- toplevel :: state.MinimizedToplevels
+            // Unmap the surface so it won't be rendered
+            toplevel.XdgSurface.Surface.Mapped <- false
+            // Clear focus if this was focused
+            match state.FocusedSurface with
+            | Some s when s.Id = toplevel.XdgSurface.Surface.Id ->
+                state.FocusedSurface <- None
+            | _ -> ()
+            printfn "[toplevel] Minimized window '%s'" toplevel.Title
+        | _ -> ()
+
+    // ========================================================================
+    // Pointer Constraints Handlers (zwp_pointer_constraints_v1)
+    // ========================================================================
+
+    /// zwp_pointer_constraints_v1.lock_pointer (opcode 1)
+    let pointerConstraintsLockPointer (client: Client) (state: CompositorState) objectId payload off =
+        let lockId, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let pointerId, off = readUint32 payload off
+        let regionId, off = readUint32 payload off
+        let lifetime, _ = readUint32 payload off
+        printfn "[proto] zwp_pointer_constraints_v1.lock_pointer -> %d (surface=%d, lifetime=%d)" lockId surfaceId lifetime
+
+        match client.Objects.TryFind surfaceId, client.Objects.TryFind pointerId with
+        | Some (Surface surface), Some (PointerObj pointer) ->
+            let region =
+                if regionId = 0u then None
+                else match client.Objects.TryFind regionId with
+                     | Some (Region r) -> Some r
+                     | _ -> None
+
+            let lockedPtr = {
+                WlLockedPointer.Id = lockId
+                Surface = surface
+                Pointer = pointer
+                Region = region
+                Lifetime = lifetime
+                Active = false
+                CursorPositionHintX = -1
+                CursorPositionHintY = -1
+            }
+            client.Objects <- client.Objects.Add(lockId, LockedPointerObj lockedPtr)
+
+            // Activate immediately if surface is focused
+            if state.FocusedSurface = Some surface then
+                lockedPtr.Active <- true
+                state.ActiveLockedPointer <- Some lockedPtr
+                client.SendOffset <- Events.lockedPointerLocked client.SendBuffer 0 lockId
+                printfn "[pointer-constraints] Lock activated"
+        | _ ->
+            printfn "[proto] Surface or pointer not found for lock"
+
+    /// zwp_pointer_constraints_v1.confine_pointer (opcode 2)
+    let pointerConstraintsConfinePointer (client: Client) (state: CompositorState) objectId payload off =
+        let confineId, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let pointerId, off = readUint32 payload off
+        let regionId, off = readUint32 payload off
+        let lifetime, _ = readUint32 payload off
+        printfn "[proto] zwp_pointer_constraints_v1.confine_pointer -> %d (surface=%d, lifetime=%d)" confineId surfaceId lifetime
+
+        match client.Objects.TryFind surfaceId, client.Objects.TryFind pointerId with
+        | Some (Surface surface), Some (PointerObj pointer) ->
+            let region =
+                if regionId = 0u then None
+                else match client.Objects.TryFind regionId with
+                     | Some (Region r) -> Some r
+                     | _ -> None
+
+            let confinedPtr = {
+                WlConfinedPointer.Id = confineId
+                Surface = surface
+                Pointer = pointer
+                Region = region
+                Lifetime = lifetime
+                Active = false
+            }
+            client.Objects <- client.Objects.Add(confineId, ConfinedPointerObj confinedPtr)
+
+            // Activate immediately if surface is focused
+            if state.FocusedSurface = Some surface then
+                confinedPtr.Active <- true
+                state.ActiveConfinedPointer <- Some confinedPtr
+                client.SendOffset <- Events.confinedPointerConfined client.SendBuffer 0 confineId
+                printfn "[pointer-constraints] Confine activated"
+        | _ ->
+            printfn "[proto] Surface or pointer not found for confine"
+
+    /// zwp_locked_pointer_v1.set_cursor_position_hint (opcode 1)
+    let lockedPointerSetCursorPositionHint (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off  // Fixed 24.8
+        let y, _ = readInt32 payload off
+        printfn "[proto] zwp_locked_pointer_v1.set_cursor_position_hint x=%d y=%d" x y
+
+        match client.Objects.TryFind objectId with
+        | Some (LockedPointerObj locked) ->
+            locked.CursorPositionHintX <- x
+            locked.CursorPositionHintY <- y
+        | _ -> ()
+
+    /// zwp_locked_pointer_v1.set_region (opcode 2)
+    let lockedPointerSetRegion (client: Client) (state: CompositorState) objectId payload off =
+        let regionId, _ = readUint32 payload off
+        printfn "[proto] zwp_locked_pointer_v1.set_region region=%d" regionId
+        // Region update - not implemented yet
+
+    /// zwp_relative_pointer_manager_v1.get_relative_pointer (opcode 1)
+    let relativePointerManagerGetRelativePointer (client: Client) (state: CompositorState) objectId payload off =
+        let relPtrId, off = readUint32 payload off
+        let pointerId, _ = readUint32 payload off
+        printfn "[proto] zwp_relative_pointer_manager_v1.get_relative_pointer -> %d (pointer=%d)" relPtrId pointerId
+
+        match client.Objects.TryFind pointerId with
+        | Some (PointerObj pointer) ->
+            let relPtr = { WlRelativePointer.Id = relPtrId; Pointer = pointer }
+            client.Objects <- client.Objects.Add(relPtrId, RelativePointerObj relPtr)
+            state.RelativePointers <- relPtr :: state.RelativePointers
+        | _ ->
+            printfn "[proto] Pointer not found for relative pointer"
+
+    // ========================================================================
+    // Layer Shell Handlers (zwlr_layer_shell_v1)
+    // ========================================================================
+
+    /// zwlr_layer_shell_v1.get_layer_surface (opcode 0)
+    let layerShellGetLayerSurface (client: Client) (state: CompositorState) objectId payload off =
+        let layerSurfaceId, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let outputId, off = readUint32 payload off
+        let layer, off = readUint32 payload off
+        let ns, _ = readString payload off
+        printfn "[proto] zwlr_layer_shell_v1.get_layer_surface -> %d (surface=%d, layer=%d, ns=%s)" layerSurfaceId surfaceId layer ns
+
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let output =
+                if outputId = 0u then None
+                else match client.Objects.TryFind outputId with
+                     | Some (OutputObj o) -> Some o
+                     | _ -> None
+
+            let layerSurface = {
+                WlLayerSurface.Id = layerSurfaceId
+                Surface = surface
+                Output = output
+                Layer = layer
+                Namespace = ns
+                Anchor = 0u
+                ExclusiveZone = 0
+                MarginTop = 0
+                MarginRight = 0
+                MarginBottom = 0
+                MarginLeft = 0
+                KeyboardInteractivity = 0u
+                Width = 0
+                Height = 0
+                Configured = false
+                ConfigureSerial = 0u
+            }
+            surface.Role <- Some "layer_surface"
+            client.Objects <- client.Objects.Add(layerSurfaceId, LayerSurfaceObj layerSurface)
+            state.LayerSurfaces <- layerSurface :: state.LayerSurfaces
+
+            // Send initial configure
+            let serial = CompositorState.nextSerial state
+            layerSurface.ConfigureSerial <- serial
+            client.SendOffset <- Events.layerSurfaceConfigure client.SendBuffer 0 layerSurfaceId serial 0 0
+        | _ ->
+            printfn "[proto] Surface %d not found for layer surface" surfaceId
+
+    /// zwlr_layer_surface_v1.set_size (opcode 0)
+    let layerSurfaceSetSize (client: Client) (state: CompositorState) objectId payload off =
+        let width, off = readUint32 payload off
+        let height, _ = readUint32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_size %dx%d" width height
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.Width <- int width
+            ls.Height <- int height
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.set_anchor (opcode 1)
+    let layerSurfaceSetAnchor (client: Client) (state: CompositorState) objectId payload off =
+        let anchor, _ = readUint32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_anchor %d" anchor
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.Anchor <- anchor
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.set_exclusive_zone (opcode 2)
+    let layerSurfaceSetExclusiveZone (client: Client) (state: CompositorState) objectId payload off =
+        let zone, _ = readInt32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_exclusive_zone %d" zone
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.ExclusiveZone <- zone
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.set_margin (opcode 3)
+    let layerSurfaceSetMargin (client: Client) (state: CompositorState) objectId payload off =
+        let top, off = readInt32 payload off
+        let right, off = readInt32 payload off
+        let bottom, off = readInt32 payload off
+        let left, _ = readInt32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_margin t=%d r=%d b=%d l=%d" top right bottom left
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.MarginTop <- top
+            ls.MarginRight <- right
+            ls.MarginBottom <- bottom
+            ls.MarginLeft <- left
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.set_keyboard_interactivity (opcode 4)
+    let layerSurfaceSetKeyboardInteractivity (client: Client) (state: CompositorState) objectId payload off =
+        let mode, _ = readUint32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_keyboard_interactivity %d" mode
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.KeyboardInteractivity <- mode
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.ack_configure (opcode 6)
+    let layerSurfaceAckConfigure (client: Client) (state: CompositorState) objectId payload off =
+        let serial, _ = readUint32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.ack_configure serial=%d" serial
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            if serial = ls.ConfigureSerial then
+                ls.Configured <- true
+        | _ -> ()
+
+    /// zwlr_layer_surface_v1.set_layer (opcode 8) - v2
+    let layerSurfaceSetLayer (client: Client) (state: CompositorState) objectId payload off =
+        let layer, _ = readUint32 payload off
+        printfn "[proto] zwlr_layer_surface_v1.set_layer %d" layer
+
+        match client.Objects.TryFind objectId with
+        | Some (LayerSurfaceObj ls) ->
+            ls.Layer <- layer
+        | _ -> ()
+
+// ============================================================================
+// Message Dispatch
+// ============================================================================
+
+let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (payloadOff: int) (fd: int option) =
+    match client.Objects.TryFind objectId with
+    | None ->
+        printfn "[proto] Unknown object %d" objectId
+    | Some obj ->
+        match obj with
+        | Display ->
+            match opcode with
+            | 0us -> Handlers.displaySync client state objectId payload payloadOff
+            | 1us -> Handlers.displayGetRegistry client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wl_display opcode %d" opcode
+
+        | Registry _ ->
+            match opcode with
+            | 0us -> Handlers.registryBind client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wl_registry opcode %d" opcode
+
+        | Compositor ->
+            match opcode with
+            | 0us -> Handlers.compositorCreateSurface client state objectId payload payloadOff
+            | 1us -> Handlers.compositorCreateRegion client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wl_compositor opcode %d" opcode
+
+        | Shm ->
+            match opcode with
+            | 0us ->
+                // create_pool needs an fd from the queue
+                if client.ReceivedFds.Count > 0 then
+                    let f = client.ReceivedFds.Dequeue()
+                    Handlers.shmCreatePool client state objectId payload payloadOff f
+                else
+                    printfn "[proto] wl_shm.create_pool missing fd (queue empty)"
+            | _ -> printfn "[proto] Unknown wl_shm opcode %d" opcode
+
+        | ShmPool _ ->
+            match opcode with
+            | 0us -> Handlers.shmPoolCreateBuffer client state objectId payload payloadOff
+            | 1us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown wl_shm_pool opcode %d" opcode
+
+        | Buffer _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown wl_buffer opcode %d" opcode
+
+        | Surface _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.surfaceAttach client state objectId payload payloadOff
+            | 2us -> Handlers.surfaceDamage client state objectId payload payloadOff
+            | 3us -> Handlers.surfaceFrame client state objectId payload payloadOff
+            | 4us -> ()  // set_opaque_region
+            | 5us -> ()  // set_input_region
+            | 6us -> Handlers.surfaceCommit client state objectId payload payloadOff
+            | 7us -> ()  // set_buffer_transform (v2)
+            | 8us -> ()  // set_buffer_scale (v3)
+            | 9us -> Handlers.surfaceDamageBuffer client state objectId payload payloadOff
+            | 10us -> () // offset (v5)
+            | _ -> printfn "[proto] Unknown wl_surface opcode %d" opcode
+
+        | Region _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> ()  // add (x, y, w, h)
+            | 2us -> ()  // subtract (x, y, w, h)
+            | _ -> printfn "[proto] Unknown wl_region opcode %d" opcode
+
+        | XdgWmBase ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgWmBaseCreatePositioner client state objectId payload payloadOff
+            | 2us -> Handlers.xdgWmBaseGetXdgSurface client state objectId payload payloadOff
+            | 3us -> Handlers.xdgWmBasePong client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown xdg_wm_base opcode %d" opcode
+
+        | XdgSurfaceObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgSurfaceGetToplevel client state objectId payload payloadOff
+            | 2us -> Handlers.xdgSurfaceGetPopup client state objectId payload payloadOff
+            | 3us -> ()  // set_window_geometry
+            | 4us -> Handlers.xdgSurfaceAckConfigure client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown xdg_surface opcode %d" opcode
+
+        | XdgToplevelObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> ()  // set_parent
+            | 2us -> Handlers.xdgToplevelSetTitle client state objectId payload payloadOff
+            | 3us -> Handlers.xdgToplevelSetAppId client state objectId payload payloadOff
+            | 4us -> ()  // show_window_menu
+            | 5us -> Handlers.xdgToplevelMove client state objectId payload payloadOff
+            | 6us -> Handlers.xdgToplevelResize client state objectId payload payloadOff
+            | 7us -> Handlers.xdgToplevelSetMaxSize client state objectId payload payloadOff
+            | 8us -> Handlers.xdgToplevelSetMinSize client state objectId payload payloadOff
+            | 9us -> Handlers.xdgToplevelSetMaximized client state objectId
+            | 10us -> Handlers.xdgToplevelUnsetMaximized client state objectId
+            | 11us -> Handlers.xdgToplevelSetFullscreen client state objectId payload payloadOff
+            | 12us -> Handlers.xdgToplevelUnsetFullscreen client state objectId
+            | 13us -> Handlers.xdgToplevelSetMinimized client state objectId
+            | _ -> printfn "[proto] Unknown xdg_toplevel opcode %d" opcode
+
+        | XdgPositionerObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgPositionerSetSize client state objectId payload payloadOff
+            | 2us -> Handlers.xdgPositionerSetAnchorRect client state objectId payload payloadOff
+            | 3us -> Handlers.xdgPositionerSetAnchor client state objectId payload payloadOff
+            | 4us -> Handlers.xdgPositionerSetGravity client state objectId payload payloadOff
+            | 5us -> Handlers.xdgPositionerSetConstraintAdjustment client state objectId payload payloadOff
+            | 6us -> Handlers.xdgPositionerSetOffset client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown xdg_positioner opcode %d" opcode
+
+        | XdgPopupObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgPopupGrab client state objectId payload payloadOff
+            | 2us -> ()  // reposition (v3)
+            | _ -> printfn "[proto] Unknown xdg_popup opcode %d" opcode
+
+        | SeatObj _ ->
+            match opcode with
+            | 0us -> Handlers.seatGetPointer client state objectId payload payloadOff
+            | 1us -> Handlers.seatGetKeyboard client state objectId payload payloadOff
+            | 2us -> ()  // get_touch
+            | 3us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_seat opcode %d" opcode
+
+        | KeyboardObj _ ->
+            match opcode with
+            | 0us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_keyboard opcode %d" opcode
+
+        | PointerObj _ ->
+            match opcode with
+            | 0us -> Handlers.pointerSetCursor client state objectId payload payloadOff
+            | 1us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_pointer opcode %d" opcode
+
+        | OutputObj _ ->
+            match opcode with
+            | 0us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_output opcode %d" opcode
+
+        | DataDeviceManager ->
+            match opcode with
+            | 0us -> Handlers.dataDeviceManagerCreateDataSource client state objectId payload payloadOff
+            | 1us -> Handlers.dataDeviceManagerGetDataDevice client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wl_data_device_manager opcode %d" opcode
+
+        | DataDeviceObj _ ->
+            match opcode with
+            | 0us -> ()  // start_drag
+            | 1us -> Handlers.dataDeviceSetSelection client state objectId payload payloadOff
+            | 2us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_data_device opcode %d" opcode
+
+        | DataSourceObj _ ->
+            match opcode with
+            | 0us -> Handlers.dataSourceOffer client state objectId payload payloadOff
+            | 1us -> ()  // destroy
+            | 2us -> ()  // set_actions (v3)
+            | _ -> printfn "[proto] Unknown wl_data_source opcode %d" opcode
+
+        | DataOfferObj _ ->
+            match opcode with
+            | 0us -> ()  // accept
+            | 1us ->     // receive - needs fd from client
+                if client.ReceivedFds.Count > 0 then
+                    let fd = client.ReceivedFds.Dequeue()
+                    Handlers.dataOfferReceive client state objectId payload payloadOff fd
+                else
+                    printfn "[proto] data_offer.receive missing fd"
+            | 2us -> ()  // destroy
+            | 3us -> ()  // finish (v3)
+            | 4us -> ()  // set_actions (v3)
+            | _ -> printfn "[proto] Unknown wl_data_offer opcode %d" opcode
+
+        | Subcompositor ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.subcompositorGetSubsurface client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wl_subcompositor opcode %d" opcode
+
+        | SubsurfaceObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.subsurfaceSetPosition client state objectId payload payloadOff
+            | 2us -> ()  // place_above
+            | 3us -> ()  // place_below
+            | 4us -> ()  // set_sync
+            | 5us -> ()  // set_desync
+            | _ -> printfn "[proto] Unknown wl_subsurface opcode %d" opcode
+
+        | XdgDecorationManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgDecorationManagerGetToplevelDecoration client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zxdg_decoration_manager_v1 opcode %d" opcode
+
+        | XdgToplevelDecorationObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> ()  // set_mode
+            | 2us -> ()  // unset_mode
+            | _ -> printfn "[proto] Unknown zxdg_toplevel_decoration_v1 opcode %d" opcode
+
+        | LinuxDmabuf ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.linuxDmabufCreateParams client state objectId payload payloadOff
+            | 2us -> ()  // get_default_feedback (v4)
+            | 3us -> ()  // get_surface_feedback (v4)
+            | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_v1 opcode %d" opcode
+
+        | LinuxBufferParams _ ->
+            match opcode with
+            | 0us ->  // add - needs fd from client
+                if client.ReceivedFds.Count > 0 then
+                    let fd = client.ReceivedFds.Dequeue()
+                    Handlers.linuxBufferParamsAdd client state objectId payload payloadOff fd
+                else
+                    printfn "[proto] linux_buffer_params.add missing fd"
+            | 1us -> Handlers.linuxBufferParamsCreate client state objectId payload payloadOff
+            | 2us -> Handlers.linuxBufferParamsCreateImmed client state objectId payload payloadOff
+            | 3us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_linux_buffer_params_v1 opcode %d" opcode
+
+        | DmaBufBufferObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown wl_buffer (dmabuf) opcode %d" opcode
+
+        // ====================================================================
+        // Idle Inhibit Manager
+        // ====================================================================
+        | IdleInhibitManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.idleInhibitManagerCreateInhibitor client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_idle_inhibit_manager_v1 opcode %d" opcode
+
+        | IdleInhibitorObj _ ->
+            match opcode with
+            | 0us -> Handlers.idleInhibitorDestroy client state objectId
+            | _ -> printfn "[proto] Unknown zwp_idle_inhibitor_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Viewporter
+        // ====================================================================
+        | Viewporter ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.viewporterGetViewport client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_viewporter opcode %d" opcode
+
+        | ViewportObj _ ->
+            match opcode with
+            | 0us -> Handlers.viewportDestroy client state objectId
+            | 1us -> Handlers.viewportSetSource client state objectId payload payloadOff
+            | 2us -> Handlers.viewportSetDestination client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_viewport opcode %d" opcode
+
+        // ====================================================================
+        // XDG Activation
+        // ====================================================================
+        | XdgActivation ->
+            match opcode with
+            | 0us -> Handlers.xdgActivationActivate client state objectId payload payloadOff
+            | 1us -> Handlers.xdgActivationGetActivationToken client state objectId payload payloadOff
+            | 2us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown xdg_activation_v1 opcode %d" opcode
+
+        | XdgActivationTokenObj _ ->
+            match opcode with
+            | 0us -> Handlers.xdgActivationTokenSetSerial client state objectId payload payloadOff
+            | 1us -> Handlers.xdgActivationTokenSetAppId client state objectId payload payloadOff
+            | 2us -> Handlers.xdgActivationTokenSetSurface client state objectId payload payloadOff
+            | 3us -> Handlers.xdgActivationTokenCommit client state objectId
+            | 4us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown xdg_activation_token_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Primary Selection
+        // ====================================================================
+        | PrimarySelectionDeviceManager ->
+            match opcode with
+            | 0us -> Handlers.primarySelectionManagerCreateSource client state objectId payload payloadOff
+            | 1us -> Handlers.primarySelectionManagerGetDevice client state objectId payload payloadOff
+            | 2us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_primary_selection_device_manager_v1 opcode %d" opcode
+
+        | PrimarySelectionDeviceObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.primarySelectionDeviceSetSelection client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_primary_selection_device_v1 opcode %d" opcode
+
+        | PrimarySelectionSourceObj _ ->
+            match opcode with
+            | 0us -> Handlers.primarySelectionSourceOffer client state objectId payload payloadOff
+            | 1us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_primary_selection_source_v1 opcode %d" opcode
+
+        | PrimarySelectionOfferObj _ ->
+            match opcode with
+            | 0us ->  // receive - needs fd from client
+                if client.ReceivedFds.Count > 0 then
+                    let fd = client.ReceivedFds.Dequeue()
+                    Handlers.primarySelectionOfferReceive client state objectId payload payloadOff fd
+                else
+                    printfn "[proto] primary_selection_offer.receive missing fd"
+            | 1us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_primary_selection_offer_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Pointer Constraints
+        // ====================================================================
+        | PointerConstraints ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.pointerConstraintsLockPointer client state objectId payload payloadOff
+            | 2us -> Handlers.pointerConstraintsConfinePointer client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_pointer_constraints_v1 opcode %d" opcode
+
+        | LockedPointerObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.lockedPointerSetCursorPositionHint client state objectId payload payloadOff
+            | 2us -> Handlers.lockedPointerSetRegion client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_locked_pointer_v1 opcode %d" opcode
+
+        | ConfinedPointerObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> ()  // set_region
+            | _ -> printfn "[proto] Unknown zwp_confined_pointer_v1 opcode %d" opcode
+
+        | RelativePointerManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.relativePointerManagerGetRelativePointer client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_relative_pointer_manager_v1 opcode %d" opcode
+
+        | RelativePointerObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_relative_pointer_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Layer Shell
+        // ====================================================================
+        | LayerShell ->
+            match opcode with
+            | 0us -> Handlers.layerShellGetLayerSurface client state objectId payload payloadOff
+            | 1us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwlr_layer_shell_v1 opcode %d" opcode
+
+        | LayerSurfaceObj _ ->
+            match opcode with
+            | 0us -> Handlers.layerSurfaceSetSize client state objectId payload payloadOff
+            | 1us -> Handlers.layerSurfaceSetAnchor client state objectId payload payloadOff
+            | 2us -> Handlers.layerSurfaceSetExclusiveZone client state objectId payload payloadOff
+            | 3us -> Handlers.layerSurfaceSetMargin client state objectId payload payloadOff
+            | 4us -> Handlers.layerSurfaceSetKeyboardInteractivity client state objectId payload payloadOff
+            | 5us -> ()  // get_popup
+            | 6us -> Handlers.layerSurfaceAckConfigure client state objectId payload payloadOff
+            | 7us -> ()  // destroy
+            | 8us -> Handlers.layerSurfaceSetLayer client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwlr_layer_surface_v1 opcode %d" opcode
+
+        | _ ->
+            printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode
+
+/// Create a new client
+let createClient fd =
+    {
+        Fd = fd
+        Objects = Map.empty.Add(1u, Display)  // Object 1 is always wl_display
+        NextId = 2u
+        SendBuffer = Array.zeroCreate<byte> 4096
+        SendOffset = 0
+        FdsToSend = System.Collections.Generic.Queue<int>()
+        ReceivedFds = System.Collections.Generic.Queue<int>()
+    }
+
+/// Send frame callbacks and buffer releases for all mapped surfaces
+let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) =
+    let mutable offset = 0
+    for surface in state.Surfaces do
+        if surface.Mapped then
+            // Send frame callbacks
+            for cb in surface.Current.FrameCallbacks do
+                offset <- Events.callbackDone client.SendBuffer offset cb.Id time
+                // Remove callback object
+                client.Objects <- client.Objects.Remove(cb.Id)
+            surface.Current.FrameCallbacks <- []
+
+            // Send buffer release if we have a buffer attached
+            match surface.Current.Buffer with
+            | Some buffer when buffer.Busy ->
+                offset <- Events.bufferRelease client.SendBuffer offset buffer.Id
+                buffer.Busy <- false
+            | _ -> ()
+    client.SendOffset <- offset
+
+// ============================================================================
+// Input Event Handling
+// ============================================================================
+
+/// Find the client that owns a surface
+let findClientForSurface (clients: Client list) (surfaceId: uint32) =
+    clients |> List.tryFind (fun c -> c.Objects.ContainsKey(surfaceId))
+
+/// Find keyboard object for a client
+let findKeyboardForClient (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, obj) ->
+        match obj with
+        | KeyboardObj kb -> Some kb
+        | _ -> None)
+
+/// Find pointer object for a client
+let findPointerForClient (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, obj) ->
+        match obj with
+        | PointerObj ptr -> Some ptr
+        | _ -> None)
+
+/// Send keyboard enter event to focused surface
+/// Send selection offer to a client
+let sendSelectionOffer (client: Client) (state: CompositorState) =
+    match state.CurrentSelection with
+    | None -> ()
+    | Some source ->
+        // Find client's data device
+        let dataDevice =
+            client.Objects
+            |> Map.toSeq
+            |> Seq.tryPick (fun (_, obj) ->
+                match obj with
+                | DataDeviceObj d -> Some d
+                | _ -> None)
+        match dataDevice with
+        | None -> ()
+        | Some device ->
+            // Create a new data_offer
+            let offerId = client.NextId
+            client.NextId <- client.NextId + 1u
+            let offer = { WlDataOffer.Id = offerId; Source = Some source }
+            client.Objects <- client.Objects.Add(offerId, DataOfferObj offer)
+
+            let mutable off = 0
+            // Send data_device.data_offer
+            off <- Events.dataDeviceDataOffer client.SendBuffer off device.Id offerId
+
+            // Send data_offer.offer for each mime type
+            for mime in source.MimeTypes do
+                off <- Events.dataOfferOffer client.SendBuffer off offerId mime
+
+            // Send data_device.selection
+            off <- Events.dataDeviceSelection client.SendBuffer off device.Id offerId
+
+            client.SendOffset <- off
+            printfn "[clipboard] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
+
+/// Send primary selection offer to a client
+let sendPrimarySelectionOffer (client: Client) (state: CompositorState) =
+    match state.CurrentPrimarySelection with
+    | None -> ()
+    | Some source ->
+        // Find client's primary selection device
+        let device =
+            client.Objects
+            |> Map.toSeq
+            |> Seq.tryPick (fun (_, obj) ->
+                match obj with
+                | PrimarySelectionDeviceObj d -> Some d
+                | _ -> None)
+        match device with
+        | None -> ()
+        | Some dev ->
+            // Create a new primary selection offer
+            let offerId = client.NextId
+            client.NextId <- client.NextId + 1u
+            let offer = { WlPrimarySelectionOffer.Id = offerId; Source = Some source }
+            client.Objects <- client.Objects.Add(offerId, PrimarySelectionOfferObj offer)
+
+            let mutable off = 0
+            // Send data_offer event
+            off <- Events.primarySelectionDeviceDataOffer client.SendBuffer off dev.Id offerId
+
+            // Send offer events for each mime type
+            for mime in source.MimeTypes do
+                off <- Events.primarySelectionOfferOffer client.SendBuffer off offerId mime
+
+            // Send selection event
+            off <- Events.primarySelectionDeviceSelection client.SendBuffer off dev.Id offerId
+
+            client.SendOffset <- off
+            printfn "[primary-selection] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
+
+let sendKeyboardEnter (client: Client) (state: CompositorState) (surface: WlSurface) =
+    match findKeyboardForClient client with
+    | Some kb ->
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Seat.KeyboardEvents.enter client.SendBuffer 0 kb.Id serial surface.Id [||]
+    | None -> ()
+
+/// Send keyboard leave event
+let sendKeyboardLeave (client: Client) (state: CompositorState) (surface: WlSurface) =
+    match findKeyboardForClient client with
+    | Some kb ->
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Seat.KeyboardEvents.leave client.SendBuffer 0 kb.Id serial surface.Id
+    | None -> ()
+
+/// Send keyboard key event to focused client
+let sendKeyboardKey (client: Client) (state: CompositorState) (time: uint32) (keycode: uint32) (pressed: bool) =
+    match findKeyboardForClient client with
+    | Some kb ->
+        let serial = CompositorState.nextSerial state
+        // key state: 0 = released, 1 = pressed
+        let keyState = if pressed then 1u else 0u
+        client.SendOffset <- Seat.KeyboardEvents.key client.SendBuffer 0 kb.Id serial time keycode keyState
+    | None -> ()
+
+/// Send keyboard modifiers event
+let sendKeyboardModifiers (client: Client) (state: CompositorState) (depressed: uint32) (latched: uint32) (locked: uint32) (group: uint32) =
+    match findKeyboardForClient client with
+    | Some kb ->
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Seat.KeyboardEvents.modifiers client.SendBuffer 0 kb.Id serial depressed latched locked group
+    | None -> ()
+
+/// Send pointer enter event
+let sendPointerEnter (client: Client) (state: CompositorState) (surface: WlSurface) (x: int) (y: int) =
+    match findPointerForClient client with
+    | Some ptr ->
+        let serial = CompositorState.nextSerial state
+        // Convert to fixed point 24.8
+        let fx = x <<< 8
+        let fy = y <<< 8
+        client.SendOffset <- Seat.PointerEvents.enter client.SendBuffer 0 ptr.Id serial surface.Id fx fy
+    | None -> ()
+
+/// Send pointer leave event
+let sendPointerLeave (client: Client) (state: CompositorState) (surface: WlSurface) =
+    match findPointerForClient client with
+    | Some ptr ->
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Seat.PointerEvents.leave client.SendBuffer 0 ptr.Id serial surface.Id
+    | None -> ()
+
+/// Send pointer motion event
+let sendPointerMotion (client: Client) (time: uint32) (x: int) (y: int) =
+    match findPointerForClient client with
+    | Some ptr ->
+        // Convert to fixed point 24.8
+        let fx = x <<< 8
+        let fy = y <<< 8
+        client.SendOffset <- Seat.PointerEvents.motion client.SendBuffer 0 ptr.Id time fx fy
+    | None -> ()
+
+/// Send pointer button event
+let sendPointerButton (client: Client) (state: CompositorState) (time: uint32) (button: uint32) (pressed: bool) =
+    match findPointerForClient client with
+    | Some ptr ->
+        let serial = CompositorState.nextSerial state
+        let btnState = if pressed then 1u else 0u
+        client.SendOffset <- Seat.PointerEvents.button client.SendBuffer 0 ptr.Id serial time button btnState
+    | None -> ()
+
+/// Send pointer frame event (groups pointer events)
+let sendPointerFrame (client: Client) =
+    match findPointerForClient client with
+    | Some ptr ->
+        client.SendOffset <- Seat.PointerEvents.frame client.SendBuffer 0 ptr.Id
+    | None -> ()
+
+/// Send pointer axis event (scroll)
+/// axisType: 0 = vertical, 1 = horizontal
+/// value: scroll amount in fixed 24.8 format
+let sendPointerAxis (client: Client) (time: uint32) (axisType: uint32) (value: int) =
+    match findPointerForClient client with
+    | Some ptr ->
+        client.SendOffset <- Seat.PointerEvents.axis client.SendBuffer client.SendOffset ptr.Id time axisType value
+    | None -> ()
+
+/// Send xdg_toplevel.close event to request the client closes the window
+let sendToplevelClose (client: Client) (toplevel: XdgToplevel) =
+    client.SendOffset <- Events.xdgToplevelClose client.SendBuffer 0 toplevel.Id

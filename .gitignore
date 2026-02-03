@@ -1,0 +1,14 @@
+bin/
+obj/
+out/
+publish/
+publish-musl/
+qemu-work/
+wlroots/
+*.user
+*.suo
+.vs/
+.idea/
+*.swp
+*~
+*.log
