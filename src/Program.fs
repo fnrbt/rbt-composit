@@ -16,6 +16,8 @@ open Composit.DrmBackend
 open Composit.Compositor
 open Composit.WindowDecorations
 open Composit.Libinput
+open Composit.Ui.Render
+open Composit.Ui.Apps
 
 #nowarn "9"
 
@@ -110,6 +112,8 @@ type Server = {
     mutable RepeatInDelay: bool    // True if in initial delay, false if in repeat rate
     /// Modifier key state (for keybindings)
     mutable SuperPressed: bool
+    /// Built-in app windows
+    AppWindows: AppWindowManager
 }
 
 /// Read message from client with possible file descriptors
@@ -428,6 +432,11 @@ let renderToHeadlessBuffer (server: Server) =
         // Draw overlay layer
         drawLayerSurfaces fbPixels width height server LayerShellLayer.Overlay
 
+        // Draw built-in app windows
+        use fbHandle = fixed fb
+        let fbPtr = NativePtr.toNativeInt fbHandle
+        server.AppWindows.RenderAll(fbPtr, width, height)
+
         // Draw drag icon if dragging
         match server.Drag with
         | Dragging(_, _, Some iconSurface, _, _) when iconSurface.Current.Buffer.IsSome ->
@@ -536,6 +545,9 @@ let updateFocus (server: Server) =
 /// Main render loop iteration
 let renderFrame (server: Server) =
     server.FrameCount <- server.FrameCount + 1UL
+
+    // Tick built-in app windows (updates clock, system stats, etc.)
+    server.AppWindows.Tick()
 
     // Check for surfaces that need focus
     updateFocus server
@@ -1176,7 +1188,12 @@ let main argv =
             RepeatNextTime = 0L
             RepeatInDelay = true
             SuperPressed = false
+            AppWindows = AppWindowManager()
         }
+
+        // Add built-in app windows
+        server.AppWindows.AddWindow(createClockWindow 50 50)
+        server.AppWindows.AddWindow(createSystemMonitorWindow 50 220)
 
         // Set environment
         Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
