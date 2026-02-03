@@ -19,6 +19,7 @@
     <Compile Include="src/Libinput.fs" />
     <Compile Include="src/Seat.fs" />
     <Compile Include="src/Compositor.fs" />
+    <Compile Include="src/WindowDecorations.fs" />
     <Compile Include="src/Backend.fs" />
     <Compile Include="src/Display.fs" />
     <Compile Include="qemu-test/Qmp.fs" />

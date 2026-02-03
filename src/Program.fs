@@ -14,6 +14,7 @@ open Composit.Backend
 open Composit.Display
 open Composit.DrmBackend
 open Composit.Compositor
+open Composit.WindowDecorations
 open Composit.Libinput
 
 #nowarn "9"
@@ -314,9 +315,34 @@ let renderToHeadlessBuffer (server: Server) =
         for toplevel in List.rev server.CompositorState.Toplevels do
             let surface = toplevel.XdgSurface.Surface
             if surface.Mapped then
+                // Check if window should have decorations (not fullscreen)
+                let hasDecorations =
+                    not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+
+                // Calculate content position (offset for decorations)
+                let contentX, contentY =
+                    if hasDecorations then
+                        toplevel.X + WindowDecorations.BorderWidth,
+                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                    else
+                        toplevel.X, toplevel.Y
+
+                // Draw decorations first (behind content)
+                if hasDecorations then
+                    match surface.Current.Buffer with
+                    | Some buffer ->
+                        let geom = WindowDecorations.calculateGeometry
+                                       contentX contentY buffer.Width buffer.Height
+                        let isActive =
+                            match server.CompositorState.FocusedSurface with
+                            | Some focused -> focused.Id = surface.Id
+                            | None -> false
+                        WindowDecorations.drawDecorationToBuffer fbPixels width height geom toplevel.Title isActive
+                    | None -> ()
+
                 // Draw main surface
                 match surface.Current.Buffer with
-                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer toplevel.X toplevel.Y
+                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer contentX contentY
                 | None -> ()
 
                 // Draw subsurfaces relative to this surface
@@ -324,8 +350,8 @@ let renderToHeadlessBuffer (server: Server) =
                     if subsurface.Parent.Id = surface.Id then
                         match subsurface.Surface.Current.Buffer with
                         | Some buffer ->
-                            let subX = toplevel.X + subsurface.X
-                            let subY = toplevel.Y + subsurface.Y
+                            let subX = contentX + subsurface.X
+                            let subY = contentY + subsurface.Y
                             drawSurfaceBuffer fbPixels width height buffer subX subY
                         | None -> ()
 
@@ -383,21 +409,43 @@ let compositeSurfaces (server: Server) (fb: nativeint) (fbStride: int) (fbWidth:
     for toplevel in List.rev server.CompositorState.Toplevels do
         let surface = toplevel.XdgSurface.Surface
         if surface.Mapped then
+            // Check if window should have decorations (not fullscreen)
+            let hasDecorations =
+                not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+
             match surface.Current.Buffer with
             | Some buffer ->
+                // Calculate content position (offset for decorations)
+                let contentX, contentY =
+                    if hasDecorations then
+                        toplevel.X + WindowDecorations.BorderWidth,
+                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                    else
+                        toplevel.X, toplevel.Y
+
+                // Draw decorations first using SkiaSharp
+                if hasDecorations then
+                    let geom = WindowDecorations.calculateGeometry
+                                   contentX contentY buffer.Width buffer.Height
+                    let isActive =
+                        match server.CompositorState.FocusedSurface with
+                        | Some focused -> focused.Id = surface.Id
+                        | None -> false
+                    // Create a span over the framebuffer to draw decorations
+                    let fbSpan = Span<uint32>(fb.ToPointer(), fbWidth * fbHeight)
+                    WindowDecorations.drawDecorationToBuffer fbSpan fbWidth fbHeight geom toplevel.Title isActive
+
                 // Copy buffer to framebuffer
                 let srcPtr = buffer.Data
-                let dstX = toplevel.X
-                let dstY = toplevel.Y
 
                 for y in 0..buffer.Height-1 do
-                    let dstRowY = dstY + y
+                    let dstRowY = contentY + y
                     if dstRowY >= 0 && dstRowY < fbHeight then
                         let srcRow = srcPtr + nativeint (y * buffer.Stride)
                         let dstRow = fb + nativeint (dstRowY * fbStride)
 
                         for x in 0..buffer.Width-1 do
-                            let dstColX = dstX + x
+                            let dstColX = contentX + x
                             if dstColX >= 0 && dstColX < fbWidth then
                                 let pixel = NativePtr.get (NativePtr.ofNativeInt<uint32> srcRow) x
                                 NativePtr.set (NativePtr.ofNativeInt<uint32> dstRow) dstColX pixel
@@ -862,8 +910,11 @@ let main argv =
     printfn "==================================="
     printfn ""
 
+    // Check for Skia rendering test (CPU + GPU)
+    if argv |> Array.contains "--skia-test" then
+        Composit.Graphics.runSkiaTest()
     // Check for graphics test mode (standalone, no compositor)
-    if argv |> Array.contains "--graphics-test" then
+    elif argv |> Array.contains "--graphics-test" then
         printfn "Running graphics test..."
         Composit.Graphics.runTest()
         0
