@@ -18,6 +18,9 @@ open Composit.WindowDecorations
 open Composit.Libinput
 open Composit.Ui.Render
 open Composit.Ui.Apps
+open Composit.Ui.Widget
+open Composit.Ui.Layout
+open SkiaSharp
 
 #nowarn "9"
 
@@ -328,6 +331,204 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
             | Some buffer -> drawSurfaceBuffer fbPixels width height buffer x y
             | None -> ()
 
+// =============================================================================
+// Skia Scene Graph Rendering
+// =============================================================================
+
+/// Convert WlBuffer to SurfaceBuffer for scene graph
+let wlBufferToSurface (buffer: WlBuffer) : SurfaceBuffer =
+    { Data = buffer.Data; Width = buffer.Width; Height = buffer.Height; Stride = buffer.Stride }
+
+/// Draw a client surface image on Skia canvas
+let drawSurfaceToCanvas (canvas: SKCanvas) (buffer: WlBuffer) (x: float32) (y: float32) =
+    if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
+        let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
+        use img = SKImage.FromPixels(info, buffer.Data, buffer.Stride)
+        if img <> null then
+            canvas.DrawImage(img, x, y)
+
+/// Draw window decorations using Skia
+let drawDecorationsToCanvas (canvas: SKCanvas) (geom: DecorationGeometry) (title: string) (isActive: bool) =
+    let titleBarColor = if isActive then SKColor(45uy, 45uy, 55uy) else SKColor(35uy, 35uy, 42uy)
+    let borderColor = if isActive then SKColor(66uy, 133uy, 244uy, 180uy) else SKColor(50uy, 50uy, 60uy)
+    let titleColor = if isActive then SKColors.White else SKColor(180uy, 180uy, 180uy)
+
+    use paint = new SKPaint(IsAntialias = true)
+
+    // Draw outer frame/border
+    paint.Color <- borderColor
+    let outerRect = SKRect.Create(float32 geom.OuterX, float32 geom.OuterY, float32 geom.OuterWidth, float32 geom.OuterHeight)
+    canvas.DrawRoundRect(outerRect, 4.0f, 4.0f, paint)
+
+    // Draw title bar
+    paint.Color <- titleBarColor
+    let titleRect = SKRect.Create(
+        float32 (geom.OuterX + WindowDecorations.BorderWidth),
+        float32 (geom.OuterY + WindowDecorations.BorderWidth),
+        float32 (geom.OuterWidth - WindowDecorations.BorderWidth * 2),
+        float32 WindowDecorations.TitleBarHeight)
+    canvas.DrawRoundRect(titleRect, 2.0f, 2.0f, paint)
+
+    // Draw title text
+    paint.Color <- titleColor
+    paint.TextSize <- 13.0f
+    let titleX = float32 (geom.OuterX + WindowDecorations.BorderWidth + 10)
+    let titleY = float32 (geom.OuterY + WindowDecorations.BorderWidth + WindowDecorations.TitleBarHeight / 2 + 4)
+    canvas.DrawText(title, titleX, titleY, paint)
+
+    // Draw window control buttons
+    // Close button (red)
+    paint.Color <- SKColor(234uy, 67uy, 53uy)
+    canvas.DrawRoundRect(geom.CloseButtonRect, 2.0f, 2.0f, paint)
+
+    // Maximize button (green)
+    paint.Color <- SKColor(52uy, 168uy, 83uy)
+    canvas.DrawRoundRect(geom.MaximizeButtonRect, 2.0f, 2.0f, paint)
+
+    // Minimize button (yellow)
+    paint.Color <- SKColor(251uy, 188uy, 5uy)
+    canvas.DrawRoundRect(geom.MinimizeButtonRect, 2.0f, 2.0f, paint)
+
+/// Render entire scene to Skia canvas
+let renderSceneToCanvas (canvas: SKCanvas) (server: Server) (width: int) (height: int) =
+    // Clear to dark blue background
+    canvas.Clear(SKColor(0x1auy, 0x1auy, 0x2euy))
+
+    // Layer shell: background
+    for ls in server.CompositorState.LayerSurfaces do
+        if ls.Layer = LayerShellLayer.Background && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            match ls.Surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 x) (float32 y)
+            | None -> ()
+
+    // Layer shell: bottom
+    for ls in server.CompositorState.LayerSurfaces do
+        if ls.Layer = LayerShellLayer.Bottom && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            match ls.Surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 x) (float32 y)
+            | None -> ()
+
+    // Toplevels (back to front)
+    for toplevel in List.rev server.CompositorState.Toplevels do
+        let surface = toplevel.XdgSurface.Surface
+        if surface.Mapped then
+            let hasDecorations = not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+            let contentX, contentY =
+                if hasDecorations then
+                    toplevel.X + WindowDecorations.BorderWidth,
+                    toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                else
+                    toplevel.X, toplevel.Y
+
+            // Draw decorations first
+            if hasDecorations then
+                match surface.Current.Buffer with
+                | Some buffer ->
+                    let geom = WindowDecorations.calculateGeometry contentX contentY buffer.Width buffer.Height
+                    let isActive = server.CompositorState.FocusedSurface |> Option.map (fun f -> f.Id = surface.Id) |> Option.defaultValue false
+                    drawDecorationsToCanvas canvas geom toplevel.Title isActive
+                | None -> ()
+
+            // Draw client surface
+            match surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 contentX) (float32 contentY)
+            | None -> ()
+
+            // Draw subsurfaces
+            for subsurface in server.CompositorState.Subsurfaces do
+                if subsurface.Parent.Id = surface.Id then
+                    match subsurface.Surface.Current.Buffer with
+                    | Some buffer ->
+                        let subX = contentX + subsurface.X
+                        let subY = contentY + subsurface.Y
+                        drawSurfaceToCanvas canvas buffer (float32 subX) (float32 subY)
+                    | None -> ()
+
+    // Popups
+    for popup in List.rev server.CompositorState.Popups do
+        let surface = popup.XdgSurface.Surface
+        if surface.Mapped then
+            match surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 popup.X) (float32 popup.Y)
+            | None -> ()
+
+    // Layer shell: top
+    for ls in server.CompositorState.LayerSurfaces do
+        if ls.Layer = LayerShellLayer.Top && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            match ls.Surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 x) (float32 y)
+            | None -> ()
+
+    // Built-in app windows (Clock, System Monitor)
+    for window in server.AppWindows.Windows do
+        use appSurface = renderAppWindowToSurface window
+        use appImage = appSurface.Snapshot()
+        canvas.DrawImage(appImage, float32 window.X, float32 window.Y)
+
+    // Layer shell: overlay
+    for ls in server.CompositorState.LayerSurfaces do
+        if ls.Layer = LayerShellLayer.Overlay && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            match ls.Surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 x) (float32 y)
+            | None -> ()
+
+    // Drag icon
+    match server.Drag with
+    | Dragging(_, _, Some iconSurface, _, _) when iconSurface.Current.Buffer.IsSome ->
+        let buffer = iconSurface.Current.Buffer.Value
+        drawSurfaceToCanvas canvas buffer (float32 (int server.PointerX)) (float32 (int server.PointerY))
+    | _ -> ()
+
+    // Cursor
+    match server.CompositorState.Cursor.Surface with
+    | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
+        let buffer = cursorSurface.Current.Buffer.Value
+        let cursorX = int server.PointerX - server.CompositorState.Cursor.HotspotX
+        let cursorY = int server.PointerY - server.CompositorState.Cursor.HotspotY
+        drawSurfaceToCanvas canvas buffer (float32 cursorX) (float32 cursorY)
+    | _ ->
+        // Default cursor (small white square)
+        use paint = new SKPaint(Color = SKColors.White)
+        canvas.DrawRect(SKRect.Create(float32 server.PointerX, float32 server.PointerY, 8.0f, 8.0f), paint)
+
+/// Render to headless framebuffer using Skia
+let renderToHeadlessSkia (server: Server) =
+    match server.HeadlessFramebuffer with
+    | Some fb ->
+        let width = server.ScreenWidth
+        let height = server.ScreenHeight
+
+        // Create Skia surface wrapping the framebuffer
+        let info = SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul)
+        use fbHandle = fixed fb
+        let fbPtr = NativePtr.toNativeInt fbHandle
+        use surface = SKSurface.Create(info, fbPtr, width * 4)
+
+        if surface <> null then
+            let canvas = surface.Canvas
+            renderSceneToCanvas canvas server width height
+            surface.Flush()
+        else
+            if server.FrameCount = 1UL then
+                printfn "[skia] ERROR: Failed to create SKSurface for headless rendering (%dx%d)" width height
+    | None ->
+        if server.FrameCount = 1UL then
+            printfn "[skia] WARNING: No headless framebuffer available"
+
+/// Composite surfaces to nativeint framebuffer using Skia
+let compositeSurfacesSkia (server: Server) (fb: nativeint) (fbStride: int) (fbWidth: int) (fbHeight: int) =
+    let info = SKImageInfo(fbWidth, fbHeight, SKColorType.Bgra8888, SKAlphaType.Premul)
+    use surface = SKSurface.Create(info, fb, fbStride)
+
+    if surface <> null then
+        let canvas = surface.Canvas
+        renderSceneToCanvas canvas server fbWidth fbHeight
+        surface.Flush()
+
 /// Result of hit testing a point against toplevels with decorations
 type TopLevelHitResult =
     | NoToplevelHit
@@ -580,6 +781,11 @@ let updateFocus (server: Server) =
 let renderFrame (server: Server) =
     server.FrameCount <- server.FrameCount + 1UL
 
+    // Log frame count occasionally
+    if server.FrameCount % 60UL = 0UL then
+        printfn "[compositor] Frame %d (DRM=%b, Headless=%b, surfaces=%d)" server.FrameCount server.DrmBackend.IsSome server.HeadlessFramebuffer.IsSome server.CompositorState.Surfaces.Length
+        Console.Out.Flush()
+
     // Tick built-in app windows (updates clock, system stats, etc.)
     server.AppWindows.Tick()
 
@@ -595,7 +801,7 @@ let renderFrame (server: Server) =
                 if server.FrameCount = 1UL then
                     printfn "[drm-debug] Using dumb buffer: ptr=%x pitch=%d FB=%d" (int64 output.DumbPtr) output.DumbPitch output.DumbFb
 
-                compositeSurfaces server output.DumbPtr output.DumbPitch output.Mode.HDisplay output.Mode.VDisplay
+                compositeSurfacesSkia server output.DumbPtr output.DumbPitch output.Mode.HDisplay output.Mode.VDisplay
 
                 // Debug: check first pixel after rendering
                 if server.FrameCount = 1UL then
@@ -618,7 +824,7 @@ let renderFrame (server: Server) =
                 | Some bo ->
                     match Gbm.GbmBo.map bo 0 0 output.Mode.HDisplay output.Mode.VDisplay (int Gbm.GbmTransfer.Write) with
                     | Some (ptr, stride, mapData) ->
-                        compositeSurfaces server ptr stride output.Mode.HDisplay output.Mode.VDisplay
+                        compositeSurfacesSkia server ptr stride output.Mode.HDisplay output.Mode.VDisplay
                         Gbm.GbmBo.unmap bo mapData
                         if output.CurrentFb <> 0u then
                             DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.CurrentFb output.Connector.Id output.Mode |> ignore
@@ -636,7 +842,7 @@ let renderFrame (server: Server) =
 
     | None ->
         // Headless mode - render to software buffer
-        renderToHeadlessBuffer server
+        renderToHeadlessSkia server
 
         // Send frame callbacks
         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
@@ -1303,6 +1509,7 @@ let main argv =
         // Main loop
         let frameTime = 1000 / 60  // 60 fps target
         let mutable screenshotSaved = false
+        let mutable loopCount = 0UL
         while server.Running do
             // Poll for events - this handles client connections and data via io_uring callbacks
             loop.Dispatch(frameTime) |> ignore

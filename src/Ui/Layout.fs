@@ -46,6 +46,9 @@ let rec measure (widget: Widget) (c: Constraints) : Size =
         let h = -p.FontMetrics.Ascent + p.FontMetrics.Descent
         { Width = min w c.MaxW; Height = min h c.MaxH }
 
+    | Image(buffer) ->
+        { Width = min (float32 buffer.Width) c.MaxW; Height = min (float32 buffer.Height) c.MaxH }
+
     | Box(_, _, child) -> measure child c
 
     | Padding(insets, child) ->
@@ -111,6 +114,9 @@ let rec layout (widget: Widget) (bounds: Rect) : LayoutNode =
         { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None }
 
     | Text _ ->
+        { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None }
+
+    | Image _ ->
         { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None }
 
     | Box(_, _, child) ->
@@ -241,6 +247,14 @@ let rec paint (canvas: SKCanvas) (node: LayoutNode) =
             p.Typeface <- SKTypeface.FromFamilyName(null, SKFontStyleWeight.Bold, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright)
         let y = node.Bounds.Y - p.FontMetrics.Ascent
         canvas.DrawText(content, node.Bounds.X, y, p)
+
+    | Image(buffer) ->
+        if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
+            let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
+            use img = SKImage.FromPixels(info, buffer.Data, buffer.Stride)
+            if img <> null then
+                let destRect = SKRect.Create(node.Bounds.X, node.Bounds.Y, node.Bounds.Width, node.Bounds.Height)
+                canvas.DrawImage(img, destRect)
 
     | Box(color, radius, _) ->
         use p = new SKPaint(Color = color, IsAntialias = true)
