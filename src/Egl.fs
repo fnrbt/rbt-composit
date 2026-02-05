@@ -5,6 +5,9 @@ module Composit.Egl
 
 open System
 open System.Runtime.InteropServices
+open FSharp.NativeInterop
+
+#nowarn "9"
 
 // =============================================================================
 // EGL Native Bindings
@@ -221,6 +224,73 @@ let EGL_BAD_SURFACE = 0x300D
 let EGL_CONTEXT_LOST = 0x300E
 
 // =============================================================================
+// EGL DMA-BUF Extension Constants (EGL_EXT_image_dma_buf_import)
+// =============================================================================
+
+[<Literal>]
+let EGL_LINUX_DMA_BUF_EXT = 0x3270
+
+[<Literal>]
+let EGL_LINUX_DRM_FOURCC_EXT = 0x3271
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE0_FD_EXT = 0x3272
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE0_OFFSET_EXT = 0x3273
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE0_PITCH_EXT = 0x3274
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT = 0x3443
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT = 0x3444
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE1_FD_EXT = 0x3275
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE1_OFFSET_EXT = 0x3276
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE1_PITCH_EXT = 0x3277
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT = 0x3445
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT = 0x3446
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE2_FD_EXT = 0x3278
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE2_OFFSET_EXT = 0x3279
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE2_PITCH_EXT = 0x327A
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT = 0x3447
+
+[<Literal>]
+let EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT = 0x3448
+
+[<Literal>]
+let EGL_WIDTH = 0x3057
+
+[<Literal>]
+let EGL_HEIGHT = 0x3056
+
+[<Literal>]
+let EGL_IMAGE_PRESERVED_KHR = 0x30D2
+
+// EGL Image target
+let EGL_NO_IMAGE_KHR = 0n
+
+// =============================================================================
 // GLES Native Bindings
 // =============================================================================
 
@@ -416,6 +486,28 @@ let GL_FRAMEBUFFER = 0x8D40u
 let GL_COLOR_ATTACHMENT0 = 0x8CE0u
 let GL_FRAMEBUFFER_COMPLETE = 0x8CD5u
 
+// External texture target for EGLImage
+let GL_TEXTURE_EXTERNAL_OES = 0x8D65u
+
+// =============================================================================
+// EGL Extension Function Types
+// =============================================================================
+
+/// Delegate for eglCreateImageKHR
+/// Parameters: display, context (EGL_NO_CONTEXT for dmabuf), target, buffer, attribs
+/// Returns: EGLImage handle or EGL_NO_IMAGE_KHR on failure
+type EglCreateImageKHRDelegate =
+    delegate of display: nativeint * context: nativeint * target: uint32 * buffer: nativeint * attribs: nativeint -> nativeint
+
+/// Delegate for glEGLImageTargetTexture2DOES
+/// Binds an EGLImage to the currently bound texture
+type GlEGLImageTargetTexture2DOESDelegate =
+    delegate of target: uint32 * image: nativeint -> unit
+
+/// Delegate for eglDestroyImageKHR
+type EglDestroyImageKHRDelegate =
+    delegate of display: nativeint * image: nativeint -> bool
+
 // =============================================================================
 // High-Level EGL Context Management
 // =============================================================================
@@ -576,3 +668,136 @@ let cleanup (state: EglState) =
     Native.eglDestroyContext(state.Display, state.Context) |> ignore
     Native.eglTerminate(state.Display) |> ignore
     printfn "[EGL] Cleaned up"
+
+// =============================================================================
+// DMA-BUF Import Functions
+// =============================================================================
+
+/// DMA-BUF plane info for import
+type DmaBufPlaneInfo = {
+    Fd: int
+    Offset: int
+    Stride: int
+    Modifier: uint64
+}
+
+/// Get EGL extension function pointer
+let getExtensionProc<'T when 'T :> Delegate> (name: string) : 'T option =
+    let ptr = Native.eglGetProcAddress(name)
+    if ptr = 0n then
+        printfn "[EGL] Extension %s not found" name
+        None
+    else
+        Some (Marshal.GetDelegateForFunctionPointer<'T>(ptr))
+
+/// Create EGLImage from dmabuf planes
+let createImageFromDmaBuf
+    (createImage: EglCreateImageKHRDelegate)
+    (display: nativeint)
+    (width: int) (height: int) (format: uint32)
+    (planes: DmaBufPlaneInfo list) : nativeint option =
+
+    // Build attribute list
+    // EGL_LINUX_DMA_BUF_EXT target expects EGL_NO_CONTEXT
+    let mutable attribs = [
+        EGL_WIDTH; width
+        EGL_HEIGHT; height
+        EGL_LINUX_DRM_FOURCC_EXT; int format
+    ]
+
+    // Add plane attributes
+    match planes with
+    | p0 :: rest ->
+        attribs <- attribs @ [
+            EGL_DMA_BUF_PLANE0_FD_EXT; p0.Fd
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT; p0.Offset
+            EGL_DMA_BUF_PLANE0_PITCH_EXT; p0.Stride
+        ]
+        // Add modifier if not invalid (0xFFFFFFFFFFFFFFFF)
+        if p0.Modifier <> 0xFFFFFFFFFFFFFFFFUL then
+            attribs <- attribs @ [
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; int (p0.Modifier &&& 0xFFFFFFFFUL)
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; int (p0.Modifier >>> 32)
+            ]
+
+        match rest with
+        | p1 :: rest2 ->
+            attribs <- attribs @ [
+                EGL_DMA_BUF_PLANE1_FD_EXT; p1.Fd
+                EGL_DMA_BUF_PLANE1_OFFSET_EXT; p1.Offset
+                EGL_DMA_BUF_PLANE1_PITCH_EXT; p1.Stride
+            ]
+            if p1.Modifier <> 0xFFFFFFFFFFFFFFFFUL then
+                attribs <- attribs @ [
+                    EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT; int (p1.Modifier &&& 0xFFFFFFFFUL)
+                    EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT; int (p1.Modifier >>> 32)
+                ]
+
+            match rest2 with
+            | p2 :: _ ->
+                attribs <- attribs @ [
+                    EGL_DMA_BUF_PLANE2_FD_EXT; p2.Fd
+                    EGL_DMA_BUF_PLANE2_OFFSET_EXT; p2.Offset
+                    EGL_DMA_BUF_PLANE2_PITCH_EXT; p2.Stride
+                ]
+                if p2.Modifier <> 0xFFFFFFFFFFFFFFFFUL then
+                    attribs <- attribs @ [
+                        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT; int (p2.Modifier &&& 0xFFFFFFFFUL)
+                        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT; int (p2.Modifier >>> 32)
+                    ]
+            | [] -> ()
+        | [] -> ()
+    | [] ->
+        printfn "[EGL] No planes provided for dmabuf import"
+        ()
+
+    attribs <- attribs @ [EGL_NONE]
+
+    // Allocate and fill native attribute array
+    let attribArray = attribs |> List.toArray
+    use pinned = fixed attribArray
+    let attribPtr = NativePtr.toNativeInt pinned
+
+    let image = createImage.Invoke(display, EGL_NO_CONTEXT, uint32 EGL_LINUX_DMA_BUF_EXT, 0n, attribPtr)
+
+    if image = EGL_NO_IMAGE_KHR then
+        let err = Native.eglGetError()
+        printfn "[EGL] Failed to create EGLImage from dmabuf: %s" (getErrorString err)
+        None
+    else
+        printfn "[EGL] Created EGLImage %A from dmabuf (%dx%d, format 0x%08X)" image width height format
+        Some image
+
+/// Create GL texture from EGLImage
+let createTextureFromImage
+    (imageTarget: GlEGLImageTargetTexture2DOESDelegate)
+    (image: nativeint) : uint32 option =
+
+    let textures = Array.zeroCreate<uint32> 1
+    Gles.glGenTextures(1, textures)
+    let texId = textures.[0]
+
+    if texId = 0u then
+        printfn "[EGL] Failed to generate GL texture"
+        None
+    else
+        // Bind to external texture target
+        Gles.glBindTexture(GL_TEXTURE_EXTERNAL_OES, texId)
+
+        // Set texture parameters
+        Gles.glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        Gles.glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        Gles.glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        Gles.glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+        // Attach EGLImage to texture
+        imageTarget.Invoke(GL_TEXTURE_EXTERNAL_OES, image)
+
+        let err = Gles.glGetError()
+        if err <> 0u then
+            printfn "[EGL] GL error after glEGLImageTargetTexture2DOES: 0x%X" err
+            Gles.glDeleteTextures(1, textures)
+            None
+        else
+            printfn "[EGL] Created GL texture %d from EGLImage" texId
+            Some texId

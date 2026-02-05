@@ -202,3 +202,57 @@ let createSystemMonitorWindow x y =
         Builder = fun () -> dynamic SystemMonitor.view
         NeedsRedraw = true
     }
+
+// =============================================================================
+// Desktop Panel / Taskbar
+// =============================================================================
+
+module DesktopPanel =
+    open Composit.Ui.Menu
+
+    /// Apps available in the launcher
+    let defaultApps = [
+        { Name = "Terminal"; Icon = ">_"; Command = "foot" }
+        { Name = "Files"; Icon = "\U0001F4C1"; Command = "thunar" }
+        { Name = "Browser"; Icon = "\U0001F310"; Command = "firefox" }
+        { Name = "Editor"; Icon = "\U0001F4DD"; Command = "gedit" }
+    ]
+
+    /// Panel state
+    let panelState = createDesktopPanelState()
+
+    /// Mutable callback for launching apps
+    let mutable onLaunchApp: (string -> unit) = fun _ -> ()
+
+    /// Mutable callback for window focus
+    let mutable onFocusWindow: (int -> unit) = fun _ -> ()
+
+    /// Mutable callback for window close
+    let mutable onCloseWindow: (int -> unit) = fun _ -> ()
+
+    /// Update panel state with current window info
+    let updateWindows (windows: Menu.WindowInfo list) =
+        panelState.Windows.Value <- windows
+
+    /// Update clock text
+    let tickClock () =
+        panelState.ClockText.Value <- DateTime.Now.ToString("HH:mm")
+
+    /// Panel widget builder
+    let view () =
+        desktopPanel
+            panelState
+            defaultApps
+            (fun app -> onLaunchApp app.Command)
+            (fun id -> onFocusWindow id)
+            (fun id -> onCloseWindow id)
+
+/// Create a desktop panel window (full width, at top of screen)
+let createDesktopPanel screenWidth =
+    {
+        Title = "Panel"
+        X = 0; Y = 0
+        Width = screenWidth; Height = 36
+        Builder = fun () -> dynamic DesktopPanel.view
+        NeedsRedraw = true
+    }

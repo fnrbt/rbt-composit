@@ -38,6 +38,11 @@ type EventType =
     | PointerScrollWheel = 404
     | PointerScrollFinger = 405
     | PointerScrollContinuous = 406
+    | TouchDown = 500
+    | TouchUp = 501
+    | TouchMotion = 502
+    | TouchCancel = 503
+    | TouchFrame = 504
 
 /// Key state
 type KeyState =
@@ -175,6 +180,22 @@ module Native =
     [<DllImport("libinput.so.10", EntryPoint = "libinput_event_pointer_get_scroll_value_v120")>]
     extern double libinput_event_pointer_get_scroll_value_v120(nativeint ptrEvent, PointerAxis axis)
 
+    // Touch events
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_get_touch_event")>]
+    extern nativeint libinput_event_get_touch_event(nativeint event)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_touch_get_time_usec")>]
+    extern uint64 libinput_event_touch_get_time_usec(nativeint touchEvent)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_touch_get_slot")>]
+    extern int libinput_event_touch_get_slot(nativeint touchEvent)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_touch_get_x_transformed")>]
+    extern double libinput_event_touch_get_x_transformed(nativeint touchEvent, uint32 width)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_touch_get_y_transformed")>]
+    extern double libinput_event_touch_get_y_transformed(nativeint touchEvent, uint32 height)
+
     // libudev for udev context
     [<DllImport("libudev.so.1", EntryPoint = "udev_new")>]
     extern nativeint udev_new()
@@ -229,6 +250,26 @@ type PointerScrollEvent = {
     HorizontalDiscrete: float option
 }
 
+/// Touch event data
+type TouchDownEvent = {
+    TimeMs: uint32
+    Slot: int
+    X: float  // Surface coordinates
+    Y: float
+}
+
+type TouchUpEvent = {
+    TimeMs: uint32
+    Slot: int
+}
+
+type TouchMotionEvent = {
+    TimeMs: uint32
+    Slot: int
+    X: float
+    Y: float
+}
+
 /// Input event (discriminated union)
 type InputEvent =
     | DeviceAdded of deviceName: string * hasKeyboard: bool * hasPointer: bool
@@ -237,6 +278,11 @@ type InputEvent =
     | PointerMotion of PointerMotionEvent
     | PointerButton of PointerButtonEvent
     | PointerScroll of PointerScrollEvent
+    | TouchDown of TouchDownEvent
+    | TouchUp of TouchUpEvent
+    | TouchMotion of TouchMotionEvent
+    | TouchFrame
+    | TouchCancel
 
 /// Input device wrapper
 type InputDevice = {
@@ -436,6 +482,48 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
                         VerticalDiscrete = verticalDiscrete
                         HorizontalDiscrete = horizontalDiscrete
                     })
+
+                | EventType.TouchDown ->
+                    let touchEvent = Native.libinput_event_get_touch_event(eventPtr)
+                    let timeUs = Native.libinput_event_touch_get_time_usec(touchEvent)
+                    let slot = Native.libinput_event_touch_get_slot(touchEvent)
+                    // Get coordinates transformed to 1920x1080 (standard HD)
+                    let x = Native.libinput_event_touch_get_x_transformed(touchEvent, 1920u)
+                    let y = Native.libinput_event_touch_get_y_transformed(touchEvent, 1080u)
+                    Some (TouchDown {
+                        TimeMs = uint32 (timeUs / 1000UL)
+                        Slot = slot
+                        X = x
+                        Y = y
+                    })
+
+                | EventType.TouchUp ->
+                    let touchEvent = Native.libinput_event_get_touch_event(eventPtr)
+                    let timeUs = Native.libinput_event_touch_get_time_usec(touchEvent)
+                    let slot = Native.libinput_event_touch_get_slot(touchEvent)
+                    Some (TouchUp {
+                        TimeMs = uint32 (timeUs / 1000UL)
+                        Slot = slot
+                    })
+
+                | EventType.TouchMotion ->
+                    let touchEvent = Native.libinput_event_get_touch_event(eventPtr)
+                    let timeUs = Native.libinput_event_touch_get_time_usec(touchEvent)
+                    let slot = Native.libinput_event_touch_get_slot(touchEvent)
+                    let x = Native.libinput_event_touch_get_x_transformed(touchEvent, 1920u)
+                    let y = Native.libinput_event_touch_get_y_transformed(touchEvent, 1080u)
+                    Some (TouchMotion {
+                        TimeMs = uint32 (timeUs / 1000UL)
+                        Slot = slot
+                        X = x
+                        Y = y
+                    })
+
+                | EventType.TouchFrame ->
+                    Some TouchFrame
+
+                | EventType.TouchCancel ->
+                    Some TouchCancel
 
                 | _ ->
                     None  // Ignore other events for now

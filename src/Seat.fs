@@ -225,6 +225,55 @@ module PointerEvents =
     let frame (buf: byte[]) offset pointerId =
         writeHeader buf offset pointerId 8 5
 
+module TouchEvents =
+    open Wire
+
+    /// wl_touch.down (opcode 0)
+    let down (buf: byte[]) offset touchId serial time surfaceId touchIdVal x y =
+        let off = writeHeader buf offset touchId 32 0
+        let off = writeUint32 buf off serial
+        let off = writeUint32 buf off time
+        let off = writeUint32 buf off surfaceId
+        let off = writeInt32 buf off touchIdVal
+        let off = writeInt32 buf off x  // Fixed 24.8
+        writeInt32 buf off y
+
+    /// wl_touch.up (opcode 1)
+    let up (buf: byte[]) offset touchId serial time touchIdVal =
+        let off = writeHeader buf offset touchId 20 1
+        let off = writeUint32 buf off serial
+        let off = writeUint32 buf off time
+        writeInt32 buf off touchIdVal
+
+    /// wl_touch.motion (opcode 2)
+    let motion (buf: byte[]) offset touchId time touchIdVal x y =
+        let off = writeHeader buf offset touchId 24 2
+        let off = writeUint32 buf off time
+        let off = writeInt32 buf off touchIdVal
+        let off = writeInt32 buf off x  // Fixed 24.8
+        writeInt32 buf off y
+
+    /// wl_touch.frame (opcode 3)
+    let frame (buf: byte[]) offset touchId =
+        writeHeader buf offset touchId 8 3
+
+    /// wl_touch.cancel (opcode 4)
+    let cancel (buf: byte[]) offset touchId =
+        writeHeader buf offset touchId 8 4
+
+    /// wl_touch.shape (opcode 5) - v6+
+    let shape (buf: byte[]) offset touchId touchIdVal major minor =
+        let off = writeHeader buf offset touchId 20 5
+        let off = writeInt32 buf off touchIdVal
+        let off = writeInt32 buf off major  // Fixed 24.8
+        writeInt32 buf off minor
+
+    /// wl_touch.orientation (opcode 6) - v6+
+    let orientation (buf: byte[]) offset touchId touchIdVal angle =
+        let off = writeHeader buf offset touchId 16 6
+        let off = writeInt32 buf off touchIdVal
+        writeInt32 buf off angle  // Fixed 24.8
+
 // ============================================================================
 // Output Events (for wl_output)
 // ============================================================================

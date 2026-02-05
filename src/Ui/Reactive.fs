@@ -47,6 +47,33 @@ type Signal<'T when 'T: equality>(initial: 'T) =
 /// Create a signal with initial value
 let signal<'T when 'T: equality> (initial: 'T) = Signal<'T>(initial)
 
+/// Signal that skips equality check (for types with functions that don't support equality)
+type RefSignal<'T>(initial: 'T) =
+    let mutable value = initial
+    let subscribers = HashSet<unit -> unit>()
+
+    member _.Value
+        with get() =
+            match currentEffect with
+            | Some effect -> subscribers.Add(effect) |> ignore
+            | None -> ()
+            value
+        and set(newValue) =
+            value <- newValue
+            for sub in subscribers |> Seq.toArray do
+                sub()
+
+    member _.Peek() = value
+
+    member this.Update(f: 'T -> 'T) =
+        this.Value <- f (this.Peek())
+
+    member _.Subscribe(callback: unit -> unit) =
+        subscribers.Add(callback) |> ignore
+
+/// Create a ref signal (always notifies, no equality check)
+let refSignal<'T> (initial: 'T) = RefSignal<'T>(initial)
+
 // =============================================================================
 // Effect - Reactive side effect
 // =============================================================================

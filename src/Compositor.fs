@@ -66,6 +66,7 @@
 module Composit.Compositor
 
 open System
+open System.Buffers
 open System.Buffers.Binary
 open System.Collections.Generic
 open System.Runtime.InteropServices
@@ -74,6 +75,53 @@ open Composit.WlCore
 open Composit.Protocol.Wire
 
 #nowarn "9"
+
+// ============================================================================
+// Unmanaged Memory Manager
+// ============================================================================
+
+/// MemoryManager that wraps an unmanaged (mmap'd) pointer.
+/// Does NOT own the memory - caller must manage lifetime (munmap).
+type UnmanagedMemoryManager<'T when 'T : unmanaged>(ptr: nativeint, length: int) =
+    inherit MemoryManager<'T>()
+
+    override _.GetSpan() =
+        Span<'T>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<'T> ptr), length)
+
+    override _.Pin(elementIndex) =
+        if elementIndex < 0 || elementIndex >= length then
+            raise (ArgumentOutOfRangeException(nameof elementIndex))
+        let elemPtr = NativePtr.add (NativePtr.ofNativeInt<'T> ptr) elementIndex
+        new MemoryHandle(NativePtr.toVoidPtr elemPtr)
+
+    override _.Unpin() = ()
+
+    override _.Dispose(_) = ()  // We don't own the memory
+
+// ============================================================================
+// DMA-BUF Types
+// ============================================================================
+
+/// Single plane of a DMA-BUF
+type DmaBufPlane = {
+    Fd: int
+    Offset: int
+    Stride: int
+    Modifier: uint64
+}
+
+/// GPU texture info for dmabuf (opaque handles - not memory pointers)
+/// These are EGL/GL identifiers, not addressable memory, so Memory<T> doesn't apply
+type GpuTextureInfo = {
+    EglImage: nativeint      // Opaque EGL handle
+    GlTextureId: uint32      // GL texture name
+    EglDisplay: nativeint    // Opaque EGL display handle
+}
+
+/// Buffer data - either CPU-accessible Memory or GPU texture
+type BufferData =
+    | ShmData of memory: Memory<byte> * stride: int
+    | DmaBufGpu of planes: DmaBufPlane list * texture: GpuTextureInfo option
 
 // ============================================================================
 // Wayland Object Types
@@ -85,8 +133,10 @@ type WlBuffer = {
     Height: int
     Stride: int
     Format: uint32
-    /// Pointer to pixel data (from SHM pool)
-    Data: nativeint
+    /// Buffer data - either SHM memory or DMA-BUF
+    Data: BufferData option
+    /// Legacy: raw pointer for backward compatibility during transition
+    RawData: nativeint
     mutable Busy: bool
 }
 
@@ -94,7 +144,12 @@ type WlShmPool = {
     Id: uint32
     Fd: int
     Size: int
-    Data: nativeint
+    /// Memory view into the mmap'd region
+    Memory: Memory<byte>
+    /// Keeps the MemoryManager alive to prevent GC issues
+    Manager: UnmanagedMemoryManager<byte>
+    /// Raw pointer for legacy code
+    RawData: nativeint
 }
 
 type WlCallback = {
@@ -227,6 +282,10 @@ type WlPointer = {
     Id: uint32
 }
 
+type WlTouch = {
+    Id: uint32
+}
+
 type WlOutput = {
     Id: uint32
     Width: int
@@ -236,8 +295,10 @@ type WlOutput = {
 
 type WlSeat = {
     Id: uint32
+    Version: uint32
     mutable Keyboard: WlKeyboard option
     mutable Pointer: WlPointer option
+    mutable Touch: WlTouch option
 }
 
 // Data device types for clipboard
@@ -280,7 +341,7 @@ type DmaBufParams = {
     mutable Height: int
     mutable Format: uint32
     mutable Flags: uint32
-    mutable Planes: (int * uint32 * uint32 * uint32) list  // (fd, offset, stride, modifier)
+    mutable Planes: DmaBufPlane list
 }
 
 // ============================================================================
@@ -406,14 +467,153 @@ type WlLayerSurface = {
     mutable ConfigureSerial: uint32
 }
 
+// ============================================================================
+// Fractional Scale Types (wp_fractional_scale_v1)
+// ============================================================================
+
+type WlFractionalScale = {
+    Id: uint32
+    Surface: WlSurface
+}
+
+// ============================================================================
+// Text Input Types (zwp_text_input_v3)
+// ============================================================================
+
+/// Content hints for text input
+module TextInputContentHint =
+    let None = 0u
+    let Completion = 0x1u
+    let Spellcheck = 0x2u
+    let AutoCapitalization = 0x4u
+    let Lowercase = 0x8u
+    let Uppercase = 0x10u
+    let Titlecase = 0x20u
+    let HiddenText = 0x40u
+    let SensitiveData = 0x80u
+    let Latin = 0x100u
+    let Multiline = 0x200u
+
+/// Content purpose for text input
+module TextInputContentPurpose =
+    let Normal = 0u
+    let Alpha = 1u
+    let Digits = 2u
+    let Number = 3u
+    let Phone = 4u
+    let Url = 5u
+    let Email = 6u
+    let Name = 7u
+    let Password = 8u
+    let Pin = 9u
+    let Date = 10u
+    let Time = 11u
+    let Datetime = 12u
+    let Terminal = 13u
+
+/// Change cause for text input
+module TextInputChangeCause =
+    let InputMethod = 0u
+    let Other = 1u
+
+type WlTextInputPendingState = {
+    mutable SurroundingText: string option
+    mutable Cursor: int
+    mutable Anchor: int
+    mutable ContentHint: uint32
+    mutable ContentPurpose: uint32
+    mutable CursorRectX: int
+    mutable CursorRectY: int
+    mutable CursorRectWidth: int
+    mutable CursorRectHeight: int
+}
+
+type WlTextInput = {
+    Id: uint32
+    Seat: WlSeat
+    mutable Enabled: bool
+    mutable FocusedSurface: WlSurface option
+    mutable Serial: uint32
+    mutable Pending: WlTextInputPendingState
+    mutable Current: WlTextInputPendingState
+}
+
+// ============================================================================
+// Screencopy Types (zwlr_screencopy_v1)
+// ============================================================================
+
+type WlScreencopyFrame = {
+    Id: uint32
+    ClientFd: int  // File descriptor of the client that owns this frame
+    Version: uint32  // Protocol version bound by client
+    Output: WlOutput option
+    OverlayCursor: bool
+    RegionX: int
+    RegionY: int
+    RegionWidth: int
+    RegionHeight: int
+    mutable Buffer: WlBuffer option
+    mutable Ready: bool
+    mutable CopyRequested: bool
+}
+
+// ============================================================================
+// Cursor Shape Types (wp_cursor_shape_v1)
+// ============================================================================
+
+/// Cursor shape enum values
+module CursorShape =
+    let Default = 1u
+    let ContextMenu = 2u
+    let Help = 3u
+    let Pointer = 4u
+    let Progress = 5u
+    let Wait = 6u
+    let Cell = 7u
+    let Crosshair = 8u
+    let Text = 9u
+    let VerticalText = 10u
+    let Alias = 11u
+    let Copy = 12u
+    let Move = 13u
+    let NoDrop = 14u
+    let NotAllowed = 15u
+    let Grab = 16u
+    let Grabbing = 17u
+    let EResize = 18u
+    let NResize = 19u
+    let NeResize = 20u
+    let NwResize = 21u
+    let SResize = 22u
+    let SeResize = 23u
+    let SwResize = 24u
+    let WResize = 25u
+    let EwResize = 26u
+    let NsResize = 27u
+    let NeswResize = 28u
+    let NwseResize = 29u
+    let ColResize = 30u
+    let RowResize = 31u
+    let AllScroll = 32u
+    let ZoomIn = 33u
+    let ZoomOut = 34u
+
+type WlCursorShapeDevice = {
+    Id: uint32
+    Pointer: WlPointer
+}
+
 /// A DMA-BUF backed buffer (imported from client)
+/// Now unified into WlBuffer with BufferData.DmaBufGpu
+/// This type is kept for backward compatibility with existing code
 type DmaBufBuffer = {
     Id: uint32
     Width: int
     Height: int
     Format: uint32
-    /// In headless mode, we can't actually use DMA-BUFs, so this may be None
-    mutable Data: nativeint option
+    Planes: DmaBufPlane list
+    /// GPU texture info, created lazily on first render
+    mutable GpuTexture: GpuTextureInfo option
 }
 
 type WlObject =
@@ -469,6 +669,20 @@ type WlObject =
     // Layer Shell
     | LayerShell
     | LayerSurfaceObj of WlLayerSurface
+    // Touch
+    | TouchObj of WlTouch
+    // Fractional Scale
+    | FractionalScaleManager
+    | FractionalScaleObj of WlFractionalScale
+    // Text Input
+    | TextInputManager
+    | TextInputObj of WlTextInput
+    // Screencopy
+    | ScreencopyManager of version: uint32
+    | ScreencopyFrameObj of WlScreencopyFrame
+    // Cursor Shape
+    | CursorShapeManager
+    | CursorShapeDeviceObj of WlCursorShapeDevice
 
 type Client = {
     Fd: int
@@ -498,6 +712,16 @@ type GrabRequest =
     | NoGrabRequest
     | MoveRequest of toplevelId: uint32 * serial: uint32
     | ResizeRequest of toplevelId: uint32 * serial: uint32 * edges: uint32
+
+/// GPU context for dmabuf import and GPU-accelerated compositing
+type GpuContext = {
+    EglDisplay: nativeint
+    GrContext: SkiaSharp.GRContext
+    /// eglCreateImageKHR function pointer (loaded via eglGetProcAddress)
+    CreateImageKHR: nativeint
+    /// glEGLImageTargetTexture2DOES function pointer
+    ImageTargetTexture2D: nativeint
+}
 
 type CompositorState = {
     mutable Clients: Client list
@@ -540,6 +764,21 @@ type CompositorState = {
     mutable ScreenHeight: int
     /// Pending grab request from xdg_toplevel.move/resize
     mutable PendingGrab: GrabRequest
+    /// GPU context for dmabuf import (None in headless mode)
+    mutable GpuContext: GpuContext option
+    /// Next buffer ID for dmabuf-created buffers
+    mutable NextBufferId: uint32
+    // Text Input
+    mutable TextInputs: WlTextInput list
+    mutable ActiveTextInput: WlTextInput option
+    // Screencopy
+    mutable PendingScreencopyFrames: WlScreencopyFrame list
+    // Cursor Shape
+    mutable CurrentCursorShape: uint32 option
+    // Fractional Scale
+    mutable FractionalScales: Map<uint32, WlFractionalScale>  // surface id -> fractional scale
+    /// Default scale factor (120 = 1.0x, 180 = 1.5x, 240 = 2.0x)
+    mutable PreferredScale: uint32
 }
 
 module CompositorState =
@@ -576,6 +815,19 @@ module CompositorState =
         ScreenHeight = 1080
         // Grab
         PendingGrab = NoGrabRequest
+        // GPU
+        GpuContext = None
+        NextBufferId = 0x10000u  // Start high to avoid conflicts with client object IDs
+        // Text Input
+        TextInputs = []
+        ActiveTextInput = None
+        // Screencopy
+        PendingScreencopyFrames = []
+        // Cursor Shape
+        CurrentCursorShape = None
+        // Fractional Scale
+        FractionalScales = Map.empty
+        PreferredScale = 120u  // 1.0x scale (120/120 = 1.0)
     }
 
     let nextSerial (state: CompositorState) =
@@ -605,6 +857,35 @@ module private Native =
 
     let memfd_create (name: string) (flags: uint32) =
         memfd_create_syscall(SYS_memfd_create, name, flags)
+
+// =============================================================================
+// Buffer Cleanup
+// =============================================================================
+
+module BufferCleanup =
+    /// Release a WlBuffer and clean up its resources
+    let releaseBuffer (buffer: WlBuffer) =
+        match buffer.Data with
+        | Some (ShmData _) ->
+            // SHM memory is owned by the pool, not the buffer
+            ()
+
+        | Some (DmaBufGpu(planes, textureOpt)) ->
+            // Destroy GPU resources if any
+            textureOpt |> Option.iter (fun texInfo ->
+                // Delete GL texture
+                Egl.Gles.glDeleteTextures(1, [| texInfo.GlTextureId |])
+                // Note: EGLImage should be destroyed by the caller who owns it
+                // eglDestroyImage would be called here if we tracked it
+            )
+            // Close dmabuf fds
+            for plane in planes do
+                Native.close plane.Fd |> ignore
+            printfn "[buffer] Released DmaBuf GPU buffer %d (%d planes)" buffer.Id planes.Length
+
+        | None ->
+            // Legacy buffer - nothing to clean up
+            ()
 
 // ============================================================================
 // Wire Protocol Helpers
@@ -960,6 +1241,107 @@ module Events =
         let off = writeHeader buf offset offerId 12 2
         writeUint32 buf off action
 
+    // ========================================================================
+    // Fractional Scale Events
+    // ========================================================================
+
+    /// wp_fractional_scale_v1.preferred_scale (opcode 0)
+    /// scale is scale * 120 (e.g., 120 = 1x, 180 = 1.5x, 240 = 2x)
+    let fractionalScalePreferredScale (buf: byte[]) offset fractionalScaleId scale =
+        let off = writeHeader buf offset fractionalScaleId 12 0
+        writeUint32 buf off scale
+
+    // ========================================================================
+    // Text Input Events (zwp_text_input_v3)
+    // ========================================================================
+
+    /// zwp_text_input_v3.enter (opcode 0)
+    let textInputEnter (buf: byte[]) offset textInputId surfaceId =
+        let off = writeHeader buf offset textInputId 12 0
+        writeUint32 buf off surfaceId
+
+    /// zwp_text_input_v3.leave (opcode 1)
+    let textInputLeave (buf: byte[]) offset textInputId surfaceId =
+        let off = writeHeader buf offset textInputId 12 1
+        writeUint32 buf off surfaceId
+
+    /// zwp_text_input_v3.preedit_string (opcode 2)
+    let textInputPreeditString (buf: byte[]) offset textInputId (text: string option) cursorBegin cursorEnd =
+        match text with
+        | Some t ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes(t + "\x00")
+            let padded = (bytes.Length + 3) &&& ~~~3
+            let size = 8 + 4 + padded + 4 + 4
+            let off = writeHeader buf offset textInputId size 2
+            let off = writeUint32 buf off (uint32 bytes.Length)
+            Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+            let off = off + padded
+            let off = writeInt32 buf off cursorBegin
+            writeInt32 buf off cursorEnd
+        | None ->
+            let off = writeHeader buf offset textInputId 20 2
+            let off = writeUint32 buf off 0u
+            let off = writeInt32 buf off cursorBegin
+            writeInt32 buf off cursorEnd
+
+    /// zwp_text_input_v3.commit_string (opcode 3)
+    let textInputCommitString (buf: byte[]) offset textInputId (text: string option) =
+        match text with
+        | Some t ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes(t + "\x00")
+            let padded = (bytes.Length + 3) &&& ~~~3
+            let size = 8 + 4 + padded
+            let off = writeHeader buf offset textInputId size 3
+            let off = writeUint32 buf off (uint32 bytes.Length)
+            Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
+            off + padded
+        | None ->
+            let off = writeHeader buf offset textInputId 12 3
+            writeUint32 buf off 0u
+
+    /// zwp_text_input_v3.delete_surrounding_text (opcode 4)
+    let textInputDeleteSurroundingText (buf: byte[]) offset textInputId beforeLength afterLength =
+        let off = writeHeader buf offset textInputId 16 4
+        let off = writeUint32 buf off beforeLength
+        writeUint32 buf off afterLength
+
+    /// zwp_text_input_v3.done (opcode 5)
+    let textInputDone (buf: byte[]) offset textInputId serial =
+        let off = writeHeader buf offset textInputId 12 5
+        writeUint32 buf off serial
+
+    // ========================================================================
+    // Screencopy Events (zwlr_screencopy_v1)
+    // ========================================================================
+
+    /// zwlr_screencopy_frame_v1.buffer (opcode 0)
+    let screencopyFrameBuffer (buf: byte[]) offset frameId format width height stride =
+        let off = writeHeader buf offset frameId 24 0
+        let off = writeUint32 buf off format
+        let off = writeUint32 buf off width
+        let off = writeUint32 buf off height
+        writeUint32 buf off stride
+
+    /// zwlr_screencopy_frame_v1.flags (opcode 1)
+    let screencopyFrameFlags (buf: byte[]) offset frameId flags =
+        let off = writeHeader buf offset frameId 12 1
+        writeUint32 buf off flags
+
+    /// zwlr_screencopy_frame_v1.ready (opcode 2)
+    let screencopyFrameReady (buf: byte[]) offset frameId tvSecHi tvSecLo tvNsec =
+        let off = writeHeader buf offset frameId 20 2
+        let off = writeUint32 buf off tvSecHi
+        let off = writeUint32 buf off tvSecLo
+        writeUint32 buf off tvNsec
+
+    /// zwlr_screencopy_frame_v1.failed (opcode 3)
+    let screencopyFrameFailed (buf: byte[]) offset frameId =
+        writeHeader buf offset frameId 8 3
+
+    /// zwlr_screencopy_frame_v1.buffer_done (opcode 6) - v3
+    let screencopyFrameBufferDone (buf: byte[]) offset frameId =
+        writeHeader buf offset frameId 8 6
+
 // ============================================================================
 // Native SHM Helpers
 // ============================================================================
@@ -1012,7 +1394,8 @@ module Shm =
         else
             None
 
-    let mapPool fd size =
+    /// Map a pool and return the raw pointer
+    let mapPoolPtr fd size =
         let ptr = mmap(0n, unativeint size, PROT_READ ||| PROT_WRITE, MAP_SHARED, fd, 0L)
 
         if ptr = MAP_FAILED || ptr = 0n then
@@ -1021,6 +1404,14 @@ module Shm =
         else
             printfn "[shm] mmap success fd=%d size=%d ptr=%A" fd size ptr
             Some ptr
+
+    /// Map a pool and return Memory<byte> wrapper along with raw pointer
+    let mapPool fd size : (Memory<byte> * UnmanagedMemoryManager<byte> * nativeint) option =
+        match mapPoolPtr fd size with
+        | Some ptr ->
+            let manager = new UnmanagedMemoryManager<byte>(ptr, size)
+            Some (manager.Memory, manager, ptr)
+        | None -> None
 
     let unmapPool ptr size =
         munmap(ptr, unativeint size) |> ignore
@@ -1076,6 +1467,11 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 14u "zwp_pointer_constraints_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 15u "zwp_relative_pointer_manager_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 16u "zwlr_layer_shell_v1" 4u
+        // Additional protocols
+        off <- Events.registryGlobal client.SendBuffer off registryId 17u "wp_fractional_scale_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 18u "zwp_text_input_manager_v3" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 19u "zwlr_screencopy_manager_v1" 3u
+        off <- Events.registryGlobal client.SendBuffer off registryId 20u "wp_cursor_shape_manager_v1" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1099,11 +1495,11 @@ module Handlers =
         | "xdg_wm_base" ->
             client.Objects <- client.Objects.Add(newId, XdgWmBase)
         | "wl_seat" ->
-            let seat = { WlSeat.Id = newId; Keyboard = None; Pointer = None }
+            let seat = { WlSeat.Id = newId; Version = version; Keyboard = None; Pointer = None; Touch = None }
             client.Objects <- client.Objects.Add(newId, SeatObj seat)
             // Send capabilities and name - write directly to SendBuffer
             let mutable off = 0
-            off <- Seat.SeatEvents.capabilities client.SendBuffer off newId (uint32 (Seat.SeatCapability.Keyboard ||| Seat.SeatCapability.Pointer))
+            off <- Seat.SeatEvents.capabilities client.SendBuffer off newId (uint32 (Seat.SeatCapability.Keyboard ||| Seat.SeatCapability.Pointer ||| Seat.SeatCapability.Touch))
             off <- Seat.SeatEvents.name client.SendBuffer off newId "seat0"
             client.SendOffset <- off
         | "wl_output" ->
@@ -1148,6 +1544,14 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, RelativePointerManager)
         | "zwlr_layer_shell_v1" ->
             client.Objects <- client.Objects.Add(newId, LayerShell)
+        | "wp_fractional_scale_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, FractionalScaleManager)
+        | "zwp_text_input_manager_v3" ->
+            client.Objects <- client.Objects.Add(newId, TextInputManager)
+        | "zwlr_screencopy_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, ScreencopyManager version)
+        | "wp_cursor_shape_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, CursorShapeManager)
         | _ ->
             printfn "[proto] Unknown interface: %s" iface
 
@@ -1202,12 +1606,14 @@ module Handlers =
         match Shm.mapPool fd size with
         | None ->
             printfn "[proto] Failed to map SHM pool"
-        | Some ptr ->
+        | Some (memory, manager, ptr) ->
             let pool = {
                 WlShmPool.Id = poolId
                 Fd = fd
                 Size = size
-                Data = ptr
+                Memory = memory
+                Manager = manager
+                RawData = ptr
             }
             client.Objects <- client.Objects.Add(poolId, ShmPool pool)
             state.ShmPools <- state.ShmPools.Add(poolId, pool)
@@ -1224,18 +1630,26 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (ShmPool pool) ->
-            printfn "[proto]   pool %d base=%A size=%d, buffer data=%A" objectId pool.Data pool.Size (pool.Data + nativeint bufOffset)
-            let buffer = {
-                WlBuffer.Id = bufferId
-                Width = width
-                Height = height
-                Stride = stride
-                Format = format
-                Data = pool.Data + nativeint bufOffset
-                Busy = false
-            }
-            client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
-            state.Buffers <- state.Buffers.Add(bufferId, buffer)
+            let bufferSize = stride * height
+            printfn "[proto]   pool %d base=%A size=%d, buffer offset=%d bufferSize=%d" objectId pool.RawData pool.Size bufOffset bufferSize
+            // Validate bounds
+            if bufOffset < 0 || bufOffset + bufferSize > pool.Size then
+                printfn "[proto] Buffer bounds exceed pool size"
+            else
+                // Slice the pool's Memory to get buffer-specific view
+                let bufferMemory = pool.Memory.Slice(bufOffset, bufferSize)
+                let buffer = {
+                    WlBuffer.Id = bufferId
+                    Width = width
+                    Height = height
+                    Stride = stride
+                    Format = format
+                    Data = Some (ShmData(bufferMemory, stride))
+                    RawData = pool.RawData + nativeint bufOffset
+                    Busy = false
+                }
+                client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
+                state.Buffers <- state.Buffers.Add(bufferId, buffer)
         | _ ->
             printfn "[proto] Pool %d not found" objectId
 
@@ -1727,8 +2141,9 @@ module Handlers =
                 // Send keymap event - fd will be sent via SCM_RIGHTS
                 let mutable off = Seat.KeyboardEvents.keymap client.SendBuffer 0 keyboardId 1u (uint32 keymapBytes.Length)
 
-                // Send repeat info (rate=25, delay=600)
-                off <- Seat.KeyboardEvents.repeatInfo client.SendBuffer off keyboardId 25 600
+                // Send repeat info (rate=25, delay=600) - only for wl_seat version >= 4
+                if seat.Version >= 4u then
+                    off <- Seat.KeyboardEvents.repeatInfo client.SendBuffer off keyboardId 25 600
 
                 client.SendOffset <- off
                 client.FdsToSend.Enqueue(fd)  // Mark fd to be sent via SCM_RIGHTS
@@ -1817,15 +2232,22 @@ module Handlers =
         let stride, off = readUint32 payload off
         let modHi, off = readUint32 payload off
         let modLo, _ = readUint32 payload off
-        printfn "[proto] zwp_linux_buffer_params_v1.add plane=%d fd=%d offset=%d stride=%d mod=%08x%08x" planeIdx fd bufOffset stride modHi modLo
+        let modifier = (uint64 modHi <<< 32) ||| uint64 modLo
+        printfn "[proto] zwp_linux_buffer_params_v1.add plane=%d fd=%d offset=%d stride=%d mod=%016x" planeIdx fd bufOffset stride modifier
 
         match client.Objects.TryFind objectId with
         | Some (LinuxBufferParams bufParams) ->
-            // Store the plane info (close fd since we can't use DMA-BUF in headless)
-            bufParams.Planes <- (fd, bufOffset, stride, ((uint64 modHi <<< 32) ||| uint64 modLo |> uint32)) :: bufParams.Planes
-            // In headless mode, close the fd since we can't import it
+            // Keep FD open - store plane info for later GPU import
+            let plane = {
+                DmaBufPlane.Fd = fd
+                Offset = int bufOffset
+                Stride = int stride
+                Modifier = modifier
+            }
+            bufParams.Planes <- plane :: bufParams.Planes
+        | _ ->
+            // Invalid object - close fd to prevent leak
             Native.close fd |> ignore
-        | _ -> ()
 
     /// zwp_linux_buffer_params_v1.create (opcode 1)
     let linuxBufferParamsCreate (client: Client) (state: CompositorState) objectId payload off =
@@ -1842,11 +2264,41 @@ module Handlers =
             bufParams.Format <- format
             bufParams.Flags <- flags
 
-            // In headless mode without GPU, we can't import DMA-BUFs
-            // Send failed event to make client fall back to SHM
-            printfn "[dmabuf] Import failed (headless mode) - client should fall back to SHM"
-            let off = Events.linuxBufferParamsFailed client.SendBuffer 0 bufParams.Id
-            client.SendOffset <- off
+            let planes = List.rev bufParams.Planes  // Reverse to get correct plane order
+
+            match state.GpuContext with
+            | Some _ ->
+                // GPU path - create buffer, texture created lazily on first render
+                let bufferId = state.NextBufferId
+                state.NextBufferId <- state.NextBufferId + 1u
+
+                // Get stride from first plane
+                let stride = match planes with p :: _ -> p.Stride | [] -> width * 4
+
+                let buffer = {
+                    WlBuffer.Id = bufferId
+                    Width = width
+                    Height = height
+                    Stride = stride
+                    Format = format
+                    Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
+                    RawData = 0n
+                    Busy = false
+                }
+                client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
+                state.Buffers <- state.Buffers.Add(bufferId, buffer)
+
+                // Send created event
+                let off = Events.linuxBufferParamsCreated client.SendBuffer 0 bufParams.Id bufferId
+                client.SendOffset <- off
+                printfn "[dmabuf] Created GPU buffer %d (%dx%d, %d planes)" bufferId width height planes.Length
+
+            | None ->
+                // No GPU context - close fds and send failed
+                for plane in planes do Native.close plane.Fd |> ignore
+                printfn "[dmabuf] Import failed (no GPU context) - client should fall back to SHM"
+                let off = Events.linuxBufferParamsFailed client.SendBuffer 0 bufParams.Id
+                client.SendOffset <- off
         | _ -> ()
 
     /// zwp_linux_buffer_params_v1.create_immed (opcode 2) - v2
@@ -1860,18 +2312,40 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (LinuxBufferParams bufParams) ->
-            // In headless mode, we can't import DMA-BUFs
-            // For create_immed, we need to send a protocol error or create a dummy buffer
-            // Let's create a dummy buffer that will be unusable
-            let buffer = {
-                DmaBufBuffer.Id = bufferId
-                Width = width
-                Height = height
-                Format = format
-                Data = None  // Can't actually map DMA-BUF in headless
-            }
-            client.Objects <- client.Objects.Add(bufferId, DmaBufBufferObj buffer)
-            printfn "[dmabuf] Created dummy buffer %d (headless mode - will not render)" bufferId
+            let planes = List.rev bufParams.Planes  // Reverse to get correct plane order
+
+            match state.GpuContext with
+            | Some _ ->
+                // GPU path - create buffer with dmabuf planes
+                let stride = match planes with p :: _ -> p.Stride | [] -> width * 4
+                let buffer = {
+                    WlBuffer.Id = bufferId
+                    Width = width
+                    Height = height
+                    Stride = stride
+                    Format = format
+                    Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
+                    RawData = 0n
+                    Busy = false
+                }
+                client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
+                state.Buffers <- state.Buffers.Add(bufferId, buffer)
+                printfn "[dmabuf] Created GPU buffer %d (create_immed, %dx%d, %d planes)" bufferId width height planes.Length
+
+            | None ->
+                // No GPU context - close fds and create unusable buffer
+                // (create_immed doesn't have a failed event, so we create a dummy)
+                for plane in planes do Native.close plane.Fd |> ignore
+                let dummyBuffer = {
+                    DmaBufBuffer.Id = bufferId
+                    Width = width
+                    Height = height
+                    Format = format
+                    Planes = []
+                    GpuTexture = None
+                }
+                client.Objects <- client.Objects.Add(bufferId, DmaBufBufferObj dummyBuffer)
+                printfn "[dmabuf] Created dummy buffer %d (no GPU context - will not render)" bufferId
         | _ -> ()
 
     // ========================================================================
@@ -2551,6 +3025,328 @@ module Handlers =
             ls.Layer <- layer
         | _ -> ()
 
+    // ========================================================================
+    // Touch Input Handlers
+    // ========================================================================
+
+    /// wl_seat.get_touch (opcode 2)
+    let seatGetTouch (client: Client) (state: CompositorState) objectId payload off =
+        let touchId, _ = readUint32 payload off
+        printfn "[proto] wl_seat.get_touch -> %d" touchId
+
+        match client.Objects.TryFind objectId with
+        | Some (SeatObj seat) ->
+            let touch = { WlTouch.Id = touchId }
+            seat.Touch <- Some touch
+            client.Objects <- client.Objects.Add(touchId, TouchObj touch)
+        | _ -> ()
+
+    // ========================================================================
+    // Fractional Scale Handlers
+    // ========================================================================
+
+    /// wp_fractional_scale_manager_v1.get_fractional_scale (opcode 1)
+    let fractionalScaleManagerGetFractionalScale (client: Client) (state: CompositorState) objectId payload off =
+        let fractionalScaleId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        printfn "[proto] wp_fractional_scale_manager_v1.get_fractional_scale -> %d (surface=%d)" fractionalScaleId surfaceId
+
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let fractionalScale = {
+                WlFractionalScale.Id = fractionalScaleId
+                Surface = surface
+            }
+            client.Objects <- client.Objects.Add(fractionalScaleId, FractionalScaleObj fractionalScale)
+            state.FractionalScales <- state.FractionalScales.Add(surface.Id, fractionalScale)
+
+            // Send preferred_scale event immediately
+            let mutable evtOff = 0
+            evtOff <- Events.fractionalScalePreferredScale client.SendBuffer evtOff fractionalScaleId state.PreferredScale
+            client.SendOffset <- evtOff
+        | _ ->
+            printfn "[proto] Surface %d not found for fractional_scale" surfaceId
+
+    // ========================================================================
+    // Text Input Handlers (zwp_text_input_v3)
+    // ========================================================================
+
+    /// zwp_text_input_manager_v3.get_text_input (opcode 0)
+    let textInputManagerGetTextInput (client: Client) (state: CompositorState) objectId payload off =
+        let textInputId, off = readUint32 payload off
+        let seatId, _ = readUint32 payload off
+        printfn "[proto] zwp_text_input_manager_v3.get_text_input -> %d (seat=%d)" textInputId seatId
+
+        match client.Objects.TryFind seatId with
+        | Some (SeatObj seat) ->
+            let emptyState () = {
+                WlTextInputPendingState.SurroundingText = None
+                Cursor = 0
+                Anchor = 0
+                ContentHint = 0u
+                ContentPurpose = 0u
+                CursorRectX = 0
+                CursorRectY = 0
+                CursorRectWidth = 0
+                CursorRectHeight = 0
+            }
+            let textInput = {
+                WlTextInput.Id = textInputId
+                Seat = seat
+                Enabled = false
+                FocusedSurface = None
+                Serial = 0u
+                Pending = emptyState()
+                Current = emptyState()
+            }
+            client.Objects <- client.Objects.Add(textInputId, TextInputObj textInput)
+            state.TextInputs <- textInput :: state.TextInputs
+        | _ ->
+            printfn "[proto] Seat %d not found for text_input" seatId
+
+    /// zwp_text_input_v3.enable (opcode 0)
+    let textInputEnable (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] zwp_text_input_v3.enable"
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            ti.Enabled <- true
+            state.ActiveTextInput <- Some ti
+        | _ -> ()
+
+    /// zwp_text_input_v3.disable (opcode 1)
+    let textInputDisable (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] zwp_text_input_v3.disable"
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            ti.Enabled <- false
+            if state.ActiveTextInput = Some ti then
+                state.ActiveTextInput <- None
+        | _ -> ()
+
+    /// zwp_text_input_v3.set_surrounding_text (opcode 2)
+    let textInputSetSurroundingText (client: Client) (state: CompositorState) objectId payload off =
+        let text, off = readString payload off
+        let cursor, off = readInt32 payload off
+        let anchor, _ = readInt32 payload off
+        printfn "[proto] zwp_text_input_v3.set_surrounding_text cursor=%d anchor=%d" cursor anchor
+
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            ti.Pending.SurroundingText <- Some text
+            ti.Pending.Cursor <- cursor
+            ti.Pending.Anchor <- anchor
+        | _ -> ()
+
+    /// zwp_text_input_v3.set_text_change_cause (opcode 3)
+    let textInputSetTextChangeCause (client: Client) (state: CompositorState) objectId payload off =
+        let cause, _ = readUint32 payload off
+        printfn "[proto] zwp_text_input_v3.set_text_change_cause %d" cause
+        // We don't store this - it's informational for the input method
+
+    /// zwp_text_input_v3.set_content_type (opcode 4)
+    let textInputSetContentType (client: Client) (state: CompositorState) objectId payload off =
+        let hint, off = readUint32 payload off
+        let purpose, _ = readUint32 payload off
+        printfn "[proto] zwp_text_input_v3.set_content_type hint=%d purpose=%d" hint purpose
+
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            ti.Pending.ContentHint <- hint
+            ti.Pending.ContentPurpose <- purpose
+        | _ -> ()
+
+    /// zwp_text_input_v3.set_cursor_rectangle (opcode 5)
+    let textInputSetCursorRectangle (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] zwp_text_input_v3.set_cursor_rectangle %d,%d %dx%d" x y width height
+
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            ti.Pending.CursorRectX <- x
+            ti.Pending.CursorRectY <- y
+            ti.Pending.CursorRectWidth <- width
+            ti.Pending.CursorRectHeight <- height
+        | _ -> ()
+
+    /// zwp_text_input_v3.commit (opcode 6)
+    let textInputCommit (client: Client) (state: CompositorState) objectId =
+        printfn "[proto] zwp_text_input_v3.commit"
+        match client.Objects.TryFind objectId with
+        | Some (TextInputObj ti) ->
+            // Apply pending state
+            ti.Current <- {
+                SurroundingText = ti.Pending.SurroundingText
+                Cursor = ti.Pending.Cursor
+                Anchor = ti.Pending.Anchor
+                ContentHint = ti.Pending.ContentHint
+                ContentPurpose = ti.Pending.ContentPurpose
+                CursorRectX = ti.Pending.CursorRectX
+                CursorRectY = ti.Pending.CursorRectY
+                CursorRectWidth = ti.Pending.CursorRectWidth
+                CursorRectHeight = ti.Pending.CursorRectHeight
+            }
+            ti.Serial <- ti.Serial + 1u
+
+            // Send done event to acknowledge the commit
+            let mutable evtOff = 0
+            evtOff <- Events.textInputDone client.SendBuffer evtOff ti.Id ti.Serial
+            client.SendOffset <- evtOff
+        | _ -> ()
+
+    // ========================================================================
+    // Screencopy Handlers (zwlr_screencopy_v1)
+    // ========================================================================
+
+    /// zwlr_screencopy_manager_v1.capture_output (opcode 0)
+    let screencopyManagerCaptureOutput (client: Client) (state: CompositorState) objectId payload off =
+        let frameId, off = readUint32 payload off
+        let overlayCursor, off = readInt32 payload off
+        let outputId, _ = readUint32 payload off
+        printfn "[proto] zwlr_screencopy_manager_v1.capture_output -> %d (overlay=%d, output=%d)" frameId overlayCursor outputId
+
+        // Get the manager's version
+        let managerVersion =
+            match client.Objects.TryFind objectId with
+            | Some (ScreencopyManager ver) -> ver
+            | _ -> 1u
+
+        let output =
+            match client.Objects.TryFind outputId with
+            | Some (OutputObj o) -> Some o
+            | _ -> None
+
+        let frame = {
+            WlScreencopyFrame.Id = frameId
+            ClientFd = client.Fd
+            Version = managerVersion
+            Output = output
+            OverlayCursor = overlayCursor <> 0
+            RegionX = 0
+            RegionY = 0
+            RegionWidth = state.ScreenWidth
+            RegionHeight = state.ScreenHeight
+            Buffer = None
+            Ready = false
+            CopyRequested = false
+        }
+        client.Objects <- client.Objects.Add(frameId, ScreencopyFrameObj frame)
+        state.PendingScreencopyFrames <- frame :: state.PendingScreencopyFrames
+
+        // Send buffer info (format, width, height, stride)
+        // Format 1 = XRGB8888
+        let stride = state.ScreenWidth * 4
+        let mutable evtOff = 0
+        evtOff <- Events.screencopyFrameBuffer client.SendBuffer evtOff frameId 1u (uint32 state.ScreenWidth) (uint32 state.ScreenHeight) (uint32 stride)
+        // buffer_done is only in version 3+
+        if managerVersion >= 3u then
+            evtOff <- Events.screencopyFrameBufferDone client.SendBuffer evtOff frameId
+        client.SendOffset <- evtOff
+
+    /// zwlr_screencopy_manager_v1.capture_output_region (opcode 1)
+    let screencopyManagerCaptureOutputRegion (client: Client) (state: CompositorState) objectId payload off =
+        let frameId, off = readUint32 payload off
+        let overlayCursor, off = readInt32 payload off
+        let outputId, off = readUint32 payload off
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+        printfn "[proto] zwlr_screencopy_manager_v1.capture_output_region -> %d (%d,%d %dx%d)" frameId x y width height
+
+        // Get the manager's version
+        let managerVersion =
+            match client.Objects.TryFind objectId with
+            | Some (ScreencopyManager ver) -> ver
+            | _ -> 1u
+
+        let output =
+            match client.Objects.TryFind outputId with
+            | Some (OutputObj o) -> Some o
+            | _ -> None
+
+        let frame = {
+            WlScreencopyFrame.Id = frameId
+            ClientFd = client.Fd
+            Version = managerVersion
+            Output = output
+            OverlayCursor = overlayCursor <> 0
+            RegionX = x
+            RegionY = y
+            RegionWidth = width
+            RegionHeight = height
+            Buffer = None
+            Ready = false
+            CopyRequested = false
+        }
+        client.Objects <- client.Objects.Add(frameId, ScreencopyFrameObj frame)
+        state.PendingScreencopyFrames <- frame :: state.PendingScreencopyFrames
+
+        // Send buffer info
+        let stride = width * 4
+        let mutable evtOff = 0
+        evtOff <- Events.screencopyFrameBuffer client.SendBuffer evtOff frameId 1u (uint32 width) (uint32 height) (uint32 stride)
+        // buffer_done is only in version 3+
+        if managerVersion >= 3u then
+            evtOff <- Events.screencopyFrameBufferDone client.SendBuffer evtOff frameId
+        client.SendOffset <- evtOff
+
+    /// zwlr_screencopy_frame_v1.copy (opcode 0)
+    let screencopyFrameCopy (client: Client) (state: CompositorState) objectId payload off =
+        let bufferId, _ = readUint32 payload off
+        printfn "[proto] zwlr_screencopy_frame_v1.copy buffer=%d" bufferId
+
+        match client.Objects.TryFind objectId with
+        | Some (ScreencopyFrameObj frame) ->
+            // Look up buffer from client's objects (buffer IDs are per-client)
+            let buffer =
+                match client.Objects.TryFind bufferId with
+                | Some (Buffer buf) -> Some buf
+                | _ -> state.Buffers.TryFind bufferId  // fallback to global map
+            match buffer with
+            | Some buffer ->
+                frame.Buffer <- Some buffer
+                frame.CopyRequested <- true
+                // The actual copy will happen in the render loop
+            | None ->
+                printfn "[proto] Buffer %d not found for screencopy" bufferId
+                // Send failed event
+                client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer 0 frame.Id
+        | _ -> ()
+
+    // ========================================================================
+    // Cursor Shape Handlers (wp_cursor_shape_v1)
+    // ========================================================================
+
+    /// wp_cursor_shape_manager_v1.get_pointer (opcode 1)
+    let cursorShapeManagerGetPointer (client: Client) (state: CompositorState) objectId payload off =
+        let deviceId, off = readUint32 payload off
+        let pointerId, _ = readUint32 payload off
+        printfn "[proto] wp_cursor_shape_manager_v1.get_pointer -> %d (pointer=%d)" deviceId pointerId
+
+        match client.Objects.TryFind pointerId with
+        | Some (PointerObj pointer) ->
+            let device = {
+                WlCursorShapeDevice.Id = deviceId
+                Pointer = pointer
+            }
+            client.Objects <- client.Objects.Add(deviceId, CursorShapeDeviceObj device)
+        | _ ->
+            printfn "[proto] Pointer %d not found for cursor_shape" pointerId
+
+    /// wp_cursor_shape_device_v1.set_shape (opcode 1)
+    let cursorShapeDeviceSetShape (client: Client) (state: CompositorState) objectId payload off =
+        let serial, off = readUint32 payload off
+        let shape, _ = readUint32 payload off
+        printfn "[proto] wp_cursor_shape_device_v1.set_shape serial=%d shape=%d" serial shape
+
+        // Store the cursor shape in compositor state
+        state.CurrentCursorShape <- Some shape
+        // Clear the surface-based cursor since we're using shape-based
+        state.Cursor.Surface <- None
+
 // ============================================================================
 // Message Dispatch
 // ============================================================================
@@ -2679,7 +3475,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.seatGetPointer client state objectId payload payloadOff
             | 1us -> Handlers.seatGetKeyboard client state objectId payload payloadOff
-            | 2us -> ()  // get_touch
+            | 2us -> Handlers.seatGetTouch client state objectId payload payloadOff
             | 3us -> ()  // release
             | _ -> printfn "[proto] Unknown wl_seat opcode %d" opcode
 
@@ -2926,6 +3722,82 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 8us -> Handlers.layerSurfaceSetLayer client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwlr_layer_surface_v1 opcode %d" opcode
 
+        // ====================================================================
+        // Touch
+        // ====================================================================
+        | TouchObj _ ->
+            match opcode with
+            | 0us -> ()  // release
+            | _ -> printfn "[proto] Unknown wl_touch opcode %d" opcode
+
+        // ====================================================================
+        // Fractional Scale
+        // ====================================================================
+        | FractionalScaleManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.fractionalScaleManagerGetFractionalScale client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_fractional_scale_manager_v1 opcode %d" opcode
+
+        | FractionalScaleObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown wp_fractional_scale_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Text Input
+        // ====================================================================
+        | TextInputManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.textInputManagerGetTextInput client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_text_input_manager_v3 opcode %d" opcode
+
+        | TextInputObj _ ->
+            match opcode with
+            | 0us -> Handlers.textInputEnable client state objectId
+            | 1us -> Handlers.textInputDisable client state objectId
+            | 2us -> Handlers.textInputSetSurroundingText client state objectId payload payloadOff
+            | 3us -> Handlers.textInputSetTextChangeCause client state objectId payload payloadOff
+            | 4us -> Handlers.textInputSetContentType client state objectId payload payloadOff
+            | 5us -> Handlers.textInputSetCursorRectangle client state objectId payload payloadOff
+            | 6us -> Handlers.textInputCommit client state objectId
+            | 7us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwp_text_input_v3 opcode %d" opcode
+
+        // ====================================================================
+        // Screencopy
+        // ====================================================================
+        | ScreencopyManager _ ->
+            match opcode with
+            | 0us -> Handlers.screencopyManagerCaptureOutput client state objectId payload payloadOff
+            | 1us -> Handlers.screencopyManagerCaptureOutputRegion client state objectId payload payloadOff
+            | 2us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zwlr_screencopy_manager_v1 opcode %d" opcode
+
+        | ScreencopyFrameObj _ ->
+            match opcode with
+            | 0us -> Handlers.screencopyFrameCopy client state objectId payload payloadOff
+            | 1us -> ()  // destroy
+            | 2us -> Handlers.screencopyFrameCopy client state objectId payload payloadOff  // copy_with_damage (v2)
+            | _ -> printfn "[proto] Unknown zwlr_screencopy_frame_v1 opcode %d" opcode
+
+        // ====================================================================
+        // Cursor Shape
+        // ====================================================================
+        | CursorShapeManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.cursorShapeManagerGetPointer client state objectId payload payloadOff
+            | 2us -> ()  // get_tablet_tool_v2
+            | _ -> printfn "[proto] Unknown wp_cursor_shape_manager_v1 opcode %d" opcode
+
+        | CursorShapeDeviceObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.cursorShapeDeviceSetShape client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_cursor_shape_device_v1 opcode %d" opcode
+
         | _ ->
             printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode
 
@@ -3060,11 +3932,38 @@ let sendPrimarySelectionOffer (client: Client) (state: CompositorState) =
             client.SendOffset <- off
             printfn "[primary-selection] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
 
+/// Find touch object for a client
+let findTouchForClient (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, obj) ->
+        match obj with
+        | TouchObj t -> Some t
+        | _ -> None)
+
+/// Find text input object for a client
+let findTextInputForClient (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, obj) ->
+        match obj with
+        | TextInputObj ti -> Some ti
+        | _ -> None)
+
 let sendKeyboardEnter (client: Client) (state: CompositorState) (surface: WlSurface) =
     match findKeyboardForClient client with
     | Some kb ->
         let serial = CompositorState.nextSerial state
         client.SendOffset <- Seat.KeyboardEvents.enter client.SendBuffer 0 kb.Id serial surface.Id [||]
+    | None -> ()
+
+    // Also send text_input.enter if client has a text input object
+    match findTextInputForClient client with
+    | Some ti ->
+        ti.FocusedSurface <- Some surface
+        let mutable off = client.SendOffset
+        off <- Events.textInputEnter client.SendBuffer off ti.Id surface.Id
+        client.SendOffset <- off
     | None -> ()
 
 /// Send keyboard leave event
@@ -3073,6 +3972,15 @@ let sendKeyboardLeave (client: Client) (state: CompositorState) (surface: WlSurf
     | Some kb ->
         let serial = CompositorState.nextSerial state
         client.SendOffset <- Seat.KeyboardEvents.leave client.SendBuffer 0 kb.Id serial surface.Id
+    | None -> ()
+
+    // Also send text_input.leave if client has a text input object
+    match findTextInputForClient client with
+    | Some ti ->
+        ti.FocusedSurface <- None
+        let mutable off = client.SendOffset
+        off <- Events.textInputLeave client.SendBuffer off ti.Id surface.Id
+        client.SendOffset <- off
     | None -> ()
 
 /// Send keyboard key event to focused client
@@ -3150,3 +4058,116 @@ let sendPointerAxis (client: Client) (time: uint32) (axisType: uint32) (value: i
 /// Send xdg_toplevel.close event to request the client closes the window
 let sendToplevelClose (client: Client) (toplevel: XdgToplevel) =
     client.SendOffset <- Events.xdgToplevelClose client.SendBuffer 0 toplevel.Id
+
+// ============================================================================
+// Touch Event Functions
+// ============================================================================
+
+/// Send touch down event
+let sendTouchDown (client: Client) (state: CompositorState) (surface: WlSurface) (time: uint32) (touchId: int) (x: int) (y: int) =
+    match findTouchForClient client with
+    | Some touch ->
+        let serial = CompositorState.nextSerial state
+        // Convert to fixed 24.8
+        let fx = x <<< 8
+        let fy = y <<< 8
+        client.SendOffset <- Seat.TouchEvents.down client.SendBuffer 0 touch.Id serial time surface.Id touchId fx fy
+    | None -> ()
+
+/// Send touch up event
+let sendTouchUp (client: Client) (state: CompositorState) (time: uint32) (touchId: int) =
+    match findTouchForClient client with
+    | Some touch ->
+        let serial = CompositorState.nextSerial state
+        client.SendOffset <- Seat.TouchEvents.up client.SendBuffer 0 touch.Id serial time touchId
+    | None -> ()
+
+/// Send touch motion event
+let sendTouchMotion (client: Client) (time: uint32) (touchId: int) (x: int) (y: int) =
+    match findTouchForClient client with
+    | Some touch ->
+        // Convert to fixed 24.8
+        let fx = x <<< 8
+        let fy = y <<< 8
+        client.SendOffset <- Seat.TouchEvents.motion client.SendBuffer 0 touch.Id time touchId fx fy
+    | None -> ()
+
+/// Send touch frame event (groups touch events)
+let sendTouchFrame (client: Client) =
+    match findTouchForClient client with
+    | Some touch ->
+        client.SendOffset <- Seat.TouchEvents.frame client.SendBuffer client.SendOffset touch.Id
+    | None -> ()
+
+/// Send touch cancel event
+let sendTouchCancel (client: Client) =
+    match findTouchForClient client with
+    | Some touch ->
+        client.SendOffset <- Seat.TouchEvents.cancel client.SendBuffer 0 touch.Id
+    | None -> ()
+
+// ============================================================================
+// Screencopy Processing
+// ============================================================================
+
+/// Process pending screencopy frames after rendering
+/// Call this after renderFrame to copy the framebuffer to client buffers
+let processScreencopyFrames (clients: (Client * int * 'a option) list) (state: CompositorState) (framebuffer: byte[]) (width: int) (height: int) =
+    // Process frames that have copy requested
+    for frame in state.PendingScreencopyFrames do
+        if frame.CopyRequested && not frame.Ready then
+            match frame.Buffer with
+            | Some buffer ->
+                match buffer.Data with
+                | Some (ShmData(memory, stride)) ->
+                    // Zero-copy: get destination span from client's SHM buffer
+                    let dstSpan = memory.Span
+
+                    // Get source region from framebuffer
+                    let srcStride = width * 4
+                    let regionX = max 0 (min frame.RegionX width)
+                    let regionY = max 0 (min frame.RegionY height)
+                    let regionW = max 0 (min frame.RegionWidth (width - regionX))
+                    let regionH = max 0 (min frame.RegionHeight (height - regionY))
+
+                    printfn "[screencopy] Copying %dx%d region (stride src=%d dst=%d) fb=%d dst=%d" regionW regionH srcStride stride framebuffer.Length dstSpan.Length
+
+                    // Copy row by row (handles different strides)
+                    let mutable rowsCopied = 0
+                    for y in 0 .. regionH - 1 do
+                        let srcOffset = ((regionY + y) * srcStride) + (regionX * 4)
+                        let dstOffset = y * stride
+                        let copySize = min (regionW * 4) (stride)
+                        if srcOffset + copySize <= framebuffer.Length && dstOffset + copySize <= dstSpan.Length then
+                            let srcSlice = ReadOnlySpan<byte>(framebuffer, srcOffset, copySize)
+                            let dstSlice = dstSpan.Slice(dstOffset, copySize)
+                            srcSlice.CopyTo(dstSlice)
+                            rowsCopied <- rowsCopied + 1
+
+                    printfn "[screencopy] Copied %d/%d rows" rowsCopied regionH
+                    frame.Ready <- true
+
+                    // Find the owning client by fd and send ready event
+                    for (client, _, _) in clients do
+                        if client.Fd = frame.ClientFd then
+                            // Get current timestamp
+                            let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                            let tvSec = uint64 now / 1000UL
+                            let tvNsec = uint32 ((now % 1000L) * 1000000L)
+                            let tvSecHi = uint32 (tvSec >>> 32)
+                            let tvSecLo = uint32 tvSec
+
+                            let mutable off = 0
+                            off <- Events.screencopyFrameFlags client.SendBuffer off frame.Id 0u  // flags = 0 (not y-inverted)
+                            off <- Events.screencopyFrameReady client.SendBuffer off frame.Id tvSecHi tvSecLo tvNsec
+                            client.SendOffset <- off
+                            printfn "[screencopy] Frame %d ready (client fd=%d)" frame.Id client.Fd
+                | _ ->
+                    // Unsupported buffer type
+                    for (client, _, _) in clients do
+                        if client.Fd = frame.ClientFd then
+                            client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer 0 frame.Id
+            | None -> ()
+
+    // Remove completed frames
+    state.PendingScreencopyFrames <- state.PendingScreencopyFrames |> List.filter (fun f -> not f.Ready)

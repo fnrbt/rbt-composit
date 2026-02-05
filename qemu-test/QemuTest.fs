@@ -110,8 +110,10 @@ let copyKernelModules (rootfs: string) (kernelVersion: string) =
                 File.Copy(srcPath, dstPath, true)
 
 let installPackages (rootfs: string) =
+    // Check for both Mesa and GTK4 as install markers
     let mesaPath = Path.Combine(rootfs, "usr/lib/libEGL.so.1")
-    if File.Exists(mesaPath) then
+    let gtk4Path = Path.Combine(rootfs, "usr/bin/gtk4-demo")
+    if File.Exists(mesaPath) && File.Exists(gtk4Path) then
         printfn "Packages already installed, skipping..."
     else
         printfn "Installing graphics packages via podman..."
@@ -138,17 +140,28 @@ let installPackages (rootfs: string) =
             "icu-libs"
             // Wayland client apps for testing
             "foot"                // Wayland terminal
-            "weston"              // Provides weston-info, etc.
+            "weston"              // Weston compositor
+            "weston-clients"      // weston-simple-dmabuf-egl and other test clients
+            "wayland-utils"       // wayland-info for protocol inspection
             // Fonts for foot/terminal rendering
             "font-dejavu"         // DejaVu fonts (common terminal font)
             "fontconfig"          // Font configuration
             "ttf-dejavu"          // TrueType DejaVu fonts
             // Networking tools for file transfer
             "netcat-openbsd"      // Reliable netcat for file transfer
+            // GTK4 apps - complex Wayland clients (text-input, fractional-scale, cursor-shape)
+            "gtk4.0-demo"         // GTK4 demo app with many widget examples
+            "gnome-text-editor"   // GTK4 text editor (heavy text-input usage)
+            "gnome-calculator"    // GTK4 calculator
+            // Screenshot/clipboard tools (test screencopy, data-device protocols)
+            "grim"                // Wayland screenshot (uses zwlr_screencopy_v1)
+            "wl-clipboard"        // Clipboard (tests wl_data_device)
+            // GPU-accelerated terminal (EGL client, tests DMA-BUF)
+            "alacritty"
         |]
 
         let podmanArgs = $"run --rm -v {rootfs}:/mnt:Z alpine:3.21 sh -c \"apk --root /mnt --initdb add --no-cache {packages}\""
-        let code, stdout, stderr = runCommandTimeout "podman" podmanArgs 600000
+        let code, stdout, stderr = runCommandTimeout "podman" podmanArgs 1200000
 
         if code <> 0 then
             eprintfn "Podman output: %s" stdout
@@ -191,7 +204,8 @@ mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 chmod 1777 /tmp
 
-# Setup environment
+# Setup loopback and environment
+ip link set lo up
 export HOME=/root
 export XDG_RUNTIME_DIR=/run/user/0
 mkdir -p $XDG_RUNTIME_DIR
@@ -240,6 +254,26 @@ udevadm trigger --action=add 2>&1 || true
 udevadm settle --timeout=10 2>&1 || true
 signal "udev_ready"
 
+# Setup networking early (needed for test control from host)
+echo ""
+echo "=== Setting up network ==="
+ip link set eth0 up 2>/dev/null
+udhcpc -i eth0 -q 2>/dev/null || ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+ip route add default via 10.0.2.2 2>/dev/null || true
+echo "Network configured"
+
+echo ""
+echo "=== Fixing Library Symlinks ==="
+# Ensure EGL/GLES symlinks exist (Alpine package manager sometimes doesn't create them)
+cd /usr/lib
+for lib in libEGL libGLESv2 libgbm; do
+    if [ -f ${lib}.so.1.0.0 ] && [ ! -e ${lib}.so.1 ]; then
+        ln -sf ${lib}.so.1.0.0 ${lib}.so.1
+        echo "Created symlink: ${lib}.so.1 -> ${lib}.so.1.0.0"
+    fi
+done
+cd /
+
 echo ""
 echo "=== Running Graphics Test ==="
 export LIBSEAT_BACKEND=noop
@@ -247,6 +281,7 @@ export LIBSEAT_BACKEND=noop
 export MESA_GL_VERSION_OVERRIDE=3.3
 export EGL_PLATFORM=drm
 export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
+export LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH
 
 if [ -x /opt/composit/Composit ]; then
     cd /opt/composit
@@ -284,9 +319,10 @@ if [ -x /opt/composit/Composit ]; then
     echo "=== Testing Wayland Compositor ==="
     signal "compositor_start"
 
-    # Start compositor with headless mode and screenshot
-    echo "Starting compositor with headless mode..."
-    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 10 &
+    # Start compositor with headless mode, screenshot, and test control
+    # Screenshot at frame 300 (~5s at 60fps) to capture client windows after they connect
+    echo "Starting compositor with headless mode and test control..."
+    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 300 --test-control-port 9090 &
     COMPOSITOR_PID=$!
     echo "Compositor PID: $COMPOSITOR_PID"
 
@@ -308,61 +344,301 @@ if [ -x /opt/composit/Composit ]; then
         # Give compositor a moment to finish initialization
         sleep 1
 
-        # Try to launch foot terminal
+        # Network was already set up earlier
         echo ""
-        echo "Launching foot terminal..."
-        signal "launching_foot"
+        echo "=== Testing Protocol Advertisements ==="
+        signal "protocol_test"
 
-        # Run foot and capture output
+        echo "Checking protocol advertisements with wayland-info..."
+        wayland-info 2>&1 | tee /tmp/wayland-info.txt
+
+        # Check for new protocols
+        for proto in zwp_linux_dmabuf wp_fractional_scale zwp_text_input zwlr_screencopy wp_cursor_shape; do
+            if grep -q "$proto" /tmp/wayland-info.txt; then
+                echo "FOUND: $proto"
+            else
+                echo "MISSING: $proto"
+            fi
+        done
+        signal "protocols_checked"
+
+        # Try to launch foot terminals
+        echo ""
+        echo "=== Launching Wayland Clients ==="
+        signal "launching_clients"
+
         foot --version 2>&1 || echo "foot --version failed"
 
-        echo ""
-        echo "Launching multiple foot terminals..."
-
-        # Foot #1 - Running 'top' system monitor at position 350,50
+        # Foot #1 - Running 'top' system monitor
         timeout 30 foot -e sh -c 'top -b -n 5' &
         FOOT1_PID=$!
         echo "Foot 1 (top) PID: $FOOT1_PID"
-
-        # Small delay between launches
         sleep 0.5
 
-        # Foot #2 - Running 'ls -la' at position 400,200 (overlapping)
+        # Foot #2 - Running 'ls -la'
         timeout 30 foot -e sh -c 'ls -la /; sleep 20' &
         FOOT2_PID=$!
         echo "Foot 2 (ls) PID: $FOOT2_PID"
-
         sleep 0.5
 
-        # Foot #3 - Running system info at position 450,350 (more overlap)
+        # Foot #3 - Running system info
         timeout 30 foot -e sh -c 'cat /proc/cpuinfo | head -30; sleep 20' &
         FOOT3_PID=$!
         echo "Foot 3 (cpuinfo) PID: $FOOT3_PID"
 
         # Wait for all terminals to connect and render
-        sleep 3
-        signal "foot_running"
+        echo "Waiting for terminals to connect and render..."
+        sleep 5
+        signal "clients_running"
 
-        echo "All foot terminals launched:"
-        echo "  Foot 1 (top): $FOOT1_PID"
-        echo "  Foot 2 (ls): $FOOT2_PID"
-        echo "  Foot 3 (cpuinfo): $FOOT3_PID"
+        echo "All foot terminals launched"
 
-        # Check which are still running
-        for pid in $FOOT1_PID $FOOT2_PID $FOOT3_PID; do
-            if kill -0 $pid 2>/dev/null; then
-                echo "  PID $pid: running"
+        # Test control commands via the JSON-RPC server
+        echo ""
+        echo "=== Testing Control Server (guest-side) ==="
+        signal "control_test"
+
+        # Helper: send command to test control server and capture result
+        # Use subshell with sleep to keep stdin open so nc can receive response
+        send_cmd() {
+            local RESULT
+            RESULT=$( (echo "$1"; sleep 2) | nc -w 5 127.0.0.1 9090 2>&1)
+            if [ -z "$RESULT" ]; then
+                echo '{"error":"empty response"}'
             else
-                wait $pid 2>/dev/null
-                echo "  PID $pid: exited ($?)"
+                echo "$RESULT"
             fi
-        done
+        }
 
-        # Wait for compositor to render several frames with all windows
-        # VM runs at ~7fps, so wait 15 seconds to reach frame 30+
-        echo "Waiting for compositor to render and save screenshot..."
-        sleep 15
-        signal "foot_done"
+        # Ping
+        echo "CONTROL-TEST: Pinging test control server..."
+        RESULT=$(send_cmd '{"cmd":"ping"}')
+        echo "CONTROL-TEST: Ping result: $RESULT"
+
+        # Get state
+        echo "CONTROL-TEST: Getting compositor state..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: State: $RESULT"
+
+        # Get initial windows
+        echo "CONTROL-TEST: Getting initial window list..."
+        RESULT=$(send_cmd '{"cmd":"get_windows"}')
+        echo "CONTROL-TEST: Initial windows: $RESULT"
+
+        # Screenshot #1: initial state with foot terminals
+        echo "CONTROL-TEST: Screenshot #1 - initial state..."
+        RESULT=$(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/shot_01_initial.ppm"}}')
+        echo "CONTROL-TEST: Screenshot 1: $RESULT"
+
+        signal "initial_state"
+
+        # === Launch more programs ===
+        echo ""
+        echo "=== Launching more programs via control server ==="
+
+        # --- Launch GTK4 demo (complex client, uses many protocols) ---
+        echo ""
+        echo "=== Launching GTK4 demo ==="
+        echo "CONTROL-TEST: Launching gtk4-demo..."
+        RESULT=$(send_cmd '{"cmd":"launch","args":{"command":"gtk4-demo"}}')
+        echo "CONTROL-TEST: Launch gtk4-demo: $RESULT"
+        sleep 5
+
+        # --- Launch gnome-text-editor (GTK4 app with text input) ---
+        echo ""
+        echo "=== Launching GNOME Text Editor ==="
+        echo "CONTROL-TEST: Launching gnome-text-editor..."
+        RESULT=$(send_cmd '{"cmd":"launch","args":{"command":"gnome-text-editor"}}')
+        echo "CONTROL-TEST: Launch gnome-text-editor: $RESULT"
+        sleep 5
+
+        # --- Launch gnome-calculator (GTK4 app) ---
+        echo ""
+        echo "=== Launching GNOME Calculator ==="
+        echo "CONTROL-TEST: Launching gnome-calculator..."
+        RESULT=$(send_cmd '{"cmd":"launch","args":{"command":"gnome-calculator"}}')
+        echo "CONTROL-TEST: Launch gnome-calculator: $RESULT"
+        sleep 4
+
+        # --- Launch alacritty (GPU-accelerated terminal with EGL) ---
+        echo ""
+        echo "=== Launching Alacritty (GPU terminal) ==="
+        echo "CONTROL-TEST: Launching alacritty..."
+        RESULT=$(send_cmd '{"cmd":"launch","args":{"command":"alacritty -e sh -c \"echo ALACRITTY RUNNING; uname -a; sleep 120\""}}')
+        echo "CONTROL-TEST: Launch alacritty: $RESULT"
+        sleep 4
+
+        # --- Test grim (screencopy protocol) ---
+        echo ""
+        echo "=== Testing grim (screencopy protocol) ==="
+        echo "CONTROL-TEST: Testing grim..."
+        grim /tmp/grim_screenshot.png 2>&1
+        GRIM_EXIT=$?
+        if [ -f /tmp/grim_screenshot.png ]; then
+            GRIM_SIZE=$(wc -c < /tmp/grim_screenshot.png)
+            echo "CONTROL-TEST: grim SUCCESS! Screenshot: $GRIM_SIZE bytes (exit=$GRIM_EXIT)"
+        else
+            echo "CONTROL-TEST: grim FAILED (exit=$GRIM_EXIT)"
+        fi
+
+        # Also try grim with PPM output
+        grim -t ppm /tmp/grim_screenshot.ppm 2>&1 || true
+        if [ -f /tmp/grim_screenshot.ppm ]; then
+            echo "CONTROL-TEST: grim PPM: $(wc -c < /tmp/grim_screenshot.ppm) bytes"
+        fi
+
+        # --- Test wl-copy/wl-paste (clipboard / data-device protocol) ---
+        echo ""
+        echo "=== Testing wl-clipboard (data-device protocol) ==="
+        # wl-copy may block waiting for data-device.selection, use timeout
+        timeout 5 sh -c 'echo "Hello from Composit compositor" | wl-copy' 2>&1 || true
+        echo "CONTROL-TEST: wl-copy done"
+        WL_PASTE_RESULT=$(timeout 5 wl-paste 2>&1) || true
+        echo "CONTROL-TEST: wl-paste result: $WL_PASTE_RESULT"
+
+        # Get updated window list after launches
+        echo "CONTROL-TEST: Getting updated window list..."
+        RESULT=$(send_cmd '{"cmd":"get_windows"}')
+        echo "CONTROL-TEST: Windows after launches: $RESULT"
+
+        echo "CONTROL-TEST: Getting updated state..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: State after launches: $RESULT"
+
+        # Screenshot #2: with new programs
+        echo "CONTROL-TEST: Screenshot #2 - after launching programs..."
+        RESULT=$(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/shot_02_more_programs.ppm"}}')
+        echo "CONTROL-TEST: Screenshot 2: $RESULT"
+
+        signal "programs_launched"
+
+        # === Move windows around ===
+        echo ""
+        echo "=== Moving and interacting with windows ==="
+
+        # Move mouse to top-left area and click (should focus a window)
+        echo "CONTROL-TEST: Moving mouse to (200, 200)..."
+        RESULT=$(send_cmd '{"cmd":"move_mouse","args":{"x":200,"y":200}}')
+        echo "CONTROL-TEST: Move: $RESULT"
+
+        echo "CONTROL-TEST: Clicking at (200, 200)..."
+        RESULT=$(send_cmd '{"cmd":"click","args":{"x":200,"y":200}}')
+        echo "CONTROL-TEST: Click: $RESULT"
+
+        # Move mouse to center and click (different window)
+        echo "CONTROL-TEST: Moving mouse to center (960, 540)..."
+        RESULT=$(send_cmd '{"cmd":"move_mouse","args":{"x":960,"y":540}}')
+        echo "CONTROL-TEST: Move: $RESULT"
+
+        echo "CONTROL-TEST: Clicking at center..."
+        RESULT=$(send_cmd '{"cmd":"click","args":{"x":960,"y":540}}')
+        echo "CONTROL-TEST: Click: $RESULT"
+
+        # Get state to see what's focused
+        echo "CONTROL-TEST: State after clicking..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: State: $RESULT"
+
+        # Move a window (try the first window)
+        echo "CONTROL-TEST: Moving window to (100, 100)..."
+        RESULT=$(send_cmd '{"cmd":"move_window","args":{"id":1,"x":100,"y":100}}')
+        echo "CONTROL-TEST: Move window: $RESULT"
+
+        # Move another window
+        echo "CONTROL-TEST: Moving window 2 to (500, 200)..."
+        RESULT=$(send_cmd '{"cmd":"move_window","args":{"id":2,"x":500,"y":200}}')
+        echo "CONTROL-TEST: Move window 2: $RESULT"
+
+        # Resize a window
+        echo "CONTROL-TEST: Resizing window 1 to 800x600..."
+        RESULT=$(send_cmd '{"cmd":"resize_window","args":{"id":1,"width":800,"height":600}}')
+        echo "CONTROL-TEST: Resize: $RESULT"
+
+        sleep 1
+
+        # Screenshot #3: after moving/resizing
+        echo "CONTROL-TEST: Screenshot #3 - after window manipulation..."
+        RESULT=$(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/shot_03_moved.ppm"}}')
+        echo "CONTROL-TEST: Screenshot 3: $RESULT"
+
+        signal "windows_moved"
+
+        # === Focus cycling and more interaction ===
+        echo ""
+        echo "=== Focus cycling ==="
+
+        # Focus different windows by clicking in different spots
+        echo "CONTROL-TEST: Clicking top-left (150, 150)..."
+        RESULT=$(send_cmd '{"cmd":"click","args":{"x":150,"y":150}}')
+        echo "CONTROL-TEST: Click: $RESULT"
+
+        echo "CONTROL-TEST: State..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: Focused: $RESULT"
+
+        echo "CONTROL-TEST: Clicking bottom-right (1200, 700)..."
+        RESULT=$(send_cmd '{"cmd":"click","args":{"x":1200,"y":700}}')
+        echo "CONTROL-TEST: Click: $RESULT"
+
+        echo "CONTROL-TEST: State..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: Focused: $RESULT"
+
+        # Send key presses (Enter key = 28)
+        echo "CONTROL-TEST: Pressing Enter key..."
+        RESULT=$(send_cmd '{"cmd":"key_press","args":{"keycode":28}}')
+        echo "CONTROL-TEST: Key press: $RESULT"
+
+        # Type 'ls' by pressing l (38) then s (31) then Enter (28)
+        echo "CONTROL-TEST: Typing 'ls' + Enter..."
+        send_cmd '{"cmd":"key_press","args":{"keycode":38}}' > /dev/null
+        send_cmd '{"cmd":"key_press","args":{"keycode":31}}' > /dev/null
+        send_cmd '{"cmd":"key_press","args":{"keycode":28}}' > /dev/null
+        echo "CONTROL-TEST: Typed 'ls' + Enter"
+
+        sleep 2
+
+        # Screenshot #4: after key input
+        echo "CONTROL-TEST: Screenshot #4 - after key input..."
+        RESULT=$(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/shot_04_typed.ppm"}}')
+        echo "CONTROL-TEST: Screenshot 4: $RESULT"
+
+        signal "keys_typed"
+
+        # === Close a window ===
+        echo ""
+        echo "=== Closing a window ==="
+        echo "CONTROL-TEST: Closing window 1..."
+        RESULT=$(send_cmd '{"cmd":"close_window","args":{"id":1}}')
+        echo "CONTROL-TEST: Close: $RESULT"
+        sleep 1
+
+        echo "CONTROL-TEST: Windows after close..."
+        RESULT=$(send_cmd '{"cmd":"get_windows"}')
+        echo "CONTROL-TEST: Windows: $RESULT"
+
+        # Screenshot #5: after closing
+        echo "CONTROL-TEST: Screenshot #5 - after closing window..."
+        RESULT=$(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/shot_05_closed.ppm"}}')
+        echo "CONTROL-TEST: Screenshot 5: $RESULT"
+
+        signal "window_closed"
+
+        # === Final state ===
+        echo ""
+        echo "=== Final compositor state ==="
+        echo "CONTROL-TEST: Final state..."
+        RESULT=$(send_cmd '{"cmd":"get_state"}')
+        echo "CONTROL-TEST: Final state: $RESULT"
+
+        echo "CONTROL-TEST: Final windows..."
+        RESULT=$(send_cmd '{"cmd":"get_windows"}')
+        echo "CONTROL-TEST: Final windows: $RESULT"
+
+        # Wait a bit for everything to settle
+        sleep 5
+        signal "control_tested"
+        signal "rendering_done"
 
         # Check compositor state
         echo ""
@@ -375,52 +651,34 @@ if [ -x /opt/composit/Composit ]; then
             echo "Compositor exit code: $?"
         fi
 
-        # Check if screenshot was saved
+        # Check if screenshots were saved
         echo ""
-        echo "Checking for compositor screenshot..."
+        echo "Checking for screenshots..."
         ls -la /tmp/*.ppm 2>/dev/null || echo "No PPM files in /tmp"
 
-        if [ -f /tmp/compositor.ppm ]; then
-            echo "Screenshot found: /tmp/compositor.ppm"
-            ls -la /tmp/compositor.ppm
-            echo "Screenshot size:" $(wc -c < /tmp/compositor.ppm) "bytes"
+        # Copy screenshots to host share
+        for ppmfile in /tmp/compositor.ppm /tmp/shot_01_initial.ppm /tmp/shot_02_more_programs.ppm /tmp/shot_03_moved.ppm /tmp/shot_04_typed.ppm /tmp/shot_05_closed.ppm /tmp/grim_screenshot.png /tmp/grim_screenshot.ppm; do
+            if [ -f "$ppmfile" ]; then
+                basename=$(basename "$ppmfile")
+                echo "Found: $ppmfile ($(wc -c < $ppmfile) bytes)"
 
-            # Try to copy to shared host folder (mounted via virtio-9p)
-            if mountpoint -q /mnt/host 2>/dev/null; then
-                echo "Copying screenshot to host share..."
-                cp /tmp/compositor.ppm /mnt/host/compositor_internal.ppm 2>&1 || echo "Failed to copy to host share"
-                sync
-                ls -la /mnt/host/compositor_internal.ppm 2>/dev/null && signal "compositor_screenshot"
-            else
-                # Try network transfer via netcat
-                echo "Trying network transfer..."
-                # Configure network interface if not already done
-                if ! ip addr show eth0 2>/dev/null | grep -q 'inet '; then
-                    ip link set eth0 up 2>/dev/null
-                    udhcpc -i eth0 -q 2>/dev/null || ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
-                    ip route add default via 10.0.2.2 2>/dev/null || true
-                fi
-
-                # Send file to host via netcat (10.0.2.2 is QEMU user-mode gateway/host)
-                echo "Sending compositor.ppm to host via netcat..."
-                if nc -w 5 10.0.2.2 1234 < /tmp/compositor.ppm 2>/dev/null; then
-                    echo "File sent successfully via network"
-                    signal "compositor_screenshot"
+                if mountpoint -q /mnt/host 2>/dev/null; then
+                    cp "$ppmfile" "/mnt/host/$basename" 2>&1 || echo "Failed to copy to host share"
+                    sync
                 else
-                    echo "Network transfer failed, falling back to base64..."
-                    # Output base64 encoded (truncated for size) - just first 100KB
-                    echo "BASE64_START"
-                    head -c 100000 /tmp/compositor.ppm | base64
-                    echo "BASE64_END"
-                    signal "compositor_screenshot"
+                    # Try network transfer
+                    if nc -w 5 10.0.2.2 1234 < "$ppmfile" 2>/dev/null; then
+                        echo "Sent $basename via network"
+                    fi
                 fi
             fi
-        else
-            echo "No screenshot saved - compositor may need more time"
-        fi
+        done
+        signal "compositor_screenshot"
 
         # Stop compositor
         echo "Stopping compositor..."
+        send_cmd '{"cmd":"quit"}' || true
+        sleep 1
         kill $COMPOSITOR_PID 2>/dev/null || true
         wait $COMPOSITOR_PID 2>/dev/null || true
         signal "compositor_done"
@@ -474,6 +732,7 @@ type ScreenshotCallback = string -> unit
 let mutable private screenshotCallback: ScreenshotCallback option = None
 let mutable private testComplete = false
 let private testCompleteEvent = new ManualResetEventSlim(false)
+let private testControlReadyEvent = new ManualResetEventSlim(false)
 let mutable private capturingThumbnail = false
 let private thumbnailData = System.Text.StringBuilder()
 
@@ -517,14 +776,14 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
         "-device virtio-vga"
         "-device virtio-keyboard-pci"
         "-device virtio-mouse-pci"
-        // Network for file transfer (host port 10022 -> guest port 22)
-        "-netdev user,id=net0,hostfwd=tcp::10022-:1234"
+        // Network for file transfer and test control
+        "-netdev user,id=net0,hostfwd=tcp::10022-:1234,hostfwd=tcp::19090-:9090"
         "-device virtio-net-pci,netdev=net0"
         // Shared folder for extracting files from VM
         $"-fsdev local,id=shared0,path={screenshotDir},security_model=mapped-xattr"
         "-device virtio-9p-pci,fsdev=shared0,mount_tag=hostshare"
-        // Display: use none for headless, gtk,gl=on for virgl with GUI
-        if enableVirgl then "-display gtk,gl=on" else "-display none"
+        // Display: use none for headless testing (virgl requires render group access)
+        "-display none"
     |]
 
     printfn "Starting QEMU: qemu-system-x86_64 %s" qemuArgs
@@ -556,6 +815,11 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
                 thumbnailData.Append(e.Data) |> ignore
             else
                 printfn "[QEMU] %s" e.Data
+
+            // Check for test control server ready
+            if e.Data.Contains("[test-control] Server started") then
+                printfn "[SIGNAL] Test control server detected as ready"
+                testControlReadyEvent.Set()
 
             // Check for screenshot signal
             if e.Data.StartsWith("SCREENSHOT:") then
@@ -601,6 +865,7 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
     // Reset state for this run
     testComplete <- false
     testCompleteEvent.Reset()
+    testControlReadyEvent.Reset()
 
     Directory.CreateDirectory(workDir) |> ignore
     Directory.CreateDirectory(screenshotDir) |> ignore
@@ -696,8 +961,96 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
     printfn "Connected to QMP! Waiting for signals from guest..."
     printfn "(Screenshots will be taken automatically when guest signals)"
 
-    // Wait for test to complete or timeout (5 minutes max)
-    let timeoutMs = 5 * 60 * 1000
+    // Try to connect to test control server via forwarded port (host 19090 -> guest 9090)
+    // This runs in a background thread to not block the main test flow
+    let controlTestThread = Thread(fun () ->
+        // Wait for the test control server to actually be running in the guest
+        printfn "[host-control] Waiting for test control server to start in guest..."
+        if not (testControlReadyEvent.Wait(120000)) then
+            printfn "[host-control] Timeout waiting for test control server"
+        else
+            // Wait for guest networking to come up (eth0, udhcpc) after compositor starts
+            // The init script sets up networking a few seconds after the compositor starts
+            printfn "[host-control] Test control detected, waiting for guest networking..."
+            Thread.Sleep(10000)
+
+        printfn ""
+        printfn "=== Host-side Test Control ==="
+        use client = new Composit.TestControl.TestControlClient("127.0.0.1", 19090)
+
+        let mutable retries = 10
+        let mutable connected = false
+        while retries > 0 && not connected do
+            if client.Connect() then
+                // Verify connection is actually working with a ping
+                match client.SendCommand("ping") with
+                | Ok _ ->
+                    connected <- true
+                    printfn "[host-control] Connected and verified with ping!"
+                | Error _ ->
+                    printfn "[host-control] Connection established but ping failed, retrying..."
+                    client.Disconnect()
+                    Thread.Sleep(2000)
+                    retries <- retries - 1
+            else
+                retries <- retries - 1
+                printfn "[host-control] Connection attempt failed, %d retries left" retries
+                Thread.Sleep(2000)
+
+        if connected then
+            // Ping
+            match client.SendCommand("ping") with
+            | Ok data -> printfn "[host-control] Ping: %A" data
+            | Error e -> printfn "[host-control] Ping failed: %s" e
+
+            // Get state
+            match client.GetState() with
+            | Ok data -> printfn "[host-control] State: %A" data
+            | Error e -> printfn "[host-control] GetState failed: %s" e
+
+            // Get windows
+            match client.GetWindows() with
+            | Ok data -> printfn "[host-control] Windows: %A" data
+            | Error e -> printfn "[host-control] GetWindows failed: %s" e
+
+            // Move mouse to center
+            match client.MoveMouse(960, 540) with
+            | Ok _ -> printfn "[host-control] Mouse moved to (960, 540)"
+            | Error e -> printfn "[host-control] MoveMouse failed: %s" e
+
+            // Click at center
+            match client.Click(960, 540) with
+            | Ok _ -> printfn "[host-control] Clicked at (960, 540)"
+            | Error e -> printfn "[host-control] Click failed: %s" e
+
+            // Take screenshot from host side
+            let hostScreenshotPath = "/tmp/host_screenshot.ppm"
+            match client.Screenshot(hostScreenshotPath) with
+            | Ok data -> printfn "[host-control] Screenshot taken: %A" data
+            | Error e -> printfn "[host-control] Screenshot failed: %s" e
+
+            // Launch a program
+            match client.LaunchProgram("foot -e sh -c 'echo Host-launched; sleep 10'") with
+            | Ok data -> printfn "[host-control] Launched program: %A" data
+            | Error e -> printfn "[host-control] Launch failed: %s" e
+
+            Thread.Sleep(3000)
+
+            // Get updated window list
+            match client.GetWindows() with
+            | Ok data -> printfn "[host-control] Updated windows: %A" data
+            | Error e -> printfn "[host-control] GetWindows failed: %s" e
+
+            client.Disconnect()
+            printfn "[host-control] Test control testing complete"
+        else
+            printfn "[host-control] Failed to connect to test control server"
+    )
+    controlTestThread.IsBackground <- true
+    controlTestThread.Start()
+
+    // Wait for test to complete or timeout (10 minutes max for TCG emulation)
+    let timeoutMs = 10 * 60 * 1000
     printfn "Waiting for test to complete (timeout: %d seconds)..." (timeoutMs / 1000)
 
     let completed = testCompleteEvent.Wait(timeoutMs)
