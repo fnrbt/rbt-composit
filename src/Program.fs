@@ -482,26 +482,37 @@ let renderSceneToCanvas (canvas: SKCanvas) (server: Server) (width: int) (height
     for toplevel in List.rev server.CompositorState.Toplevels do
         let surface = toplevel.XdgSurface.Surface
         if surface.Mapped then
-            let hasDecorations = not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
-            let contentX, contentY =
-                if hasDecorations then
-                    toplevel.X + WindowDecorations.BorderWidth,
-                    toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+            let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+            let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+            let geomX = toplevel.XdgSurface.GeometryX
+            let geomY = toplevel.XdgSurface.GeometryY
+            // For SSD: content goes inside our decorations
+            // For CSD: position so the geometry rect (excluding shadow) is at toplevel.X,Y
+            let surfaceX, surfaceY =
+                if useSSD then
+                    toplevel.X + WindowDecorations.BorderWidth - geomX,
+                    toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth - geomY
+                elif isFullscreen then
+                    toplevel.X - geomX, toplevel.Y - geomY
                 else
-                    toplevel.X, toplevel.Y
+                    toplevel.X - geomX, toplevel.Y - geomY
 
-            // Draw decorations first
-            if hasDecorations then
+            // Draw server-side decorations (only for SSD windows)
+            if useSSD then
                 match surface.Current.Buffer with
                 | Some buffer ->
-                    let geom = WindowDecorations.calculateGeometry contentX contentY buffer.Width buffer.Height
+                    let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else buffer.Width
+                    let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else buffer.Height
+                    let contentX = toplevel.X + WindowDecorations.BorderWidth
+                    let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                    let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
                     let isActive = server.CompositorState.FocusedSurface |> Option.map (fun f -> f.Id = surface.Id) |> Option.defaultValue false
                     drawDecorationsToCanvas canvas geom toplevel.Title isActive
                 | None -> ()
 
             // Draw client surface
             match surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 contentX) (float32 contentY)
+            | Some buffer -> drawSurfaceToCanvas canvas buffer (float32 surfaceX) (float32 surfaceY)
             | None -> ()
 
             // Draw subsurfaces
@@ -509,8 +520,8 @@ let renderSceneToCanvas (canvas: SKCanvas) (server: Server) (width: int) (height
                 if subsurface.Parent.Id = surface.Id then
                     match subsurface.Surface.Current.Buffer with
                     | Some buffer ->
-                        let subX = contentX + subsurface.X
-                        let subY = contentY + subsurface.Y
+                        let subX = surfaceX + subsurface.X
+                        let subY = surfaceY + subsurface.Y
                         drawSurfaceToCanvas canvas buffer (float32 subX) (float32 subY)
                     | None -> ()
 
@@ -614,30 +625,27 @@ let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLe
         let surface = toplevel.XdgSurface.Surface
         if not surface.Mapped then None
         else
-            // Check if window has decorations (not fullscreen)
-            let hasDecorations = not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+            let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+            let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+            let geomX = toplevel.XdgSurface.GeometryX
+            let geomY = toplevel.XdgSurface.GeometryY
+            let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
+            let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
 
-            if hasDecorations then
-                // Get client area dimensions from buffer
-                let clientWidth = toplevel.Width
-                let clientHeight = toplevel.Height
-
-                // Calculate geometry with decorations
+            if useSSD then
+                // SSD: hit test against decoration geometry
                 let contentX = toplevel.X + WindowDecorations.BorderWidth
                 let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-                let geom = WindowDecorations.calculateGeometry contentX contentY clientWidth clientHeight
+                let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
 
-                // First check if within outer bounds (including decorations)
                 if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
                    py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                    // Check what part was hit
                     let hit = WindowDecorations.hitTest geom x y
                     match hit with
                     | WindowDecorations.NoHit ->
-                        // In client area
-                        let relX = px - contentX
-                        let relY = py - contentY
-                        if relX >= 0 && relX < clientWidth && relY >= 0 && relY < clientHeight then
+                        let relX = px - contentX + geomX
+                        let relY = py - contentY + geomY
+                        if relX >= 0 && relX < gw && relY >= 0 && relY < gh then
                             Some (ClientAreaHit(toplevel, relX, relY))
                         else
                             None
@@ -646,11 +654,11 @@ let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLe
                 else
                     None
             else
-                // No decorations - simple bounds check
-                if px >= toplevel.X && px < toplevel.X + toplevel.Width &&
-                   py >= toplevel.Y && py < toplevel.Y + toplevel.Height then
-                    let relX = px - toplevel.X
-                    let relY = py - toplevel.Y
+                // CSD or fullscreen: hit test against geometry bounds
+                if px >= toplevel.X && px < toplevel.X + gw &&
+                   py >= toplevel.Y && py < toplevel.Y + gh then
+                    let relX = px - toplevel.X + geomX
+                    let relY = py - toplevel.Y + geomY
                     Some (ClientAreaHit(toplevel, relX, relY))
                 else
                     None)
@@ -681,24 +689,27 @@ let renderToHeadlessBuffer (server: Server) =
         for toplevel in List.rev server.CompositorState.Toplevels do
             let surface = toplevel.XdgSurface.Surface
             if surface.Mapped then
-                // Check if window should have decorations (not fullscreen)
-                let hasDecorations =
-                    not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+                let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+                let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+                let geomX = toplevel.XdgSurface.GeometryX
+                let geomY = toplevel.XdgSurface.GeometryY
 
-                // Calculate content position (offset for decorations)
-                let contentX, contentY =
-                    if hasDecorations then
-                        toplevel.X + WindowDecorations.BorderWidth,
-                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                let surfaceX, surfaceY =
+                    if useSSD then
+                        toplevel.X + WindowDecorations.BorderWidth - geomX,
+                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth - geomY
                     else
-                        toplevel.X, toplevel.Y
+                        toplevel.X - geomX, toplevel.Y - geomY
 
-                // Draw decorations first (behind content)
-                if hasDecorations then
+                // Draw server-side decorations (only for SSD windows)
+                if useSSD then
                     match surface.Current.Buffer with
                     | Some buffer ->
-                        let geom = WindowDecorations.calculateGeometry
-                                       contentX contentY buffer.Width buffer.Height
+                        let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else buffer.Width
+                        let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else buffer.Height
+                        let contentX = toplevel.X + WindowDecorations.BorderWidth
+                        let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                        let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
                         let isActive =
                             match server.CompositorState.FocusedSurface with
                             | Some focused -> focused.Id = surface.Id
@@ -708,7 +719,7 @@ let renderToHeadlessBuffer (server: Server) =
 
                 // Draw main surface
                 match surface.Current.Buffer with
-                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer contentX contentY
+                | Some buffer -> drawSurfaceBuffer fbPixels width height buffer surfaceX surfaceY
                 | None -> ()
 
                 // Draw subsurfaces relative to this surface
@@ -716,8 +727,8 @@ let renderToHeadlessBuffer (server: Server) =
                     if subsurface.Parent.Id = surface.Id then
                         match subsurface.Surface.Current.Buffer with
                         | Some buffer ->
-                            let subX = contentX + subsurface.X
-                            let subY = contentY + subsurface.Y
+                            let subX = surfaceX + subsurface.X
+                            let subY = surfaceY + subsurface.Y
                             drawSurfaceBuffer fbPixels width height buffer subX subY
                         | None -> ()
 
@@ -780,43 +791,45 @@ let compositeSurfaces (server: Server) (fb: nativeint) (fbStride: int) (fbWidth:
     for toplevel in List.rev server.CompositorState.Toplevels do
         let surface = toplevel.XdgSurface.Surface
         if surface.Mapped then
-            // Check if window should have decorations (not fullscreen)
-            let hasDecorations =
-                not (toplevel.States.Contains(XdgToplevelState.Fullscreen))
+            let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+            let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+            let geomX = toplevel.XdgSurface.GeometryX
+            let geomY = toplevel.XdgSurface.GeometryY
 
             match surface.Current.Buffer with
             | Some buffer ->
-                // Calculate content position (offset for decorations)
-                let contentX, contentY =
-                    if hasDecorations then
-                        toplevel.X + WindowDecorations.BorderWidth,
-                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                let surfaceX, surfaceY =
+                    if useSSD then
+                        toplevel.X + WindowDecorations.BorderWidth - geomX,
+                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth - geomY
                     else
-                        toplevel.X, toplevel.Y
+                        toplevel.X - geomX, toplevel.Y - geomY
 
-                // Draw decorations first using SkiaSharp
-                if hasDecorations then
-                    let geom = WindowDecorations.calculateGeometry
-                                   contentX contentY buffer.Width buffer.Height
+                // Draw server-side decorations (only for SSD windows)
+                if useSSD then
+                    let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else buffer.Width
+                    let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else buffer.Height
+                    let contentX = toplevel.X + WindowDecorations.BorderWidth
+                    let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                    let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
                     let isActive =
                         match server.CompositorState.FocusedSurface with
                         | Some focused -> focused.Id = surface.Id
                         | None -> false
-                    // Create a span over the framebuffer to draw decorations
                     let fbSpan = Span<uint32>(fb.ToPointer(), fbWidth * fbHeight)
                     WindowDecorations.drawDecorationToBuffer fbSpan fbWidth fbHeight geom toplevel.Title isActive
 
-                // Copy buffer to framebuffer using RawData pointer for legacy compatibility
+                // Copy buffer to framebuffer
                 let srcPtr = buffer.RawData
                 if srcPtr <> 0n then
                     for y in 0..buffer.Height-1 do
-                        let dstRowY = contentY + y
+                        let dstRowY = surfaceY + y
                         if dstRowY >= 0 && dstRowY < fbHeight then
                             let srcRow = srcPtr + nativeint (y * buffer.Stride)
                             let dstRow = fb + nativeint (dstRowY * fbStride)
 
                             for x in 0..buffer.Width-1 do
-                                let dstColX = contentX + x
+                                let dstColX = surfaceX + x
                                 if dstColX >= 0 && dstColX < fbWidth then
                                     let pixel = NativePtr.get (NativePtr.ofNativeInt<uint32> srcRow) x
                                     NativePtr.set (NativePtr.ofNativeInt<uint32> dstRow) dstColX pixel

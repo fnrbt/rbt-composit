@@ -28,6 +28,8 @@ module IoUringOp =
     let PollRemove = 7uy
     let Timeout = 11uy
     let TimeoutRemove = 12uy
+    let RecvMsg = 5uy
+    let SendMsg = 9uy
     let Read = 22uy
     let Write = 23uy
 
@@ -234,16 +236,26 @@ type IoUringRing private (ringFd: int, sqPtr: nativeint, cqPtr: nativeint, sqesP
     interface IDisposable with
         member this.Dispose() = this.Dispose()
 
+/// Kernel timespec for io_uring TIMEOUT
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type KernelTimespec =
+    val mutable tv_sec: int64
+    val mutable tv_nsec: int64
+
 /// Event callback
 type FdCallback = int * PollFlags * Memory<byte> -> unit
 type TimerCallback = unit -> bool
 type IdleCallback = unit -> unit
+
+/// Completion callback for raw io_uring operations
+type IoOpCallback = int32 -> unit
 
 /// Event source types
 type EventSourceKind =
     | FdPollSource of fd: int * events: PollFlags * callback: FdCallback
     | TimerSource of callback: TimerCallback * intervalNs: int64 * nextFireNs: int64
     | IdleSource of callback: IdleCallback
+    | IoOpSource of callback: IoOpCallback
 
 type EventSource = {
     Id: uint64
@@ -259,6 +271,11 @@ type IoUringEventLoop(queueDepth: uint32) =
     let mutable running = false
     let destroySignal = WlSignal<unit>()
     let cqeBuffer = Array.zeroCreate<IoUringCqe> 64
+    // Pre-allocated timespec for IORING_OP_TIMEOUT
+    let timespecArr = Array.zeroCreate<KernelTimespec> 1
+    let timespecPin = GCHandle.Alloc(timespecArr, GCHandleType.Pinned)
+    let timespecPtr = timespecPin.AddrOfPinnedObject()
+    let TimeoutUserData = UInt64.MaxValue
 
     new() = new IoUringEventLoop(256u)
 
@@ -275,7 +292,7 @@ type IoUringEventLoop(queueDepth: uint32) =
     member private _.SubmitPoll(fd: int, events: PollFlags, userData: uint64) =
         match ring.GetSqe() with
         | ValueSome sqe ->
-            let mutable s = NativePtr.read sqe
+            let mutable s = IoUringSqe()  // zero-initialized
             s.Opcode <- IoUringOp.PollAdd
             s.Fd <- fd
             s.OpFlags <- uint32 events
@@ -300,6 +317,26 @@ type IoUringEventLoop(queueDepth: uint32) =
         nextId <- nextId + 1UL
         let source = { Id = id; Enabled = true; Kind = IdleSource(callback) }
         sources.[id] <- source
+        source
+
+    /// Submit a raw io_uring SQE. The setup function configures the SQE (opcode, fd, addr, etc.).
+    /// The callback fires on completion with the result (e.g. bytes transferred or -errno).
+    member _.SubmitOp(setup: IoUringSqe nativeptr -> unit, onComplete: IoOpCallback) : EventSource =
+        let id = nextId
+        nextId <- nextId + 1UL
+        let source = { Id = id; Enabled = true; Kind = IoOpSource(onComplete) }
+        sources.[id] <- source
+        match ring.GetSqe() with
+        | ValueSome sqe ->
+            // Zero the SQE before setup to avoid stale fields
+            NativePtr.write sqe (IoUringSqe())
+            setup sqe
+            // Stamp our user data after the caller's setup
+            let mutable s = NativePtr.read sqe
+            s.UserData <- id
+            NativePtr.write sqe s
+            ring.SubmitSqe()
+        | ValueNone -> failwith "SQ full"
         source
 
     member _.RemoveSource(source: EventSource) =
@@ -347,23 +384,29 @@ type IoUringEventLoop(queueDepth: uint32) =
                 sources.Remove(source.Id) |> ignore
             | _ -> ()
 
-    member this.Dispatch(timeoutMs: int) =
-        this.ProcessIdles()
-        this.ProcessTimers()
+    member private _.SubmitTimeout(timeoutMs: int) =
+        timespecArr.[0].tv_sec <- int64 (timeoutMs / 1000)
+        timespecArr.[0].tv_nsec <- int64 (timeoutMs % 1000) * 1_000_000L
+        match ring.GetSqe() with
+        | ValueSome sqe ->
+            let mutable s = IoUringSqe()  // zero-initialized
+            s.Opcode <- IoUringOp.Timeout
+            s.Fd <- -1
+            s.Addr <- uint64 timespecPtr
+            s.Len <- 1u
+            s.Off <- 1UL  // auto-cancel after 1 other completion
+            s.UserData <- TimeoutUserData
+            NativePtr.write sqe s
+            ring.SubmitSqe()
+        | ValueNone -> failwith "SQ full"
 
-        let actualTimeout = min timeoutMs (this.GetTimeoutMs())
-
-        // Only wait on io_uring if we have fd sources
-        let hasFdSources = sources.Values |> Seq.exists (fun s ->
-            s.Enabled && match s.Kind with FdPollSource _ -> true | _ -> false)
-
-        if hasFdSources then
-            // Submit pending SQEs and check for completions (non-blocking)
-            ring.Submit(0u) |> ignore
-            let span = Span<IoUringCqe>(cqeBuffer)
-            let count = ring.GetCqes(span)
-            for i in 0 .. count - 1 do
-                let cqe = cqeBuffer.[i]
+    member private this.ProcessCqes(count: int) =
+        let mutable processed = 0
+        for i in 0 .. count - 1 do
+            let cqe = cqeBuffer.[i]
+            if cqe.UserData = TimeoutUserData then
+                () // skip timeout sentinel
+            else
                 match sources.TryGetValue(cqe.UserData) with
                 | true, source when source.Enabled ->
                     match source.Kind with
@@ -373,14 +416,39 @@ type IoUringEventLoop(queueDepth: uint32) =
                         callback(fd, flags, Memory.Empty)
                         if source.Enabled then
                             this.SubmitPoll(fd, events, source.Id)
+                    | IoOpSource(callback) ->
+                        callback(cqe.Res)
+                        sources.Remove(source.Id) |> ignore  // one-shot
                     | _ -> ()
+                    processed <- processed + 1
                 | _ -> ()
-            count
-        else
-            // No fd sources - just sleep briefly to avoid busy-waiting
-            if actualTimeout > 0 then
-                System.Threading.Thread.Sleep(min actualTimeout 10)
+        processed
+
+    member this.Dispatch(timeoutMs: int) =
+        this.ProcessIdles()
+        this.ProcessTimers()
+
+        let actualTimeout = min timeoutMs (this.GetTimeoutMs())
+
+        // Flush pending SQEs (poll re-arms, etc.) — non-blocking
+        ring.Submit(0u) |> ignore
+
+        // Non-blocking drain of CQEs
+        let span = Span<IoUringCqe>(cqeBuffer)
+        let count = ring.GetCqes(span)
+
+        if count > 0 then
+            this.ProcessCqes(count)
+        elif actualTimeout > 0 then
+            // No completions ready — block via io_uring timeout
+            this.SubmitTimeout(actualTimeout)
+            ring.Submit(1u) |> ignore  // io_uring_enter with GETEVENTS, blocks
+            let count2 = ring.GetCqes(span)
+            if count2 > 0 then
+                this.ProcessCqes(count2) |> ignore
             0
+        else
+            0  // idles pending, return immediately
 
     member this.Run() =
         running <- true
@@ -392,6 +460,7 @@ type IoUringEventLoop(queueDepth: uint32) =
         destroySignal.Emit(())
         ring.Dispose()
         sources.Clear()
+        if timespecPin.IsAllocated then timespecPin.Free()
 
     interface IDisposable with
         member this.Dispose() = this.Destroy()

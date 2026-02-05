@@ -194,6 +194,11 @@ type XdgSurface = {
     Surface: WlSurface
     mutable Configured: bool
     mutable ConfigureSerial: uint32
+    /// Window geometry (excludes CSD shadows)
+    mutable GeometryX: int
+    mutable GeometryY: int
+    mutable GeometryWidth: int
+    mutable GeometryHeight: int
 }
 
 /// xdg_toplevel state bits
@@ -227,6 +232,8 @@ type XdgToplevel = {
     mutable MinHeight: int
     mutable MaxWidth: int  // 0 = no limit
     mutable MaxHeight: int
+    /// true when client draws its own decorations (CSD)
+    mutable UseClientDecorations: bool
 }
 
 type XdgPositioner = {
@@ -1875,6 +1882,10 @@ module Handlers =
                 Surface = surface
                 Configured = false
                 ConfigureSerial = 0u
+                GeometryX = 0
+                GeometryY = 0
+                GeometryWidth = 0
+                GeometryHeight = 0
             }
             client.Objects <- client.Objects.Add(xdgSurfaceId, XdgSurfaceObj xdgSurface)
         | _ ->
@@ -1930,6 +1941,7 @@ module Handlers =
                 MinHeight = 0
                 MaxWidth = 0
                 MaxHeight = 0
+                UseClientDecorations = false
             }
             client.Objects <- client.Objects.Add(toplevelId, XdgToplevelObj toplevel)
             state.Toplevels <- toplevel :: state.Toplevels
@@ -1959,6 +1971,21 @@ module Handlers =
         | Some (XdgSurfaceObj xdgSurface) ->
             if serial = xdgSurface.ConfigureSerial then
                 xdgSurface.Configured <- true
+        | _ -> ()
+
+    /// xdg_surface.set_window_geometry (opcode 3)
+    let xdgSurfaceSetWindowGeometry (client: Client) (state: CompositorState) objectId payload off =
+        let x, off = readInt32 payload off
+        let y, off = readInt32 payload off
+        let width, off = readInt32 payload off
+        let height, _ = readInt32 payload off
+
+        match client.Objects.TryFind objectId with
+        | Some (XdgSurfaceObj xdgSurface) ->
+            xdgSurface.GeometryX <- x
+            xdgSurface.GeometryY <- y
+            xdgSurface.GeometryWidth <- width
+            xdgSurface.GeometryHeight <- height
         | _ -> ()
 
     /// xdg_surface.get_popup (opcode 2)
@@ -2323,6 +2350,7 @@ module Handlers =
             // Send configure event with mode = 1 (client_side)
             let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decorationId 1u
             client.SendOffset <- off
+            toplevel.UseClientDecorations <- true
         | _ ->
             printfn "[proto] Toplevel %d not found" toplevelId
 
@@ -3569,7 +3597,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 0us -> ()  // destroy
             | 1us -> Handlers.xdgSurfaceGetToplevel client state objectId payload payloadOff
             | 2us -> Handlers.xdgSurfaceGetPopup client state objectId payload payloadOff
-            | 3us -> ()  // set_window_geometry
+            | 3us -> Handlers.xdgSurfaceSetWindowGeometry client state objectId payload payloadOff
             | 4us -> Handlers.xdgSurfaceAckConfigure client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown xdg_surface opcode %d" opcode
 
