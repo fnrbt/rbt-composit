@@ -138,6 +138,10 @@ type WlBuffer = {
     /// Legacy: raw pointer for backward compatibility during transition
     RawData: nativeint
     mutable Busy: bool
+    /// Pool this buffer was created from (for resize tracking)
+    PoolId: uint32 option
+    /// Offset within the pool
+    PoolOffset: int
 }
 
 type WlShmPool = {
@@ -683,6 +687,9 @@ type WlObject =
     // Cursor Shape
     | CursorShapeManager
     | CursorShapeDeviceObj of WlCursorShapeDevice
+    // XDG Output
+    | XdgOutputManager
+    | XdgOutputObj of outputId: uint32
 
 type Client = {
     Fd: int
@@ -1342,6 +1349,34 @@ module Events =
     let screencopyFrameBufferDone (buf: byte[]) offset frameId =
         writeHeader buf offset frameId 8 6
 
+    /// zxdg_output_v1.logical_position (opcode 0)
+    let xdgOutputLogicalPosition (buf: byte[]) offset xdgOutputId x y =
+        let off = writeHeader buf offset xdgOutputId 16 0
+        let off = writeInt32 buf off x
+        writeInt32 buf off y
+
+    /// zxdg_output_v1.logical_size (opcode 1)
+    let xdgOutputLogicalSize (buf: byte[]) offset xdgOutputId width height =
+        let off = writeHeader buf offset xdgOutputId 16 1
+        let off = writeInt32 buf off width
+        writeInt32 buf off height
+
+    /// zxdg_output_v1.done (opcode 2)
+    let xdgOutputDone (buf: byte[]) offset xdgOutputId =
+        writeHeader buf offset xdgOutputId 8 2
+
+    /// zxdg_output_v1.name (opcode 3, since v2)
+    let xdgOutputName (buf: byte[]) offset xdgOutputId (name: string) =
+        let strLen = ((name.Length + 1 + 3) &&& ~~~3)
+        let off = writeHeader buf offset xdgOutputId (8 + 4 + strLen) 3
+        writeString buf off name
+
+    /// zxdg_output_v1.description (opcode 4, since v2)
+    let xdgOutputDescription (buf: byte[]) offset xdgOutputId (description: string) =
+        let strLen = ((description.Length + 1 + 3) &&& ~~~3)
+        let off = writeHeader buf offset xdgOutputId (8 + 4 + strLen) 4
+        writeString buf off description
+
 // ============================================================================
 // Native SHM Helpers
 // ============================================================================
@@ -1352,6 +1387,11 @@ module Shm =
 
     [<DllImport("libc")>]
     extern int munmap(nativeint addr, unativeint length)
+
+    [<DllImport("libc")>]
+    extern nativeint mremap(nativeint old_address, unativeint old_size, unativeint new_size, int flags)
+
+    let MREMAP_MAYMOVE = 1
 
     // fstat structure (simplified - we only need st_size at offset 48 on x86_64)
     [<Struct; StructLayout(LayoutKind.Sequential)>]
@@ -1416,6 +1456,16 @@ module Shm =
     let unmapPool ptr size =
         munmap(ptr, unativeint size) |> ignore
 
+    /// Resize a pool's memory mapping using mremap
+    let remapPool ptr oldSize newSize : nativeint option =
+        let newPtr = mremap(ptr, unativeint oldSize, unativeint newSize, MREMAP_MAYMOVE)
+        if newPtr = MAP_FAILED || newPtr = 0n then
+            printfn "[shm] mremap failed oldSize=%d newSize=%d" oldSize newSize
+            None
+        else
+            printfn "[shm] mremap success oldSize=%d newSize=%d ptr=%A->%A" oldSize newSize ptr newPtr
+            Some newPtr
+
 // ============================================================================
 // Protocol Handlers
 // ============================================================================
@@ -1472,6 +1522,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 18u "zwp_text_input_manager_v3" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 19u "zwlr_screencopy_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 20u "wp_cursor_shape_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 21u "zxdg_output_manager_v1" 3u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1552,6 +1603,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, ScreencopyManager version)
         | "wp_cursor_shape_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, CursorShapeManager)
+        | "zxdg_output_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, XdgOutputManager)
         | _ ->
             printfn "[proto] Unknown interface: %s" iface
 
@@ -1618,6 +1671,67 @@ module Handlers =
             client.Objects <- client.Objects.Add(poolId, ShmPool pool)
             state.ShmPools <- state.ShmPools.Add(poolId, pool)
 
+    /// wl_shm_pool.resize (opcode 2)
+    let shmPoolResize (client: Client) (state: CompositorState) objectId payload off =
+        let newSize, _ = readInt32 payload off
+        printfn "[proto] wl_shm_pool.resize pool=%d newSize=%d" objectId newSize
+
+        match client.Objects.TryFind objectId with
+        | Some (ShmPool pool) ->
+            if newSize <= pool.Size then
+                printfn "[proto] Pool resize: new size %d <= current size %d, ignoring" newSize pool.Size
+            else
+                match Shm.remapPool pool.RawData pool.Size newSize with
+                | Some newPtr ->
+                    // Dispose old manager before creating new one
+                    (pool.Manager :> IDisposable).Dispose()
+                    let manager = new UnmanagedMemoryManager<byte>(newPtr, newSize)
+                    let newPool = {
+                        pool with
+                            Size = newSize
+                            Memory = manager.Memory
+                            Manager = manager
+                            RawData = newPtr
+                    }
+                    client.Objects <- client.Objects.Add(objectId, ShmPool newPool)
+                    state.ShmPools <- state.ShmPools.Add(objectId, newPool)
+
+                    // Update all existing buffers from this pool with new memory mappings
+                    // Build map of bufferId -> updated buffer for surface fixup
+                    let mutable updatedBuffers = Map.empty<uint32, WlBuffer>
+                    for kvp in client.Objects do
+                        match kvp.Value with
+                        | Buffer buf when buf.PoolId = Some objectId ->
+                            let bufferSize = buf.Stride * buf.Height
+                            if buf.PoolOffset >= 0 && buf.PoolOffset + bufferSize <= newSize then
+                                let newMemory = newPool.Memory.Slice(buf.PoolOffset, bufferSize)
+                                let updatedBuf = {
+                                    buf with
+                                        Data = Some (ShmData(newMemory, buf.Stride))
+                                        RawData = newPtr + nativeint buf.PoolOffset
+                                }
+                                client.Objects <- client.Objects.Add(kvp.Key, Buffer updatedBuf)
+                                state.Buffers <- state.Buffers.Add(kvp.Key, updatedBuf)
+                                updatedBuffers <- updatedBuffers.Add(buf.Id, updatedBuf)
+                        | _ -> ()
+
+                    // Also update buffer references in surfaces
+                    if not updatedBuffers.IsEmpty then
+                        for surface in state.Surfaces do
+                            match surface.Current.Buffer with
+                            | Some buf when updatedBuffers.ContainsKey(buf.Id) ->
+                                surface.Current.Buffer <- Some updatedBuffers.[buf.Id]
+                            | _ -> ()
+                            match surface.Pending.Buffer with
+                            | Some buf when updatedBuffers.ContainsKey(buf.Id) ->
+                                surface.Pending.Buffer <- Some updatedBuffers.[buf.Id]
+                            | _ -> ()
+                        printfn "[proto] Updated %d existing buffers after pool resize" updatedBuffers.Count
+                | None ->
+                    printfn "[proto] Failed to resize SHM pool %d" objectId
+        | _ ->
+            printfn "[proto] Pool %d not found for resize" objectId
+
     /// wl_shm_pool.create_buffer (opcode 0)
     let shmPoolCreateBuffer (client: Client) (state: CompositorState) objectId payload off =
         let bufferId, off = readUint32 payload off
@@ -1647,6 +1761,8 @@ module Handlers =
                     Data = Some (ShmData(bufferMemory, stride))
                     RawData = pool.RawData + nativeint bufOffset
                     Busy = false
+                    PoolId = Some objectId
+                    PoolOffset = bufOffset
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -2284,6 +2400,8 @@ module Handlers =
                     Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
                     RawData = 0n
                     Busy = false
+                    PoolId = None
+                    PoolOffset = 0
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -2327,6 +2445,8 @@ module Handlers =
                     Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
                     RawData = 0n
                     Busy = false
+                    PoolId = None
+                    PoolOffset = 0
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -3347,6 +3467,23 @@ module Handlers =
         // Clear the surface-based cursor since we're using shape-based
         state.Cursor.Surface <- None
 
+    /// zxdg_output_manager_v1.get_xdg_output (opcode 1)
+    let xdgOutputManagerGetXdgOutput (client: Client) (state: CompositorState) objectId payload off =
+        let xdgOutputId, off = readUint32 payload off
+        let outputId, _ = readUint32 payload off
+        printfn "[proto] zxdg_output_manager_v1.get_xdg_output -> %d (output=%d)" xdgOutputId outputId
+
+        client.Objects <- client.Objects.Add(xdgOutputId, XdgOutputObj outputId)
+
+        // Send logical position, size, name, description, done
+        let mutable evtOff = 0
+        evtOff <- Events.xdgOutputLogicalPosition client.SendBuffer evtOff xdgOutputId 0 0
+        evtOff <- Events.xdgOutputLogicalSize client.SendBuffer evtOff xdgOutputId state.ScreenWidth state.ScreenHeight
+        evtOff <- Events.xdgOutputName client.SendBuffer evtOff xdgOutputId "HDMI-A-1"
+        evtOff <- Events.xdgOutputDescription client.SendBuffer evtOff xdgOutputId "Composit Virtual Output"
+        evtOff <- Events.xdgOutputDone client.SendBuffer evtOff xdgOutputId
+        client.SendOffset <- evtOff
+
 // ============================================================================
 // Message Dispatch
 // ============================================================================
@@ -3389,6 +3526,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.shmPoolCreateBuffer client state objectId payload payloadOff
             | 1us -> ()  // destroy
+            | 2us -> Handlers.shmPoolResize client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wl_shm_pool opcode %d" opcode
 
         | Buffer _ ->
@@ -3797,6 +3935,20 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 0us -> ()  // destroy
             | 1us -> Handlers.cursorShapeDeviceSetShape client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_cursor_shape_device_v1 opcode %d" opcode
+
+        // ====================================================================
+        // XDG Output
+        // ====================================================================
+        | XdgOutputManager ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.xdgOutputManagerGetXdgOutput client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zxdg_output_manager_v1 opcode %d" opcode
+
+        | XdgOutputObj _ ->
+            match opcode with
+            | 0us -> ()  // destroy
+            | _ -> printfn "[proto] Unknown zxdg_output_v1 opcode %d" opcode
 
         | _ ->
             printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode

@@ -978,24 +978,26 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
         printfn "=== Host-side Test Control ==="
         use client = new Composit.TestControl.TestControlClient("127.0.0.1", 19090)
 
-        let mutable retries = 10
+        let mutable retries = 15
         let mutable connected = false
         while retries > 0 && not connected do
             if client.Connect() then
+                // Give QEMU slirp time to establish the forwarded connection
+                Thread.Sleep(500)
                 // Verify connection is actually working with a ping
                 match client.SendCommand("ping") with
                 | Ok _ ->
                     connected <- true
                     printfn "[host-control] Connected and verified with ping!"
-                | Error _ ->
-                    printfn "[host-control] Connection established but ping failed, retrying..."
+                | Error e ->
+                    printfn "[host-control] Connection established but ping failed: %s, retrying..." e
                     client.Disconnect()
-                    Thread.Sleep(2000)
+                    Thread.Sleep(3000)
                     retries <- retries - 1
             else
                 retries <- retries - 1
                 printfn "[host-control] Connection attempt failed, %d retries left" retries
-                Thread.Sleep(2000)
+                Thread.Sleep(3000)
 
         if connected then
             // Ping

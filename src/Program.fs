@@ -385,13 +385,14 @@ let drawSurfaceToCanvas (canvas: SKCanvas) (buffer: WlBuffer) (x: float32) (y: f
     if buffer.Width > 0 && buffer.Height > 0 then
         match buffer.Data with
         | Some (ShmData(memory, stride)) ->
-            // Zero-copy: pin Memory, get pointer for Skia
-            use handle = memory.Pin()
-            let ptr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> handle.Pointer)
-            let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
-            use img = SKImage.FromPixels(info, ptr, stride)
-            if not (isNull img) then
-                canvas.DrawImage(img, x, y)
+            let expectedSize = stride * buffer.Height
+            if memory.Length >= expectedSize then
+                use handle = memory.Pin()
+                let ptr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> handle.Pointer)
+                let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
+                use img = SKImage.FromPixels(info, ptr, stride)
+                if not (isNull img) then
+                    canvas.DrawImage(img, x, y)
 
         | Some (DmaBufGpu(planes, textureOpt)) ->
             // GPU path - texture should be created lazily, then rendered via Skia GPU backend
@@ -929,7 +930,6 @@ let renderFrame (server: Server) =
 let processClientData (server: Server) (client: Client) =
     match readClientMessage client.Fd with
     | None ->
-        printfn "[server] Client %d disconnected" client.Fd
         false
     | Some (buf, len, _) when len = 0 ->
         // No data available (EAGAIN) - this shouldn't happen with event loop, but handle it
@@ -1432,6 +1432,21 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             if client.SendOffset > 0 then
                 sendToClient client.Fd client.SendBuffer client.SendOffset
 
+/// Remove a client and clean up its event source
+let removeClient (server: Server) (fd: int) =
+    // Find and remove the event source from the event loop
+    match server.Clients |> List.tryFind (fun (_, f, _) -> f = fd) with
+    | Some (client, _, Some es) ->
+        server.Loop.RemoveSource(es)
+        // Also remove from CompositorState.Clients
+        server.CompositorState.Clients <- server.CompositorState.Clients |> List.filter (fun c -> c.Fd <> fd)
+    | Some (_, _, None) ->
+        server.CompositorState.Clients <- server.CompositorState.Clients |> List.filter (fun c -> c.Fd <> fd)
+    | None -> ()
+    server.Clients <- server.Clients |> List.filter (fun (_, f, _) -> f <> fd)
+    Native.close(fd) |> ignore
+    printfn "[server] Client %d disconnected" fd
+
 /// Handle new client connection
 let handleNewClient (server: Server) (clientFd: int) =
     printfn "[server] New client connected: fd=%d" clientFd
@@ -1441,14 +1456,10 @@ let handleNewClient (server: Server) (clientFd: int) =
     let eventSource = server.Loop.AddFd(clientFd, EventLoop.PollFlags.In, fun (fd, flags, _) ->
         if flags.HasFlag(EventLoop.PollFlags.Hup) || flags.HasFlag(EventLoop.PollFlags.Err) then
             printfn "[server] Client %d error/hangup" fd
-            // Mark client for removal
-            server.Clients <- server.Clients |> List.filter (fun (c, f, _) -> f <> fd)
-            Native.close(fd) |> ignore
+            removeClient server fd
         else if flags.HasFlag(EventLoop.PollFlags.In) then
             if not (processClientData server client) then
-                // Client disconnected
-                server.Clients <- server.Clients |> List.filter (fun (c, f, _) -> f <> fd)
-                Native.close(fd) |> ignore
+                removeClient server fd
     )
 
     server.Clients <- (client, clientFd, Some eventSource) :: server.Clients
