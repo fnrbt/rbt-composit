@@ -3991,7 +3991,10 @@ let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) 
 
 /// Find the client that owns a surface
 let findClientForSurface (clients: Client list) (surfaceId: uint32) =
-    clients |> List.tryFind (fun c -> c.Objects.ContainsKey(surfaceId))
+    clients |> List.tryFind (fun c ->
+        match c.Objects.TryFind(surfaceId) with
+        | Some (Surface _) -> true
+        | _ -> false)
 
 /// Find keyboard object for a client
 let findKeyboardForClient (client: Client) =
