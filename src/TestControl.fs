@@ -263,28 +263,29 @@ type TestControlServer(port: int, handlers: CommandHandlers) =
 
     /// Process a single client connection
     let handleClient (client: TcpClient) =
+        client.NoDelay <- true  // Disable Nagle for immediate sends
         use stream = client.GetStream()
+        stream.ReadTimeout <- 30000  // 30 second read timeout
         let utf8NoBom = System.Text.UTF8Encoding(false)
         use reader = new StreamReader(stream, utf8NoBom)
         use writer = new StreamWriter(stream, utf8NoBom, AutoFlush = true)
 
         try
-            while client.Connected && running do
-                if stream.DataAvailable then
-                    let line = reader.ReadLine()
-                    if not (String.IsNullOrEmpty(line)) then
-                        try
-                            let request = JsonSerializer.Deserialize<CommandRequest>(line, jsonOptions)
-                            let response = processCommand handlers request
-                            let responseJson = serializeResponse response
-                            writer.WriteLine(responseJson)
-                        with ex ->
-                            let errorResponse = { Success = false; Data = None; Error = Some (sprintf "Parse error: %s" ex.Message) }
-                            writer.WriteLine(serializeResponse errorResponse)
-                else
-                    Thread.Sleep(10)
+            // Let ReadLine block naturally - no DataAvailable polling
+            let mutable line = reader.ReadLine()
+            while line <> null && running do
+                if not (String.IsNullOrEmpty(line)) then
+                    try
+                        let request = JsonSerializer.Deserialize<CommandRequest>(line, jsonOptions)
+                        let response = processCommand handlers request
+                        let responseJson = serializeResponse response
+                        writer.WriteLine(responseJson)
+                    with ex ->
+                        let errorResponse = { Success = false; Data = None; Error = Some (sprintf "Parse error: %s" ex.Message) }
+                        writer.WriteLine(serializeResponse errorResponse)
+                line <- reader.ReadLine()
         with
-        | :? IOException -> ()  // Client disconnected
+        | :? IOException -> ()  // Client disconnected or timeout
         | ex -> printfn "[test-control] Client error: %s" ex.Message
 
         client.Close()
@@ -387,6 +388,9 @@ type TestControlClient(host: string, port: int) =
     member _.Connect() =
         try
             let c = new TcpClient(host, port)
+            c.ReceiveTimeout <- 10000  // 10 second read timeout
+            c.SendTimeout <- 10000
+            c.NoDelay <- true  // Disable Nagle for immediate sends
             client <- Some c
             let stream = c.GetStream()
             let utf8NoBom = System.Text.UTF8Encoding(false)

@@ -241,7 +241,7 @@ type IdleCallback = unit -> unit
 
 /// Event source types
 type EventSourceKind =
-    | FdPollSource of fd: int * callback: FdCallback
+    | FdPollSource of fd: int * events: PollFlags * callback: FdCallback
     | TimerSource of callback: TimerCallback * intervalNs: int64 * nextFireNs: int64
     | IdleSource of callback: IdleCallback
 
@@ -267,7 +267,7 @@ type IoUringEventLoop(queueDepth: uint32) =
     member this.AddFd(fd: int, events: PollFlags, callback: FdCallback) : EventSource =
         let id = nextId
         nextId <- nextId + 1UL
-        let source = { Id = id; Enabled = true; Kind = FdPollSource(fd, callback) }
+        let source = { Id = id; Enabled = true; Kind = FdPollSource(fd, events, callback) }
         sources.[id] <- source
         this.SubmitPoll(fd, events, id)
         source
@@ -367,12 +367,12 @@ type IoUringEventLoop(queueDepth: uint32) =
                 match sources.TryGetValue(cqe.UserData) with
                 | true, source when source.Enabled ->
                     match source.Kind with
-                    | FdPollSource(fd, callback) ->
+                    | FdPollSource(fd, events, callback) ->
                         let flagValue = if cqe.Res < 0 then 0u else uint32 cqe.Res
                         let flags : PollFlags = LanguagePrimitives.EnumOfValue flagValue
                         callback(fd, flags, Memory.Empty)
                         if source.Enabled then
-                            this.SubmitPoll(fd, PollFlags.In ||| PollFlags.Out, source.Id)
+                            this.SubmitPoll(fd, events, source.Id)
                     | _ -> ()
                 | _ -> ()
             count
