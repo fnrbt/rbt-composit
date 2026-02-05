@@ -258,37 +258,77 @@ let saveFramebufferThumbnail (fb: byte[]) (width: int) (height: int) (scale: int
     printfn "%s" b64
     printfn "THUMBNAIL_BASE64_END"
 
+/// Helper to draw a surface buffer at a given position using Memory<byte> for zero-copy access
+let inline drawSurfaceBufferFromMemory (fbPixels: Span<uint32>) (width: int) (height: int) (memory: Memory<byte>) (stride: int) (bufWidth: int) (bufHeight: int) (dstX: int) (dstY: int) =
+    let srcSpan = memory.Span
+    for y in 0..bufHeight-1 do
+        let dstRowY = dstY + y
+        if dstRowY >= 0 && dstRowY < height then
+            let srcRow = srcSpan.Slice(y * stride, bufWidth * 4)
+            let srcPixels = MemoryMarshal.Cast<byte, uint32>(srcRow)
+            for x in 0..bufWidth-1 do
+                let dstColX = dstX + x
+                if dstColX >= 0 && dstColX < width then
+                    let pixel = srcPixels.[x]
+                    // Simple alpha blending (if alpha < 255, blend)
+                    let alpha = int ((pixel >>> 24) &&& 0xffu)
+                    if alpha = 255 then
+                        fbPixels.[dstRowY * width + dstColX] <- pixel
+                    elif alpha > 0 then
+                        let dst = fbPixels.[dstRowY * width + dstColX]
+                        let srcR = int ((pixel >>> 16) &&& 0xffu)
+                        let srcG = int ((pixel >>> 8) &&& 0xffu)
+                        let srcB = int (pixel &&& 0xffu)
+                        let dstR = int ((dst >>> 16) &&& 0xffu)
+                        let dstG = int ((dst >>> 8) &&& 0xffu)
+                        let dstB = int (dst &&& 0xffu)
+                        let outR = (srcR * alpha + dstR * (255 - alpha)) / 255
+                        let outG = (srcG * alpha + dstG * (255 - alpha)) / 255
+                        let outB = (srcB * alpha + dstB * (255 - alpha)) / 255
+                        fbPixels.[dstRowY * width + dstColX] <- 0xff000000u ||| (uint32 outR <<< 16) ||| (uint32 outG <<< 8) ||| uint32 outB
+
 /// Helper to draw a surface buffer at a given position
 let inline drawSurfaceBuffer (fbPixels: Span<uint32>) (width: int) (height: int) (buffer: WlBuffer) (dstX: int) (dstY: int) =
-    if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
-        let bufferSize = buffer.Height * buffer.Stride
-        if bufferSize > 0 && bufferSize < 100_000_000 then
-            let srcSpan = Span<byte>(buffer.Data.ToPointer(), bufferSize)
-            for y in 0..buffer.Height-1 do
-                let dstRowY = dstY + y
-                if dstRowY >= 0 && dstRowY < height then
-                    let srcRow = srcSpan.Slice(y * buffer.Stride, buffer.Width * 4)
-                    let srcPixels = MemoryMarshal.Cast<byte, uint32>(srcRow)
-                    for x in 0..buffer.Width-1 do
-                        let dstColX = dstX + x
-                        if dstColX >= 0 && dstColX < width then
-                            let pixel = srcPixels.[x]
-                            // Simple alpha blending (if alpha < 255, blend)
-                            let alpha = int ((pixel >>> 24) &&& 0xffu)
-                            if alpha = 255 then
-                                fbPixels.[dstRowY * width + dstColX] <- pixel
-                            elif alpha > 0 then
-                                let dst = fbPixels.[dstRowY * width + dstColX]
-                                let srcR = int ((pixel >>> 16) &&& 0xffu)
-                                let srcG = int ((pixel >>> 8) &&& 0xffu)
-                                let srcB = int (pixel &&& 0xffu)
-                                let dstR = int ((dst >>> 16) &&& 0xffu)
-                                let dstG = int ((dst >>> 8) &&& 0xffu)
-                                let dstB = int (dst &&& 0xffu)
-                                let outR = (srcR * alpha + dstR * (255 - alpha)) / 255
-                                let outG = (srcG * alpha + dstG * (255 - alpha)) / 255
-                                let outB = (srcB * alpha + dstB * (255 - alpha)) / 255
-                                fbPixels.[dstRowY * width + dstColX] <- 0xff000000u ||| (uint32 outR <<< 16) ||| (uint32 outG <<< 8) ||| uint32 outB
+    if buffer.Width > 0 && buffer.Height > 0 then
+        match buffer.Data with
+        | Some (ShmData(memory, stride)) ->
+            drawSurfaceBufferFromMemory fbPixels width height memory stride buffer.Width buffer.Height dstX dstY
+
+        | Some (DmaBufGpu _) ->
+            // GPU buffers cannot be rendered in software path
+            // Would need to be composited via GPU
+            ()
+
+        | None ->
+            // Legacy fallback: use RawData pointer
+            if buffer.RawData <> 0n then
+                let bufferSize = buffer.Height * buffer.Stride
+                if bufferSize > 0 && bufferSize < 100_000_000 then
+                    let srcSpan = Span<byte>(buffer.RawData.ToPointer(), bufferSize)
+                    for y in 0..buffer.Height-1 do
+                        let dstRowY = dstY + y
+                        if dstRowY >= 0 && dstRowY < height then
+                            let srcRow = srcSpan.Slice(y * buffer.Stride, buffer.Width * 4)
+                            let srcPixels = MemoryMarshal.Cast<byte, uint32>(srcRow)
+                            for x in 0..buffer.Width-1 do
+                                let dstColX = dstX + x
+                                if dstColX >= 0 && dstColX < width then
+                                    let pixel = srcPixels.[x]
+                                    let alpha = int ((pixel >>> 24) &&& 0xffu)
+                                    if alpha = 255 then
+                                        fbPixels.[dstRowY * width + dstColX] <- pixel
+                                    elif alpha > 0 then
+                                        let dst = fbPixels.[dstRowY * width + dstColX]
+                                        let srcR = int ((pixel >>> 16) &&& 0xffu)
+                                        let srcG = int ((pixel >>> 8) &&& 0xffu)
+                                        let srcB = int (pixel &&& 0xffu)
+                                        let dstR = int ((dst >>> 16) &&& 0xffu)
+                                        let dstG = int ((dst >>> 8) &&& 0xffu)
+                                        let dstB = int (dst &&& 0xffu)
+                                        let outR = (srcR * alpha + dstR * (255 - alpha)) / 255
+                                        let outG = (srcG * alpha + dstG * (255 - alpha)) / 255
+                                        let outB = (srcB * alpha + dstB * (255 - alpha)) / 255
+                                        fbPixels.[dstRowY * width + dstColX] <- 0xff000000u ||| (uint32 outR <<< 16) ||| (uint32 outG <<< 8) ||| uint32 outB
 
 /// Calculate layer surface position based on anchor and margins
 let calculateLayerSurfacePosition (ls: WlLayerSurface) (screenW: int) (screenH: int) =
@@ -335,17 +375,44 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
 // Skia Scene Graph Rendering
 // =============================================================================
 
-/// Convert WlBuffer to SurfaceBuffer for scene graph
+/// Convert WlBuffer to SurfaceBuffer for scene graph (legacy compatibility)
 let wlBufferToSurface (buffer: WlBuffer) : SurfaceBuffer =
-    { Data = buffer.Data; Width = buffer.Width; Height = buffer.Height; Stride = buffer.Stride }
+    { Data = buffer.RawData; Width = buffer.Width; Height = buffer.Height; Stride = buffer.Stride }
 
 /// Draw a client surface image on Skia canvas
+/// Handles both SHM (via Memory.Pin) and DmaBuf (via GPU texture) buffers
 let drawSurfaceToCanvas (canvas: SKCanvas) (buffer: WlBuffer) (x: float32) (y: float32) =
-    if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
-        let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
-        use img = SKImage.FromPixels(info, buffer.Data, buffer.Stride)
-        if img <> null then
-            canvas.DrawImage(img, x, y)
+    if buffer.Width > 0 && buffer.Height > 0 then
+        match buffer.Data with
+        | Some (ShmData(memory, stride)) ->
+            // Zero-copy: pin Memory, get pointer for Skia
+            use handle = memory.Pin()
+            let ptr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> handle.Pointer)
+            let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
+            use img = SKImage.FromPixels(info, ptr, stride)
+            if not (isNull img) then
+                canvas.DrawImage(img, x, y)
+
+        | Some (DmaBufGpu(planes, textureOpt)) ->
+            // GPU path - texture should be created lazily, then rendered via Skia GPU backend
+            // For now, DmaBuf rendering requires a GPU context which we may not have
+            // This is a placeholder - actual implementation would use GRBackendTexture
+            match textureOpt with
+            | Some texInfo ->
+                // TODO: Draw via Skia GPU backend using GRBackendTexture
+                // For now, just log that we have a texture
+                ()
+            | None ->
+                // Texture not yet created - would be created on first render with GPU context
+                ()
+
+        | None ->
+            // Legacy fallback: use RawData pointer if available
+            if buffer.RawData <> 0n then
+                let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
+                use img = SKImage.FromPixels(info, buffer.RawData, buffer.Stride)
+                if not (isNull img) then
+                    canvas.DrawImage(img, x, y)
 
 /// Draw window decorations using Skia
 let drawDecorationsToCanvas (canvas: SKCanvas) (geom: DecorationGeometry) (title: string) (isActive: bool) =
@@ -738,20 +805,20 @@ let compositeSurfaces (server: Server) (fb: nativeint) (fbStride: int) (fbWidth:
                     let fbSpan = Span<uint32>(fb.ToPointer(), fbWidth * fbHeight)
                     WindowDecorations.drawDecorationToBuffer fbSpan fbWidth fbHeight geom toplevel.Title isActive
 
-                // Copy buffer to framebuffer
-                let srcPtr = buffer.Data
+                // Copy buffer to framebuffer using RawData pointer for legacy compatibility
+                let srcPtr = buffer.RawData
+                if srcPtr <> 0n then
+                    for y in 0..buffer.Height-1 do
+                        let dstRowY = contentY + y
+                        if dstRowY >= 0 && dstRowY < fbHeight then
+                            let srcRow = srcPtr + nativeint (y * buffer.Stride)
+                            let dstRow = fb + nativeint (dstRowY * fbStride)
 
-                for y in 0..buffer.Height-1 do
-                    let dstRowY = contentY + y
-                    if dstRowY >= 0 && dstRowY < fbHeight then
-                        let srcRow = srcPtr + nativeint (y * buffer.Stride)
-                        let dstRow = fb + nativeint (dstRowY * fbStride)
-
-                        for x in 0..buffer.Width-1 do
-                            let dstColX = contentX + x
-                            if dstColX >= 0 && dstColX < fbWidth then
-                                let pixel = NativePtr.get (NativePtr.ofNativeInt<uint32> srcRow) x
-                                NativePtr.set (NativePtr.ofNativeInt<uint32> dstRow) dstColX pixel
+                            for x in 0..buffer.Width-1 do
+                                let dstColX = contentX + x
+                                if dstColX >= 0 && dstColX < fbWidth then
+                                    let pixel = NativePtr.get (NativePtr.ofNativeInt<uint32> srcRow) x
+                                    NativePtr.set (NativePtr.ofNativeInt<uint32> dstRow) dstColX pixel
             | None -> ()
 
 /// Auto-focus first mapped surface if nothing is focused
@@ -818,6 +885,7 @@ let renderFrame (server: Server) =
                     sendFrameCallbacks client server.CompositorState time
                     if client.SendOffset > 0 then
                         sendToClient client.Fd client.SendBuffer client.SendOffset
+                        client.SendOffset <- 0
             else
                 // Fallback to GBM if dumb buffer not available
                 match output.CurrentBo with
@@ -833,6 +901,7 @@ let renderFrame (server: Server) =
                             sendFrameCallbacks client server.CompositorState time
                             if client.SendOffset > 0 then
                                 sendToClient client.Fd client.SendBuffer client.SendOffset
+                                client.SendOffset <- 0
                     | None -> ()
                 | None -> ()
 
@@ -850,6 +919,7 @@ let renderFrame (server: Server) =
             sendFrameCallbacks client server.CompositorState time
             if client.SendOffset > 0 then
                 sendToClient client.Fd client.SendBuffer client.SendOffset
+                client.SendOffset <- 0
 
         // Log occasionally
         if server.FrameCount % 60UL = 0UL then
@@ -1295,6 +1365,73 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | None -> ()
         | None -> ()
 
+    | TouchDown evt ->
+        printfn "[input] Touch down slot=%d at (%.0f, %.0f)" evt.Slot evt.X evt.Y
+
+        // Scale coordinates to screen dimensions
+        let x = int (evt.X * float server.ScreenWidth / 1920.0)
+        let y = int (evt.Y * float server.ScreenHeight / 1080.0)
+
+        // Find toplevel under touch point
+        let hitResult = hitTestToplevels server.CompositorState.Toplevels (float x) (float y)
+        match hitResult with
+        | ClientAreaHit(toplevel, relX, relY) ->
+            let surface = toplevel.XdgSurface.Surface
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                sendTouchDown client server.CompositorState surface evt.TimeMs evt.Slot relX relY
+                sendTouchFrame client
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | _ -> ()
+
+    | TouchUp evt ->
+        printfn "[input] Touch up slot=%d" evt.Slot
+
+        // Send touch up to focused surface
+        match server.CompositorState.FocusedSurface with
+        | Some surface ->
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                sendTouchUp client server.CompositorState evt.TimeMs evt.Slot
+                sendTouchFrame client
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | None -> ()
+
+    | TouchMotion evt ->
+        // Scale coordinates
+        let x = int (evt.X * float server.ScreenWidth / 1920.0)
+        let y = int (evt.Y * float server.ScreenHeight / 1080.0)
+
+        // Find toplevel and send motion
+        let hitResult = hitTestToplevels server.CompositorState.Toplevels (float x) (float y)
+        match hitResult with
+        | ClientAreaHit(toplevel, relX, relY) ->
+            let surface = toplevel.XdgSurface.Surface
+            match findClientForSurface server.CompositorState.Clients surface.Id with
+            | Some client ->
+                sendTouchMotion client evt.TimeMs evt.Slot relX relY
+                sendTouchFrame client
+                if client.SendOffset > 0 then
+                    sendToClient client.Fd client.SendBuffer client.SendOffset
+            | None -> ()
+        | _ -> ()
+
+    | TouchFrame ->
+        // Frame event is already sent after each touch event above
+        ()
+
+    | TouchCancel ->
+        printfn "[input] Touch cancel"
+        // Send cancel to all clients with touch objects
+        for (client, _, _) in server.Clients do
+            sendTouchCancel client
+            if client.SendOffset > 0 then
+                sendToClient client.Fd client.SendBuffer client.SendOffset
+
 /// Handle new client connection
 let handleNewClient (server: Server) (clientFd: int) =
     printfn "[server] New client connected: fd=%d" clientFd
@@ -1368,6 +1505,10 @@ let main argv =
         argv |> Array.tryFindIndex ((=) "--screenshot-frame")
         |> Option.bind (fun i -> if i + 1 < argv.Length then Some (uint64 argv.[i + 1]) else None)
         |> Option.defaultValue 120UL  // Default: save after 2 seconds at 60fps
+    let testControlPort =
+        argv |> Array.tryFindIndex ((=) "--test-control-port")
+        |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
+    let noPanel = argv |> Array.contains "--no-panel"
 
     try
         // Create event loop
@@ -1461,8 +1602,247 @@ let main argv =
         }
 
         // Add built-in app windows
-        server.AppWindows.AddWindow(createClockWindow 50 50)
-        server.AppWindows.AddWindow(createSystemMonitorWindow 50 220)
+        if not noPanel then
+            server.AppWindows.AddWindow(createDesktopPanel screenW)
+        server.AppWindows.AddWindow(createClockWindow 50 (if noPanel then 50 else 50))
+        server.AppWindows.AddWindow(createSystemMonitorWindow 50 (if noPanel then 220 else 220))
+
+        // Wire up panel callbacks
+        Composit.Ui.Apps.DesktopPanel.onLaunchApp <- fun cmd ->
+            printfn "[panel] Launching: %s" cmd
+            try
+                let psi = System.Diagnostics.ProcessStartInfo(cmd)
+                psi.UseShellExecute <- false
+                psi.RedirectStandardOutput <- false
+                psi.RedirectStandardError <- false
+                System.Diagnostics.Process.Start(psi) |> ignore
+            with ex ->
+                printfn "[panel] Failed to launch %s: %s" cmd ex.Message
+
+        Composit.Ui.Apps.DesktopPanel.onFocusWindow <- fun id ->
+            printfn "[panel] Focus window %d" id
+            match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = uint32 id) with
+            | Some toplevel ->
+                let surface = toplevel.XdgSurface.Surface
+                // Send leave to old focused surface
+                match server.CompositorState.FocusedSurface with
+                | Some oldSurface when oldSurface <> surface ->
+                    match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                    | Some oldClient ->
+                        sendKeyboardLeave oldClient server.CompositorState oldSurface
+                        if oldClient.SendOffset > 0 then
+                            sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                    | None -> ()
+                | _ -> ()
+                // Set new focus
+                server.CompositorState.FocusedSurface <- Some surface
+                match findClientForSurface server.CompositorState.Clients surface.Id with
+                | Some client ->
+                    sendKeyboardEnter client server.CompositorState surface
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+            | None -> ()
+
+        Composit.Ui.Apps.DesktopPanel.onCloseWindow <- fun id ->
+            printfn "[panel] Close window %d" id
+            match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = uint32 id) with
+            | Some toplevel ->
+                match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                | Some client ->
+                    sendToplevelClose client toplevel
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                | None -> ()
+            | None -> ()
+
+        // Start test control server if requested
+        let testControlServer =
+            match testControlPort with
+            | Some port ->
+                let handlers: Composit.TestControl.CommandHandlers = {
+                    Screenshot = fun path ->
+                        match server.HeadlessFramebuffer with
+                        | Some fb ->
+                            saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
+                            Ok { Path = path; Width = server.ScreenWidth; Height = server.ScreenHeight }
+                        | None -> Error "No headless framebuffer"
+
+                    Click = fun (x, y) ->
+                        // Simulate pointer motion + button press + release
+                        server.PointerX <- float x
+                        server.PointerY <- float y
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        let hitResult = hitTestToplevels server.CompositorState.Toplevels server.PointerX server.PointerY
+                        match hitResult with
+                        | ClientAreaHit(toplevel, relX, relY) ->
+                            let surface = toplevel.XdgSurface.Surface
+                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            | Some client ->
+                                // pointer enter + motion + button down + up + frame
+                                sendPointerEnter client server.CompositorState surface relX relY
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                sendPointerButton client server.CompositorState time 0x110u true  // BTN_LEFT
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                sendPointerButton client server.CompositorState time 0x110u false
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                sendPointerFrame client
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                Ok ()
+                            | None -> Error "No client for surface"
+                        | _ -> Ok ()  // Click on empty area, no error
+
+                    MoveMouse = fun (x, y) ->
+                        server.PointerX <- float x
+                        server.PointerY <- float y
+                        Ok ()
+
+                    KeyPress = fun keycode ->
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        match server.CompositorState.FocusedSurface with
+                        | Some surface ->
+                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            | Some client ->
+                                sendKeyboardKey client server.CompositorState time keycode true
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                Ok ()
+                            | None -> Error "No client for focused surface"
+                        | None -> Error "No focused surface"
+
+                    KeyRelease = fun keycode ->
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        match server.CompositorState.FocusedSurface with
+                        | Some surface ->
+                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            | Some client ->
+                                sendKeyboardKey client server.CompositorState time keycode false
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                Ok ()
+                            | None -> Error "No client for focused surface"
+                        | None -> Error "No focused surface"
+
+                    LaunchProgram = fun command ->
+                        try
+                            // Use sh -c to handle shell features (pipes, quotes, etc.)
+                            let escaped = command.Replace("'", "'\\''")
+                            let psi = System.Diagnostics.ProcessStartInfo("/bin/sh")
+                            psi.ArgumentList.Add("-c")
+                            psi.ArgumentList.Add(command)
+                            psi.UseShellExecute <- false
+                            psi.RedirectStandardOutput <- false
+                            psi.RedirectStandardError <- false
+                            // Inherit WAYLAND_DISPLAY from compositor
+                            let proc = System.Diagnostics.Process.Start(psi)
+                            printfn "[test-control] Launched '%s' (PID %d)" command proc.Id
+                            Ok proc.Id
+                        with ex -> Error (sprintf "Failed to launch: %s" ex.Message)
+
+                    MoveWindow = fun (id, x, y) ->
+                        let idx = id - 1
+                        let toplevels = server.CompositorState.Toplevels
+                        if idx >= 0 && idx < toplevels.Length then
+                            let toplevel = toplevels.[idx]
+                            toplevel.X <- x
+                            toplevel.Y <- y
+                            Ok ()
+                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
+
+                    ResizeWindow = fun (id, w, h) ->
+                        let idx = id - 1
+                        let toplevels = server.CompositorState.Toplevels
+                        if idx >= 0 && idx < toplevels.Length then
+                            let toplevel = toplevels.[idx]
+                            toplevel.Width <- w
+                            toplevel.Height <- h
+                            // Send configure to client
+                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                            | Some client ->
+                                let serial = CompositorState.nextSerial server.CompositorState
+                                let mutable off = 0
+                                off <- Compositor.Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id w h [||]
+                                off <- Compositor.Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
+                                client.SendOffset <- off
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                            | None -> ()
+                            Ok ()
+                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
+
+                    CloseWindow = fun id ->
+                        let idx = id - 1
+                        let toplevels = server.CompositorState.Toplevels
+                        if idx >= 0 && idx < toplevels.Length then
+                            let toplevel = toplevels.[idx]
+                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                            | Some client ->
+                                sendToplevelClose client toplevel
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                Ok ()
+                            | None -> Error "No client for window"
+                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
+
+                    FocusWindow = fun id ->
+                        let idx = id - 1
+                        let toplevels = server.CompositorState.Toplevels
+                        if idx >= 0 && idx < toplevels.Length then
+                            let toplevel = toplevels.[idx]
+                            let surface = toplevel.XdgSurface.Surface
+                            server.CompositorState.FocusedSurface <- Some surface
+                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            | Some client ->
+                                sendKeyboardEnter client server.CompositorState surface
+                                if client.SendOffset > 0 then
+                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                            | None -> ()
+                            Ok ()
+                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
+
+                    GetState = fun () ->
+                        {
+                            ScreenWidth = server.ScreenWidth
+                            ScreenHeight = server.ScreenHeight
+                            PointerX = server.PointerX
+                            PointerY = server.PointerY
+                            FocusedWindowId =
+                                match server.CompositorState.FocusedSurface with
+                                | Some s ->
+                                    server.CompositorState.Toplevels
+                                    |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = s.Id)
+                                    |> Option.map (fun tl -> int tl.Id)
+                                | None -> None
+                            WindowCount = server.CompositorState.Toplevels.Length
+                            ClientCount = server.Clients.Length
+                        }
+
+                    GetWindows = fun () ->
+                        server.CompositorState.Toplevels
+                        |> List.mapi (fun idx tl ->
+                            let focused =
+                                match server.CompositorState.FocusedSurface with
+                                | Some s -> tl.XdgSurface.Surface.Id = s.Id
+                                | None -> false
+                            {
+                                Composit.TestControl.WindowInfo.Id = idx + 1  // 1-indexed
+                                Title = tl.Title
+                                AppId = tl.AppId
+                                X = tl.X; Y = tl.Y
+                                Width = tl.Width; Height = tl.Height
+                                Focused = focused
+                            })
+
+                    Quit = fun () -> server.Running <- false
+                }
+                let srv = Composit.TestControl.createServer port handlers
+                srv.Start()
+                Some srv
+            | None -> None
 
         // Set environment
         Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
@@ -1474,6 +1854,9 @@ let main argv =
             printfn "[compositor] Mode: DRM (real display)"
         else
             printfn "[compositor] Mode: Headless"
+        match testControlPort with
+        | Some port -> printfn "[compositor] Test control server on port %d" port
+        | None -> ()
         printfn "[compositor] Press Ctrl+C to exit"
         printfn ""
         printfn "To test, run in another terminal:"
@@ -1563,8 +1946,34 @@ let main argv =
                 server.CompositorState.PendingGrab <- NoGrabRequest
             | NoGrabRequest -> ()
 
+            // Update desktop panel window list
+            if not noPanel then
+                let windowInfos =
+                    server.CompositorState.Toplevels
+                    |> List.mapi (fun idx tl ->
+                        let focused =
+                            match server.CompositorState.FocusedSurface with
+                            | Some s -> tl.XdgSurface.Surface.Id = s.Id
+                            | None -> false
+                        { Composit.Ui.Menu.WindowInfo.Id = idx + 1  // 1-indexed
+                          Title = if tl.Title = "" then tl.AppId else tl.Title
+                          AppId = tl.AppId
+                          Focused = focused } : Composit.Ui.Menu.WindowInfo)
+                Composit.Ui.Apps.DesktopPanel.updateWindows windowInfos
+
             // Render frame
             renderFrame server
+
+            // Process screencopy frames after rendering (copies framebuffer to client buffers)
+            match server.HeadlessFramebuffer with
+            | Some fb ->
+                processScreencopyFrames server.Clients server.CompositorState fb server.ScreenWidth server.ScreenHeight
+                // Send screencopy responses to clients
+                for (client, _, _) in server.Clients do
+                    if client.SendOffset > 0 then
+                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                        client.SendOffset <- 0
+            | None -> ()
 
             // Save screenshot if requested
             if not screenshotSaved then
@@ -1586,6 +1995,11 @@ let main argv =
 
         // Cleanup
         printfn "[cleanup] Shutting down..."
+
+        // Stop test control server
+        match testControlServer with
+        | Some srv -> (srv :> IDisposable).Dispose()
+        | None -> ()
 
         match server.LibinputCtx with
         | Some ctx -> (ctx :> IDisposable).Dispose()

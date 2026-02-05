@@ -75,6 +75,8 @@ type AppWindowManager() =
         tickCounter <- tickCounter + 1
         // Update clock every frame
         Clock.tick()
+        // Update desktop panel clock
+        DesktopPanel.tickClock()
         // Update system monitor every 60 frames (~1 second at 60fps)
         if tickCounter % 60 = 0 then
             SystemMonitor.tick()
