@@ -341,17 +341,110 @@ let generateEncoder (iface: Interface) (sb: StringBuilder) =
                 sb.AppendLine("    off") |> ignore
             sb.AppendLine() |> ignore
 
-let generateProtocolCode (protocols: Protocol list) : string =
-    let sb = StringBuilder()
+let generateRequestEncoder (iface: Interface) (sb: StringBuilder) =
+    if iface.Requests.IsEmpty then ()
+    else
+        for req in iface.Requests do
+            let fnName = sprintf "encode%s%s" (toPascalCase iface.Name) (toPascalCase req.Name)
+            let paramList =
+                ["(buf: Span<byte>)"; sprintf "%sId" (toCamelCase iface.Name)]
+                @ (req.Args |> List.collect (fun a ->
+                    match a.Type with
+                    | NewId None ->
+                        // Untyped new_id (wl_registry.bind): wire format is string + uint32 version + uint32 id
+                        let baseName = escapeKeyword (toCamelCase a.Name)
+                        [baseName + "InterfaceName"; baseName + "InterfaceVersion"; baseName]
+                    | _ -> [escapeKeyword (toCamelCase a.Name)]))
+            sb.AppendLine(sprintf "let %s %s =" fnName (String.concat " " paramList)) |> ignore
 
-    // Header
-    sb.AppendLine("/// Auto-generated Wayland Protocol Types") |> ignore
-    sb.AppendLine("/// Generated from wayland.xml and xdg-shell.xml") |> ignore
-    sb.AppendLine("/// DO NOT EDIT - regenerate with: dotnet fsi tools/GenerateProtocol.fsx") |> ignore
-    sb.AppendLine("module Composit.WlProtocol") |> ignore
-    sb.AppendLine() |> ignore
-    sb.AppendLine("open System") |> ignore
-    sb.AppendLine() |> ignore
+            let fixedArgSize = req.Args |> List.sumBy (fun a ->
+                match a.Type with
+                | Int | Uint | Fixed | Object _ | NewId (Some _) -> 4
+                | Fd -> 0
+                | String | Array | NewId None -> 0
+                | _ -> 4)
+
+            let hasVariableSize = req.Args |> List.exists (fun a ->
+                match a.Type with String | Array -> true | NewId None -> true | _ -> false)
+
+            if not hasVariableSize && req.Args.IsEmpty then
+                let size = 8
+                sb.AppendLine(sprintf "    writeHeader buf { ObjectId = %sId; Size = %dus; Opcode = %dus }" (toCamelCase iface.Name) size req.Opcode) |> ignore
+                sb.AppendLine(sprintf "    %d" size) |> ignore
+            elif not hasVariableSize then
+                let size = 8 + fixedArgSize
+                sb.AppendLine(sprintf "    writeHeader buf { ObjectId = %sId; Size = %dus; Opcode = %dus }" (toCamelCase iface.Name) size req.Opcode) |> ignore
+                sb.AppendLine("    let mutable off = 8") |> ignore
+                for arg in req.Args do
+                    let varName = escapeKeyword (toCamelCase arg.Name)
+                    match arg.Type with
+                    | Int | Fixed -> sb.AppendLine(sprintf "    off <- writeInt buf off %s" varName) |> ignore
+                    | Uint | Object _ | NewId (Some _) -> sb.AppendLine(sprintf "    off <- writeUint buf off %s" varName) |> ignore
+                    | Fd -> ()
+                    | _ -> ()
+                sb.AppendLine(sprintf "    %d" size) |> ignore
+            else
+                sb.AppendLine(sprintf "    writeHeader buf { ObjectId = %sId; Size = 0us; Opcode = %dus }" (toCamelCase iface.Name) req.Opcode) |> ignore
+                sb.AppendLine("    let mutable off = 8") |> ignore
+                for arg in req.Args do
+                    let varName = escapeKeyword (toCamelCase arg.Name)
+                    match arg.Type with
+                    | Int | Fixed -> sb.AppendLine(sprintf "    off <- writeInt buf off %s" varName) |> ignore
+                    | Uint | Object _ | NewId (Some _) -> sb.AppendLine(sprintf "    off <- writeUint buf off %s" varName) |> ignore
+                    | String -> sb.AppendLine(sprintf "    off <- writeString buf off %s" varName) |> ignore
+                    | Array -> sb.AppendLine(sprintf "    off <- writeArray buf off %s" varName) |> ignore
+                    | NewId None ->
+                        let baseName = escapeKeyword (toCamelCase arg.Name)
+                        sb.AppendLine(sprintf "    off <- writeString buf off %sInterfaceName" baseName) |> ignore
+                        sb.AppendLine(sprintf "    off <- writeUint buf off %sInterfaceVersion" baseName) |> ignore
+                        sb.AppendLine(sprintf "    off <- writeUint buf off %s" baseName) |> ignore
+                    | Fd -> ()
+                sb.AppendLine(sprintf "    writeHeader buf { ObjectId = %sId; Size = uint16 off; Opcode = %dus }" (toCamelCase iface.Name) req.Opcode) |> ignore
+                sb.AppendLine("    off") |> ignore
+            sb.AppendLine() |> ignore
+
+let generateEventDecoder (iface: Interface) (sb: StringBuilder) =
+    if iface.Events.IsEmpty then ()
+    else
+        let typeName = toPascalCase iface.Name + "Event"
+        let fnName = "decode" + toPascalCase iface.Name + "Event"
+        sb.AppendLine(sprintf "let %s (payload: ReadOnlySpan<byte>) opcode : %s option =" fnName typeName) |> ignore
+        sb.AppendLine("    match opcode with") |> ignore
+        for evt in iface.Events do
+            let caseName = toPascalCase evt.Name
+            let fullCaseName = sprintf "%s.%s" typeName caseName
+            if evt.Args.IsEmpty then
+                sb.AppendLine(sprintf "    | %d -> Some %s" evt.Opcode fullCaseName) |> ignore
+            else
+                sb.AppendLine(sprintf "    | %d -> // %s" evt.Opcode evt.Name) |> ignore
+                let mutable offset = "0"
+                let argBindings = ResizeArray<string>()
+                for arg in evt.Args do
+                    let varName = escapeKeyword (toCamelCase arg.Name)
+                    if arg.Type = Fd then
+                        argBindings.Add(sprintf "        let %s = -1 // fd from ancillary data" varName)
+                    else
+                        let readFn =
+                            match arg.Type with
+                            | Int | Fixed -> "readInt"
+                            | Uint -> "readUint"
+                            | String when arg.AllowNull -> "readNullableString"
+                            | String -> "readString"
+                            | Object _ when arg.AllowNull -> "readNullableObject"
+                            | Object _ -> "readObject"
+                            | NewId _ -> "readNewId"
+                            | Array -> "readArray"
+                            | _ -> "readUint"
+                        argBindings.Add(sprintf "        let %s, off = %s payload %s" varName readFn offset)
+                        offset <- "off"
+                for binding in argBindings do
+                    sb.AppendLine(binding) |> ignore
+                let argNames = evt.Args |> List.map (fun a -> escapeKeyword (toCamelCase a.Name)) |> String.concat ", "
+                sb.AppendLine(sprintf "        Some (%s(%s))" fullCaseName argNames) |> ignore
+        sb.AppendLine("    | _ -> None") |> ignore
+        sb.AppendLine() |> ignore
+
+let writeWireHelpers (sb: StringBuilder) =
     sb.AppendLine("// Wire format helpers (inline to avoid circular dependency)") |> ignore
     sb.AppendLine("module private Wire =") |> ignore
     sb.AppendLine("    open System.Buffers.Binary") |> ignore
@@ -397,6 +490,19 @@ let generateProtocolCode (protocols: Protocol list) : string =
     sb.AppendLine() |> ignore
     sb.AppendLine("open Wire") |> ignore
     sb.AppendLine() |> ignore
+
+let generateProtocolCode (protocols: Protocol list) : string =
+    let sb = StringBuilder()
+
+    // Header
+    sb.AppendLine("/// Auto-generated Wayland Protocol Types") |> ignore
+    sb.AppendLine("/// Generated from wayland.xml and xdg-shell.xml") |> ignore
+    sb.AppendLine("/// DO NOT EDIT - regenerate with: dotnet fsi tools/GenerateProtocol.fsx") |> ignore
+    sb.AppendLine("module Composit.WlProtocol") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("open System") |> ignore
+    sb.AppendLine() |> ignore
+    writeWireHelpers sb
 
     // Generate types for all interfaces
     sb.AppendLine("// ============================================================================") |> ignore
@@ -447,6 +553,62 @@ let generateProtocolCode (protocols: Protocol list) : string =
 
     sb.ToString()
 
+let generateClientProtocolCode (protocols: Protocol list) : string =
+    let sb = StringBuilder()
+
+    // Header
+    sb.AppendLine("/// Auto-generated Wayland Client Protocol Encoders/Decoders") |> ignore
+    sb.AppendLine("/// Generated from wayland.xml and xdg-shell.xml") |> ignore
+    sb.AppendLine("/// DO NOT EDIT - regenerate with: dotnet fsi tools/GenerateProtocol.fsx") |> ignore
+    sb.AppendLine("module Client.WlProtocol") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("open System") |> ignore
+    sb.AppendLine() |> ignore
+    writeWireHelpers sb
+
+    // Enum types (useful for type-safe comparisons)
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine("// Enum Types") |> ignore
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine() |> ignore
+
+    for protocol in protocols do
+        for iface in protocol.Interfaces do
+            for enum in iface.Enums do
+                generateEnumType iface enum sb
+
+    // Event DU types (needed by event decoders)
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine("// Event Types (Server -> Client)") |> ignore
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine() |> ignore
+
+    for protocol in protocols do
+        for iface in protocol.Interfaces do
+            generateEventDU iface sb
+
+    // Request encoders (client -> server)
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine("// Request Encoders (Client -> Server)") |> ignore
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine() |> ignore
+
+    for protocol in protocols do
+        for iface in protocol.Interfaces do
+            generateRequestEncoder iface sb
+
+    // Event decoders (server -> client)
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine("// Event Decoders (Server -> Client)") |> ignore
+    sb.AppendLine("// ============================================================================") |> ignore
+    sb.AppendLine() |> ignore
+
+    for protocol in protocols do
+        for iface in protocol.Interfaces do
+            generateEventDecoder iface sb
+
+    sb.ToString()
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -480,6 +642,11 @@ for p in protocols do
 let code = generateProtocolCode protocols
 File.WriteAllText(outputPath, code)
 
+let clientOutputPath = Path.Combine(scriptDir, "..", "client", "Protocol.Client.Generated.fs")
+let clientCode = generateClientProtocolCode protocols
+File.WriteAllText(clientOutputPath, clientCode)
+
 printfn ""
 printfn "Generated: %s" outputPath
+printfn "Generated: %s" clientOutputPath
 printfn "Done!"
