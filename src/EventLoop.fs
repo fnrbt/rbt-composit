@@ -363,13 +363,18 @@ type IoUringEventLoop(queueDepth: uint32) =
         let freq = System.Diagnostics.Stopwatch.Frequency
         let nowNs = System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000L / freq
         let toRemove = ResizeArray<uint64>()
-        for kvp in sources do
-            match kvp.Value.Kind with
-            | TimerSource(callback, intervalNs, nextFireNs) when kvp.Value.Enabled && nextFireNs <= nowNs ->
+        // Snapshot timer sources before iterating — callbacks may add new sources
+        let timers =
+            sources.Values
+            |> Seq.filter (fun s -> s.Enabled && match s.Kind with TimerSource _ -> true | _ -> false)
+            |> Seq.toArray
+        for source in timers do
+            match source.Kind with
+            | TimerSource(callback, intervalNs, nextFireNs) when nextFireNs <= nowNs ->
                 if callback() then
-                    kvp.Value.Kind <- TimerSource(callback, intervalNs, nowNs + intervalNs)
+                    source.Kind <- TimerSource(callback, intervalNs, nowNs + intervalNs)
                 else
-                    toRemove.Add(kvp.Key)
+                    toRemove.Add(source.Id)
             | _ -> ()
         for id in toRemove do sources.Remove(id) |> ignore
 
