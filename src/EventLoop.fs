@@ -26,8 +26,6 @@ module IoUringOp =
     let Nop = 0uy
     let PollAdd = 6uy
     let PollRemove = 7uy
-    let Timeout = 11uy
-    let TimeoutRemove = 12uy
     let RecvMsg = 5uy
     let SendMsg = 9uy
     let Read = 22uy
@@ -100,6 +98,13 @@ type IoUringParams =
     val mutable SqOff: IoUringSqringOffsets
     val mutable CqOff: IoUringCqringOffsets
 
+/// pollfd for blocking on io_uring ring fd with timeout
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type Pollfd =
+    val mutable Fd: int32
+    val mutable Events: int16
+    val mutable Revents: int16
+
 /// Native interop
 module private Native =
     let SYS_IO_URING_SETUP = 425n
@@ -110,6 +115,9 @@ module private Native =
 
     [<DllImport("libc", SetLastError = true, EntryPoint = "syscall")>]
     extern nativeint syscall_enter(nativeint number, int fd, uint32 toSubmit, uint32 minComplete, uint32 flags, nativeint sigset)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int poll(Pollfd& fds, unativeint nfds, int timeout)
 
     [<DllImport("libc", SetLastError = true)>]
     extern nativeint mmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
@@ -236,12 +244,6 @@ type IoUringRing private (ringFd: int, sqPtr: nativeint, cqPtr: nativeint, sqesP
     interface IDisposable with
         member this.Dispose() = this.Dispose()
 
-/// Kernel timespec for io_uring TIMEOUT
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type KernelTimespec =
-    val mutable tv_sec: int64
-    val mutable tv_nsec: int64
-
 /// Event callback
 type FdCallback = int * PollFlags * Memory<byte> -> unit
 type TimerCallback = unit -> bool
@@ -263,6 +265,15 @@ type EventSource = {
     mutable Kind: EventSourceKind
 }
 
+/// Monotonic nanoseconds without int64 overflow.
+/// Stopwatch.Frequency is 1e9 on Linux (.NET uses clock_gettime),
+/// so GetTimestamp() already returns nanoseconds — multiplying by 1e9 overflows.
+let private nowNs () =
+    let t = System.Diagnostics.Stopwatch.GetTimestamp()
+    let freq = System.Diagnostics.Stopwatch.Frequency
+    if freq = 1_000_000_000L then t
+    else int64 (float t * (1_000_000_000.0 / float freq))
+
 /// io_uring based event loop
 type IoUringEventLoop(queueDepth: uint32) =
     let ring = IoUringRing.Create(queueDepth)
@@ -271,11 +282,6 @@ type IoUringEventLoop(queueDepth: uint32) =
     let mutable running = false
     let destroySignal = WlSignal<unit>()
     let cqeBuffer = Array.zeroCreate<IoUringCqe> 64
-    // Pre-allocated timespec for IORING_OP_TIMEOUT
-    let timespecArr = Array.zeroCreate<KernelTimespec> 1
-    let timespecPin = GCHandle.Alloc(timespecArr, GCHandleType.Pinned)
-    let timespecPtr = timespecPin.AddrOfPinnedObject()
-    let TimeoutUserData = UInt64.MaxValue
 
     new() = new IoUringEventLoop(256u)
 
@@ -306,9 +312,8 @@ type IoUringEventLoop(queueDepth: uint32) =
         let id = nextId
         nextId <- nextId + 1UL
         let intervalNs = int64 intervalMs * 1_000_000L
-        let freq = System.Diagnostics.Stopwatch.Frequency
-        let nowNs = System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000L / freq
-        let source = { Id = id; Enabled = true; Kind = TimerSource(callback, intervalNs, nowNs + intervalNs) }
+        let now = nowNs()
+        let source = { Id = id; Enabled = true; Kind = TimerSource(callback, intervalNs, now + intervalNs) }
         sources.[id] <- source
         source
 
@@ -344,8 +349,7 @@ type IoUringEventLoop(queueDepth: uint32) =
         sources.Remove(source.Id) |> ignore
 
     member private _.GetTimeoutMs() =
-        let freq = System.Diagnostics.Stopwatch.Frequency
-        let nowNs = System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000L / freq
+        let now = nowNs()
         let mutable minMs = 1000
         let hasIdle = sources.Values |> Seq.exists (fun s ->
             s.Enabled && match s.Kind with IdleSource _ -> true | _ -> false)
@@ -354,14 +358,13 @@ type IoUringEventLoop(queueDepth: uint32) =
             for kvp in sources do
                 match kvp.Value.Kind with
                 | TimerSource(_, _, nextFireNs) when kvp.Value.Enabled ->
-                    let diffMs = int ((nextFireNs - nowNs) / 1_000_000L)
+                    let diffMs = int ((nextFireNs - now) / 1_000_000L)
                     if diffMs < minMs then minMs <- max 0 diffMs
                 | _ -> ()
             minMs
 
     member private _.ProcessTimers() =
-        let freq = System.Diagnostics.Stopwatch.Frequency
-        let nowNs = System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000L / freq
+        let now = nowNs()
         let toRemove = ResizeArray<uint64>()
         // Snapshot timer sources before iterating — callbacks may add new sources
         let timers =
@@ -370,9 +373,9 @@ type IoUringEventLoop(queueDepth: uint32) =
             |> Seq.toArray
         for source in timers do
             match source.Kind with
-            | TimerSource(callback, intervalNs, nextFireNs) when nextFireNs <= nowNs ->
+            | TimerSource(callback, intervalNs, nextFireNs) when nextFireNs <= now ->
                 if callback() then
-                    source.Kind <- TimerSource(callback, intervalNs, nowNs + intervalNs)
+                    source.Kind <- TimerSource(callback, intervalNs, now + intervalNs)
                 else
                     toRemove.Add(source.Id)
             | _ -> ()
@@ -389,44 +392,25 @@ type IoUringEventLoop(queueDepth: uint32) =
                 sources.Remove(source.Id) |> ignore
             | _ -> ()
 
-    member private _.SubmitTimeout(timeoutMs: int) =
-        timespecArr.[0].tv_sec <- int64 (timeoutMs / 1000)
-        timespecArr.[0].tv_nsec <- int64 (timeoutMs % 1000) * 1_000_000L
-        match ring.GetSqe() with
-        | ValueSome sqe ->
-            let mutable s = IoUringSqe()  // zero-initialized
-            s.Opcode <- IoUringOp.Timeout
-            s.Fd <- -1
-            s.Addr <- uint64 timespecPtr
-            s.Len <- 1u
-            s.Off <- 1UL  // auto-cancel after 1 other completion
-            s.UserData <- TimeoutUserData
-            NativePtr.write sqe s
-            ring.SubmitSqe()
-        | ValueNone -> failwith "SQ full"
-
     member private this.ProcessCqes(count: int) =
         let mutable processed = 0
         for i in 0 .. count - 1 do
             let cqe = cqeBuffer.[i]
-            if cqe.UserData = TimeoutUserData then
-                () // skip timeout sentinel
-            else
-                match sources.TryGetValue(cqe.UserData) with
-                | true, source when source.Enabled ->
-                    match source.Kind with
-                    | FdPollSource(fd, events, callback) ->
-                        let flagValue = if cqe.Res < 0 then 0u else uint32 cqe.Res
-                        let flags : PollFlags = LanguagePrimitives.EnumOfValue flagValue
-                        callback(fd, flags, Memory.Empty)
-                        if source.Enabled then
-                            this.SubmitPoll(fd, events, source.Id)
-                    | IoOpSource(callback) ->
-                        callback(cqe.Res)
-                        sources.Remove(source.Id) |> ignore  // one-shot
-                    | _ -> ()
-                    processed <- processed + 1
+            match sources.TryGetValue(cqe.UserData) with
+            | true, source when source.Enabled ->
+                match source.Kind with
+                | FdPollSource(fd, events, callback) ->
+                    let flagValue = if cqe.Res < 0 then 0u else uint32 cqe.Res
+                    let flags : PollFlags = LanguagePrimitives.EnumOfValue flagValue
+                    callback(fd, flags, Memory.Empty)
+                    if source.Enabled then
+                        this.SubmitPoll(fd, events, source.Id)
+                | IoOpSource(callback) ->
+                    callback(cqe.Res)
+                    sources.Remove(source.Id) |> ignore  // one-shot
                 | _ -> ()
+                processed <- processed + 1
+            | _ -> ()
         processed
 
     member this.Dispatch(timeoutMs: int) =
@@ -445,9 +429,13 @@ type IoUringEventLoop(queueDepth: uint32) =
         if count > 0 then
             this.ProcessCqes(count)
         elif actualTimeout > 0 then
-            // No completions ready — block via io_uring timeout
-            this.SubmitTimeout(actualTimeout)
-            ring.Submit(1u) |> ignore  // io_uring_enter with GETEVENTS, blocks
+            // poll() on ring fd for timeout — io_uring_enter with IORING_ENTER_EXT_ARG
+            // blocked forever on kernel 6.17 (suspected P/Invoke struct marshaling issue
+            // with IoUringGeteventsArg.Ts pointer field). poll() is equivalent cost.
+            let mutable pfd = Pollfd()
+            pfd.Fd <- ring.RingFd
+            pfd.Events <- 1s  // POLLIN
+            Native.poll(&pfd, 1un, actualTimeout) |> ignore
             let count2 = ring.GetCqes(span)
             if count2 > 0 then
                 this.ProcessCqes(count2) |> ignore
@@ -465,7 +453,6 @@ type IoUringEventLoop(queueDepth: uint32) =
         destroySignal.Emit(())
         ring.Dispose()
         sources.Clear()
-        if timespecPin.IsAllocated then timespecPin.Free()
 
     interface IDisposable with
         member this.Dispose() = this.Destroy()
