@@ -4260,7 +4260,7 @@ let sendPointerEnter (client: Client) (state: CompositorState) (surface: WlSurfa
         // Convert to fixed point 24.8
         let fx = x <<< 8
         let fy = y <<< 8
-        client.SendOffset <- Seat.PointerEvents.enter client.SendBuffer 0 ptr.Id serial surface.Id fx fy
+        client.SendOffset <- Seat.PointerEvents.enter client.SendBuffer client.SendOffset ptr.Id serial surface.Id fx fy
     | None -> ()
 
 /// Send pointer leave event
@@ -4268,7 +4268,7 @@ let sendPointerLeave (client: Client) (state: CompositorState) (surface: WlSurfa
     match findPointerForClient client with
     | Some ptr ->
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Seat.PointerEvents.leave client.SendBuffer 0 ptr.Id serial surface.Id
+        client.SendOffset <- Seat.PointerEvents.leave client.SendBuffer client.SendOffset ptr.Id serial surface.Id
     | None -> ()
 
 /// Send pointer motion event
@@ -4278,7 +4278,7 @@ let sendPointerMotion (client: Client) (time: uint32) (x: int) (y: int) =
         // Convert to fixed point 24.8
         let fx = x <<< 8
         let fy = y <<< 8
-        client.SendOffset <- Seat.PointerEvents.motion client.SendBuffer 0 ptr.Id time fx fy
+        client.SendOffset <- Seat.PointerEvents.motion client.SendBuffer client.SendOffset ptr.Id time fx fy
     | None -> ()
 
 /// Send pointer button event
@@ -4287,14 +4287,14 @@ let sendPointerButton (client: Client) (state: CompositorState) (time: uint32) (
     | Some ptr ->
         let serial = CompositorState.nextSerial state
         let btnState = if pressed then 1u else 0u
-        client.SendOffset <- Seat.PointerEvents.button client.SendBuffer 0 ptr.Id serial time button btnState
+        client.SendOffset <- Seat.PointerEvents.button client.SendBuffer client.SendOffset ptr.Id serial time button btnState
     | None -> ()
 
 /// Send pointer frame event (groups pointer events)
 let sendPointerFrame (client: Client) =
     match findPointerForClient client with
     | Some ptr ->
-        client.SendOffset <- Seat.PointerEvents.frame client.SendBuffer 0 ptr.Id
+        client.SendOffset <- Seat.PointerEvents.frame client.SendBuffer client.SendOffset ptr.Id
     | None -> ()
 
 /// Send pointer axis event (scroll)

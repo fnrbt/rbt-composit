@@ -197,6 +197,12 @@ let sendToClient (fd: int) (data: byte[]) (len: int) =
     use pin = fixed data
     Native.write(fd, NativePtr.toNativeInt pin, unativeint len) |> ignore
 
+/// Flush accumulated events in client.SendBuffer and reset offset
+let flushClient (client: Client) =
+    if client.SendOffset > 0 then
+        sendToClient client.Fd client.SendBuffer client.SendOffset
+        client.SendOffset <- 0
+
 /// Send data to client with a file descriptor via SCM_RIGHTS
 let sendToClientWithFd (clientFd: int) (data: byte[]) (len: int) (sendFd: int) =
     use dataPin = fixed data
@@ -948,8 +954,7 @@ let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool
         off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id 0 0 statesArray
         off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
         client.SendOffset <- off
-        if client.SendOffset > 0 then
-            sendToClient client.Fd client.SendBuffer client.SendOffset
+        flushClient client
     | None -> ()
 
 // ============================================================================
@@ -1047,9 +1052,7 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         match findClientForSurface server.CompositorState.Clients oldSurface.Id with
         | Some oldClient ->
             sendKeyboardLeave oldClient server.CompositorState oldSurface
-            if oldClient.SendOffset > 0 then
-                sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
-                oldClient.SendOffset <- 0
+            flushClient oldClient
         | None -> ()
         sendActivatedState server oldTl false
     | _ -> ()
@@ -1062,22 +1065,14 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         match findClientForSurface server.CompositorState.Clients newSurface.Id with
         | Some newClient ->
             sendKeyboardEnter newClient server.CompositorState newSurface
-            if newClient.SendOffset > 0 then
-                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
-                newClient.SendOffset <- 0
+            flushClient newClient
             // Send current modifier state after enter (required by many clients)
             sendKeyboardModifiers newClient server.CompositorState server.ModifiersDepressed 0u 0u 0u
-            if newClient.SendOffset > 0 then
-                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
-                newClient.SendOffset <- 0
+            flushClient newClient
             sendSelectionOffer newClient server.CompositorState
-            if newClient.SendOffset > 0 then
-                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
-                newClient.SendOffset <- 0
+            flushClient newClient
             sendPrimarySelectionOffer newClient server.CompositorState
-            if newClient.SendOffset > 0 then
-                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
-                newClient.SendOffset <- 0
+            flushClient newClient
         | None -> ()
         sendActivatedState server newTl true
     | Some (BuiltinWindow _) ->
@@ -1177,9 +1172,7 @@ let renderFrame (server: Server) =
                 let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                 for (client, _, _) in server.Clients do
                     sendFrameCallbacks client server.CompositorState time
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
-                        client.SendOffset <- 0
+                    flushClient client
             else
                 // Fallback to GBM if dumb buffer not available
                 match output.CurrentBo with
@@ -1194,7 +1187,7 @@ let renderFrame (server: Server) =
                         for (client, _, _) in server.Clients do
                             sendFrameCallbacks client server.CompositorState time
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                                 client.SendOffset <- 0
                     | None -> ()
                 | None -> ()
@@ -1212,9 +1205,7 @@ let renderFrame (server: Server) =
         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
         for (client, _, _) in server.Clients do
             sendFrameCallbacks client server.CompositorState time
-            if client.SendOffset > 0 then
-                sendToClient client.Fd client.SendBuffer client.SendOffset
-                client.SendOffset <- 0
+            flushClient client
 
 
 /// Process messages from a client (callback version for event loop)
@@ -1252,6 +1243,7 @@ let processClientData (server: Server) (client: Client) =
                         sendToClientWithFd client.Fd client.SendBuffer client.SendOffset sendFd
                     else
                         sendToClient client.Fd client.SendBuffer client.SendOffset
+                    client.SendOffset <- 0
 
             off <- off + size
         true
@@ -1286,8 +1278,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     match findClientForSurface server.CompositorState.Clients surface.Id with
                     | Some client ->
                         sendToplevelClose client toplevel
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                         printfn "[keybind] Super+Q: Requesting close for '%s'" toplevel.Title
                         consumedByCompositor <- true
                     | None -> ()
@@ -1315,8 +1306,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 match findClientForSurface server.CompositorState.Clients surface.Id with
                 | Some client ->
                     sendKeyboardKey client server.CompositorState evt.TimeMs evt.Keycode pressed
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    flushClient client
                 | None -> ()
             | None -> ()
 
@@ -1382,8 +1372,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id newW newH statesArray
                 off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
                 client.SendOffset <- off
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
             appWin.X <- origX + int (server.PointerX - startX)
@@ -1403,8 +1392,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 if client.Objects.ContainsKey(relPtr.Id) then
                     let off = Events.relativePointerRelativeMotion client.SendBuffer 0 relPtr.Id timestampHi timestampLo dxFixed dyFixed dxFixed dyFixed
                     client.SendOffset <- off
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    flushClient client
 
         // If locked, don't send regular motion events
         if isLocked then ()
@@ -1454,8 +1442,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     | Some oldClient ->
                         sendPointerLeave oldClient server.CompositorState oldSurface
                         sendPointerFrame oldClient
-                        if oldClient.SendOffset > 0 then
-                            sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                        flushClient oldClient
                     | None -> ()
                 | None -> ()
 
@@ -1466,8 +1453,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     | Some newClient ->
                         sendPointerEnter newClient server.CompositorState newSurface relX relY
                         sendPointerFrame newClient
-                        if newClient.SendOffset > 0 then
-                            sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                        flushClient newClient
                     | None -> ()
                 | None -> ()
 
@@ -1481,8 +1467,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | Some client ->
                     sendPointerMotion client evt.TimeMs relX relY
                     sendPointerFrame client
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    flushClient client
                 | None -> ()
             | None -> ()
 
@@ -1528,8 +1513,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
                 sendPointerFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | None ->
 
@@ -1539,9 +1523,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface.Id with
                 | Some client ->
                     client.SendOffset <- Events.xdgPopupDone client.SendBuffer 0 popup.Id
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
-                        client.SendOffset <- 0
+                    flushClient client
                 | None -> ()
 
         // Hit test unified scene stack
@@ -1561,8 +1543,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
                 sendPointerFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
 
         | SceneBuiltinClientHit appWin ->
@@ -1597,7 +1578,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                         | Some client ->
                             sendToplevelClose client toplevel
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                         | None -> ()
                     | BuiltinWindow _ -> ()
 
@@ -1620,7 +1601,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                             off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
                             client.SendOffset <- off
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                         | None -> ()
                     | BuiltinWindow _ -> ()
 
@@ -1684,8 +1665,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | None -> ()
 
                 sendPointerFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | None -> ()
 
@@ -1705,8 +1685,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | Some client ->
                 sendTouchDown client server.CompositorState surface evt.TimeMs evt.Slot relX relY
                 sendTouchFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | _ -> ()
 
@@ -1720,8 +1699,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | Some client ->
                 sendTouchUp client server.CompositorState evt.TimeMs evt.Slot
                 sendTouchFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | None -> ()
 
@@ -1739,8 +1717,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | Some client ->
                 sendTouchMotion client evt.TimeMs evt.Slot relX relY
                 sendTouchFrame client
-                if client.SendOffset > 0 then
-                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                flushClient client
             | None -> ()
         | _ -> ()
 
@@ -1753,8 +1730,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         // Send cancel to all clients with touch objects
         for (client, _, _) in server.Clients do
             sendTouchCancel client
-            if client.SendOffset > 0 then
-                sendToClient client.Fd client.SendBuffer client.SendOffset
+            flushClient client
 
 /// Process WebSocket input messages (remote desktop)
 let processWsInput (server: Server) =
@@ -1804,8 +1780,7 @@ let processWsInput (server: Server) =
                         off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id newW newH statesArray
                         off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
                         client.SendOffset <- off
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                     | None -> ()
                 | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
                     appWin.X <- origX + int (server.PointerX - startX)
@@ -1853,8 +1828,7 @@ let processWsInput (server: Server) =
                         | Some oldClient ->
                             sendPointerLeave oldClient server.CompositorState oldSurface
                             sendPointerFrame oldClient
-                            if oldClient.SendOffset > 0 then
-                                sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                            flushClient oldClient
                         | None -> ()
                     | None -> ()
 
@@ -1865,8 +1839,7 @@ let processWsInput (server: Server) =
                         | Some newClient ->
                             sendPointerEnter newClient server.CompositorState newSurface relX relY
                             sendPointerFrame newClient
-                            if newClient.SendOffset > 0 then
-                                sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                            flushClient newClient
                         | None -> ()
                     | None -> ()
 
@@ -1879,8 +1852,7 @@ let processWsInput (server: Server) =
                     | Some client ->
                         sendPointerMotion client time relX relY
                         sendPointerFrame client
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                     | None -> ()
                 | None -> ()
 
@@ -1918,8 +1890,7 @@ let processWsInput (server: Server) =
                     | Some client ->
                         sendPointerButton client server.CompositorState time evdevButton pressed
                         sendPointerFrame client
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                     | None -> ()
                 | None ->
 
@@ -1930,7 +1901,7 @@ let processWsInput (server: Server) =
                         | Some client ->
                             client.SendOffset <- Events.xdgPopupDone client.SendBuffer 0 popup.Id
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                                 client.SendOffset <- 0
                         | None -> ()
 
@@ -2003,7 +1974,7 @@ let processWsInput (server: Server) =
                             sendPointerButton client server.CompositorState time evdevButton pressed
                             sendPointerFrame client
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                         | None -> ()
 
                     | SceneBuiltinClientHit appWin ->
@@ -2037,7 +2008,7 @@ let processWsInput (server: Server) =
                                     | Some client ->
                                         sendToplevelClose client toplevel
                                         if client.SendOffset > 0 then
-                                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                                            flushClient client
                                     | None -> ()
                                 | BuiltinWindow _ -> ()
                             | WindowDecorations.TitleBar ->
@@ -2088,7 +2059,7 @@ let processWsInput (server: Server) =
                             | Some client ->
                                 sendToplevelClose client toplevel
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 consumed <- true
                             | None -> ()
                         | None -> ()
@@ -2107,12 +2078,12 @@ let processWsInput (server: Server) =
                         | Some client ->
                             sendKeyboardKey client server.CompositorState time scancode true
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                             // Send modifiers after key if modifier state changed
                             if modsBefore <> server.ModifiersDepressed then
                                 sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                         | None -> ()
                     | None -> ()
 
@@ -2139,13 +2110,12 @@ let processWsInput (server: Server) =
                     match findClientForSurface server.CompositorState.Clients surface.Id with
                     | Some client ->
                         sendKeyboardKey client server.CompositorState time scancode false
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                         // Send modifiers after key if modifier state changed
                         if modsBefore <> server.ModifiersDepressed then
                             sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                     | None -> ()
                 | None -> ()
 
@@ -2163,8 +2133,7 @@ let processWsInput (server: Server) =
                             let fixedValue = dx * 256 * 15
                             sendPointerAxis client time 1u fixedValue
                         sendPointerFrame client
-                        if client.SendOffset > 0 then
-                            sendToClient client.Fd client.SendBuffer client.SendOffset
+                        flushClient client
                     | None -> ()
                 | None -> ()
 
@@ -2481,8 +2450,7 @@ let main argv =
                 match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
                 | Some client ->
                     sendToplevelClose client toplevel
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
+                    flushClient client
                 | None -> ()
             | _ -> ()
 
@@ -2568,16 +2536,16 @@ let main argv =
                                 // pointer enter + motion + button down + up + frame
                                 sendPointerEnter client server.CompositorState surface relX relY
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 sendPointerButton client server.CompositorState time 0x110u true  // BTN_LEFT
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 sendPointerButton client server.CompositorState time 0x110u false
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 sendPointerFrame client
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 Ok ()
                             | None -> Error "No client for surface"
                         | _ -> Ok ()  // Click on empty area, no error
@@ -2631,8 +2599,7 @@ let main argv =
                                 | Some oldClient ->
                                     sendPointerLeave oldClient server.CompositorState oldSurface
                                     sendPointerFrame oldClient
-                                    if oldClient.SendOffset > 0 then
-                                        sendToClient oldClient.Fd oldClient.SendBuffer oldClient.SendOffset
+                                    flushClient oldClient
                                 | None -> ()
                             | None -> ()
                             match surfaceUnderCursor with
@@ -2641,8 +2608,7 @@ let main argv =
                                 | Some newClient ->
                                     sendPointerEnter newClient server.CompositorState newSurface relX relY
                                     sendPointerFrame newClient
-                                    if newClient.SendOffset > 0 then
-                                        sendToClient newClient.Fd newClient.SendBuffer newClient.SendOffset
+                                    flushClient newClient
                                 | None -> ()
                             | None -> ()
                             server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
@@ -2655,7 +2621,7 @@ let main argv =
                                 sendPointerMotion client time relX relY
                                 sendPointerFrame client
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                             | None -> ()
                         | None -> ()
                         Ok ()
@@ -2668,7 +2634,7 @@ let main argv =
                             | Some client ->
                                 sendKeyboardKey client server.CompositorState time keycode true
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 Ok ()
                             | None -> Error "No client for focused surface"
                         | None -> Error "No focused surface"
@@ -2681,7 +2647,7 @@ let main argv =
                             | Some client ->
                                 sendKeyboardKey client server.CompositorState time keycode false
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 Ok ()
                             | None -> Error "No client for focused surface"
                         | None -> Error "No focused surface"
@@ -2728,7 +2694,7 @@ let main argv =
                                 off <- Compositor.Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
                                 client.SendOffset <- off
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                             | None -> ()
                             Ok ()
                         else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
@@ -2742,7 +2708,7 @@ let main argv =
                             | Some client ->
                                 sendToplevelClose client toplevel
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                                 Ok ()
                             | None -> Error "No client for window"
                         else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
@@ -2758,7 +2724,7 @@ let main argv =
                             | Some client ->
                                 sendKeyboardEnter client server.CompositorState surface
                                 if client.SendOffset > 0 then
-                                    sendToClient client.Fd client.SendBuffer client.SendOffset
+                                    flushClient client
                             | None -> ()
                             Ok ()
                         else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
@@ -2884,10 +2850,10 @@ let main argv =
                         | Some client ->
                             sendKeyboardKey client server.CompositorState time keycode true
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                             sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
                             if client.SendOffset > 0 then
-                                sendToClient client.Fd client.SendBuffer client.SendOffset
+                                flushClient client
                         | None -> ()
                     | None -> ()
 
@@ -2950,9 +2916,7 @@ let main argv =
                 processScreencopyFrames server.Clients server.CompositorState fb server.ScreenWidth server.ScreenHeight
                 // Send screencopy responses to clients
                 for (client, _, _) in server.Clients do
-                    if client.SendOffset > 0 then
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
-                        client.SendOffset <- 0
+                    flushClient client
             | None -> ()
 
             // Encode and stream video frame
