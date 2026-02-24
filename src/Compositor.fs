@@ -133,15 +133,17 @@ type WlBuffer = {
     Height: int
     Stride: int
     Format: uint32
-    /// Buffer data - either SHM memory or DMA-BUF
-    Data: BufferData option
-    /// Legacy: raw pointer for backward compatibility during transition
-    RawData: nativeint
+    /// Buffer data - either SHM memory or DMA-BUF (mutable: invalidated when pool is destroyed)
+    mutable Data: BufferData option
+    /// Legacy: raw pointer for backward compatibility during transition (mutable: cleared on pool destroy)
+    mutable RawData: nativeint
     mutable Busy: bool
     /// Pool this buffer was created from (for resize tracking)
     PoolId: uint32 option
     /// Offset within the pool
     PoolOffset: int
+    /// Cached Framebuffer wrapping the buffer data (avoids creating new MemoryManager per frame)
+    mutable CachedFramebuffer: Renderer.Types.Framebuffer option
 }
 
 type WlShmPool = {
@@ -1708,37 +1710,17 @@ module Handlers =
                     client.Objects <- client.Objects.Add(objectId, ShmPool newPool)
                     state.ShmPools <- state.ShmPools.Add(objectId, newPool)
 
-                    // Update all existing buffers from this pool with new memory mappings
-                    // Build map of bufferId -> updated buffer for surface fixup
-                    let mutable updatedBuffers = Map.empty<uint32, WlBuffer>
+                    // Update all existing buffers from this pool with new memory mappings (in-place)
                     for kvp in client.Objects do
                         match kvp.Value with
                         | Buffer buf when buf.PoolId = Some objectId ->
                             let bufferSize = buf.Stride * buf.Height
                             if buf.PoolOffset >= 0 && buf.PoolOffset + bufferSize <= newSize then
                                 let newMemory = newPool.Memory.Slice(buf.PoolOffset, bufferSize)
-                                let updatedBuf = {
-                                    buf with
-                                        Data = Some (ShmData(newMemory, buf.Stride))
-                                        RawData = newPtr + nativeint buf.PoolOffset
-                                }
-                                client.Objects <- client.Objects.Add(kvp.Key, Buffer updatedBuf)
-                                state.Buffers <- state.Buffers.Add(kvp.Key, updatedBuf)
-                                updatedBuffers <- updatedBuffers.Add(buf.Id, updatedBuf)
-                        | _ -> ()
-
-                    // Also update buffer references in surfaces
-                    if not updatedBuffers.IsEmpty then
-                        for surface in state.Surfaces do
-                            match surface.Current.Buffer with
-                            | Some buf when updatedBuffers.ContainsKey(buf.Id) ->
-                                surface.Current.Buffer <- Some updatedBuffers.[buf.Id]
+                                buf.Data <- Some (ShmData(newMemory, buf.Stride))
+                                buf.RawData <- newPtr + nativeint buf.PoolOffset
+                                buf.CachedFramebuffer <- None
                             | _ -> ()
-                            match surface.Pending.Buffer with
-                            | Some buf when updatedBuffers.ContainsKey(buf.Id) ->
-                                surface.Pending.Buffer <- Some updatedBuffers.[buf.Id]
-                            | _ -> ()
-                        printfn "[proto] Updated %d existing buffers after pool resize" updatedBuffers.Count
                 | None ->
                     printfn "[proto] Failed to resize SHM pool %d" objectId
         | _ ->
@@ -1775,6 +1757,7 @@ module Handlers =
                     Busy = false
                     PoolId = Some objectId
                     PoolOffset = bufOffset
+                    CachedFramebuffer = None
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -1847,6 +1830,17 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
+            // Release the previous buffer if it's being replaced by a different one.
+            // The compositor has already rendered the previous frame, so the old buffer is no longer needed.
+            match surface.Current.Buffer, surface.Pending.Buffer with
+            | Some oldBuf, Some newBuf when oldBuf.Busy && oldBuf.Id <> newBuf.Id ->
+                client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
+                oldBuf.Busy <- false
+            | Some oldBuf, None when oldBuf.Busy ->
+                client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
+                oldBuf.Busy <- false
+            | _ -> ()
+
             // Apply pending state to current
             // Accumulate frame callbacks (don't replace - unfired callbacks from previous commits must be preserved)
             let accumulatedCallbacks = surface.Current.FrameCallbacks @ surface.Pending.FrameCallbacks
@@ -1867,7 +1861,8 @@ module Handlers =
 
             // Mark buffer as busy (compositor is using it)
             match surface.Current.Buffer with
-            | Some buffer -> buffer.Busy <- true
+            | Some buffer ->
+                buffer.Busy <- true
             | None -> ()
 
             // Mark as mapped if we have a buffer and role
@@ -2488,6 +2483,7 @@ module Handlers =
                     Busy = false
                     PoolId = None
                     PoolOffset = 0
+                    CachedFramebuffer = None
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -2533,6 +2529,7 @@ module Handlers =
                     Busy = false
                     PoolId = None
                     PoolOffset = 0
+                    CachedFramebuffer = None
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -3609,21 +3606,46 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
                     printfn "[proto] wl_shm.create_pool missing fd (queue empty)"
             | _ -> printfn "[proto] Unknown wl_shm opcode %d" opcode
 
-        | ShmPool _ ->
+        | ShmPool pool ->
             match opcode with
             | 0us -> Handlers.shmPoolCreateBuffer client state objectId payload payloadOff
-            | 1us -> ()  // destroy
+            | 1us ->
+                // wl_shm_pool.destroy - invalidate all buffers from this pool before unmapping
+                for kvp in client.Objects do
+                    match kvp.Value with
+                    | Buffer buf when buf.PoolId = Some objectId ->
+                        buf.Data <- None
+                        buf.RawData <- 0n
+                        buf.CachedFramebuffer <- None
+                    | _ -> ()
+                Shm.unmapPool pool.RawData pool.Size
+                (pool.Manager :> System.IDisposable).Dispose()
+                Native.close(pool.Fd) |> ignore
+                client.Objects <- client.Objects.Remove(objectId)
+                state.ShmPools <- state.ShmPools.Remove(objectId)
             | 2us -> Handlers.shmPoolResize client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wl_shm_pool opcode %d" opcode
 
-        | Buffer _ ->
+        | Buffer buffer ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                // Invalidate buffer data in-place so surfaces holding stale references
+                // won't access memory after the pool is destroyed/unmapped
+                buffer.Data <- None
+                buffer.RawData <- 0n
+                buffer.CachedFramebuffer <- None
+                client.Objects <- client.Objects.Remove(objectId)
+                state.Buffers <- state.Buffers.Remove(objectId)
             | _ -> printfn "[proto] Unknown wl_buffer opcode %d" opcode
 
-        | Surface _ ->
+        | Surface surface ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                // Unmap surface so it won't be rendered with stale/invalid buffers
+                surface.Mapped <- false
+                surface.Current <- { surface.Current with Buffer = None }
+                client.Objects <- client.Objects.Remove(objectId)
+                state.Surfaces <- state.Surfaces |> List.filter (fun s -> not (Object.ReferenceEquals(s, surface)))
             | 1us -> Handlers.surfaceAttach client state objectId payload payloadOff
             | 2us -> Handlers.surfaceDamage client state objectId payload payloadOff
             | 3us -> Handlers.surfaceFrame client state objectId payload payloadOff
@@ -4061,24 +4083,28 @@ let createClient fd =
         ReceivedFds = System.Collections.Generic.Queue<int>()
     }
 
-/// Send frame callbacks and buffer releases for all mapped surfaces
+/// Send frame callbacks and buffer releases for surfaces owned by this client.
+/// Processes all surfaces (mapped or not) since unmapped surfaces can still hold busy buffers.
 let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) =
     let mutable offset = 0
     for surface in state.Surfaces do
-        if surface.Mapped then
-            // Send frame callbacks
-            for cb in surface.Current.FrameCallbacks do
-                offset <- Events.callbackDone client.SendBuffer offset cb.Id time
-                // Remove callback object
-                client.Objects <- client.Objects.Remove(cb.Id)
-            surface.Current.FrameCallbacks <- []
+        // Only process surfaces owned by this client (use reference equality
+        // since object IDs are client-scoped and can collide across clients)
+        match client.Objects.TryFind(surface.Id) with
+        | Some (Surface s) when obj.ReferenceEquals(s, surface) ->
+            if surface.Mapped then
+                for cb in surface.Current.FrameCallbacks do
+                    offset <- Events.callbackDone client.SendBuffer offset cb.Id time
+                    client.Objects <- client.Objects.Remove(cb.Id)
+                surface.Current.FrameCallbacks <- []
 
-            // Send buffer release if we have a buffer attached
+            // Release buffer (mapped or not — cursor surfaces etc. need releases too)
             match surface.Current.Buffer with
             | Some buffer when buffer.Busy ->
                 offset <- Events.bufferRelease client.SendBuffer offset buffer.Id
                 buffer.Busy <- false
             | _ -> ()
+        | _ -> ()
     client.SendOffset <- offset
 
 // ============================================================================
