@@ -134,6 +134,9 @@ type Server = {
     mutable LauncherWindow: AppWindow option
     /// Currently focused window (scene-level focus)
     mutable FocusedWindow: SceneWindow option
+    /// Auto-placement offset for new windows
+    mutable NextPlacementX: int
+    mutable NextPlacementY: int
     /// Video encoder (for streaming) — GPU (NVENC) or CPU (FFmpeg) backend
     mutable Encoder: EncoderBackend option
     /// WebSocket server (for remote desktop)
@@ -1101,6 +1104,17 @@ let syncSceneStack (server: Server) =
         server.SceneStack |> List.choose (function WaylandWindow tl -> Some tl.Id | _ -> None) |> Set.ofList
     for tl in server.CompositorState.Toplevels do
         if tl.XdgSurface.Surface.Mapped && not (existingTlIds.Contains tl.Id) then
+            // Auto-place new windows if still at default position (0,0)
+            if tl.X = 0 && tl.Y = 0 then
+                tl.X <- server.NextPlacementX
+                tl.Y <- server.NextPlacementY
+                server.NextPlacementX <- server.NextPlacementX + 30
+                server.NextPlacementY <- server.NextPlacementY + 30
+                // Wrap around if we get too far
+                if server.NextPlacementX > server.ScreenWidth - 200 then
+                    server.NextPlacementX <- 100
+                if server.NextPlacementY > server.ScreenHeight - 200 then
+                    server.NextPlacementY <- 100
             server.SceneStack <- WaylandWindow tl :: server.SceneStack
 
     // Remove unmapped/gone toplevels from SceneStack
@@ -2375,6 +2389,8 @@ let main argv =
             PanelWindow = None
             LauncherWindow = None
             FocusedWindow = None
+            NextPlacementX = 100
+            NextPlacementY = 100
             Encoder = None
             WsServer = None
         }
