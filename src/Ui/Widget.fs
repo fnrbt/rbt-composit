@@ -2,7 +2,7 @@
 /// Flexbox-style layout with minimal widget set
 module Composit.Ui.Widget
 
-open SkiaSharp
+open Renderer
 
 // =============================================================================
 // Basic Types
@@ -34,20 +34,32 @@ type CrossAlign = CStart | CCenter | CEnd | CStretch
 // =============================================================================
 
 module Colors =
-    let transparent = SKColor(0uy, 0uy, 0uy, 0uy)
-    let white = SKColors.White
-    let black = SKColors.Black
-    let gray = SKColor(128uy, 128uy, 128uy)
-    let darkGray = SKColor(50uy, 50uy, 55uy)
-    let surface = SKColor(30uy, 30uy, 40uy)
-    let surfaceLight = SKColor(45uy, 45uy, 55uy)
-    let primary = SKColor(66uy, 133uy, 244uy)
-    let primaryHover = SKColor(100uy, 160uy, 255uy)
-    let text = SKColor(230uy, 230uy, 230uy)
-    let textDim = SKColor(160uy, 160uy, 160uy)
-    let success = SKColor(52uy, 168uy, 83uy)
-    let warning = SKColor(251uy, 188uy, 5uy)
-    let error = SKColor(234uy, 67uy, 53uy)
+    let transparent = Color.rgba 0uy 0uy 0uy 0uy
+    let white = Color.white
+    let black = Color.black
+    let gray = Color.rgb 128uy 128uy 128uy
+    let mutable darkGray = Theme.active.MidShadow
+    let mutable surface = Theme.active.SurfaceColor
+    let mutable surfaceLight = Theme.active.SurfaceLight
+    let mutable primary = Theme.active.PrimaryColor
+    let mutable primaryHover = Theme.active.PrimaryHover
+    let mutable text = Theme.active.TextColor
+    let mutable textDim = Theme.active.TextDimColor
+    let mutable success = Theme.active.SuccessColor
+    let mutable warning = Theme.active.WarningColor
+    let mutable error = Theme.active.ErrorColor
+
+    let applyTheme (t: Theme.Theme) =
+        darkGray <- t.MidShadow
+        surface <- t.SurfaceColor
+        surfaceLight <- t.SurfaceLight
+        primary <- t.PrimaryColor
+        primaryHover <- t.PrimaryHover
+        text <- t.TextColor
+        textDim <- t.TextDimColor
+        success <- t.SuccessColor
+        warning <- t.WarningColor
+        error <- t.ErrorColor
 
 // =============================================================================
 // Widget Tree
@@ -71,8 +83,8 @@ type Widget =
     | Expanded of int * Widget                                  // flex factor, child
 
     // Primitives
-    | Box of SKColor * float32 * Widget                        // color, cornerRadius, child
-    | Text of string * float32 * SKColor * bool                // text, size, color, bold
+    | Box of Color * float32 * Widget                        // color, cornerRadius, child
+    | Text of string * float32 * Color * bool                // text, size, color, bold
     | Image of SurfaceBuffer                                   // client surface (dmabuf or shm)
     | Empty
 
@@ -169,3 +181,32 @@ let progressBar (progress: float32) color =
 /// Divider line
 let divider =
     sizedH 1.0f (box Colors.darkGray empty)
+
+/// BeOS-style raised 3D button
+let beosButton label onClick =
+    let hovered = signal false
+    let t = Theme.active
+    dynamic (fun () ->
+        let bg = if hovered.Value then t.MidHighlight else t.ControlBg
+        hoverable (fun h -> hovered.Value <- h)
+            (clickable onClick
+                (box bg
+                    (padXY 16.0f 6.0f
+                        (textStyled 14.0f t.TextColor label)))))
+
+/// BeOS-style beveled panel (inset frame around content)
+let beosPanel child =
+    let t = Theme.active
+    box t.Shadow (
+        Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+            box t.MidShadow (
+                Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                    box t.Highlight (
+                        Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                            box t.MidHighlight (
+                                Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                                    box t.DocumentBg (pad 8.0f child)))))))))
+
+/// Color swatch
+let colorSwatch color =
+    sized 24.0f 24.0f (box color empty)

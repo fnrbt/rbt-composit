@@ -2,7 +2,7 @@
 /// Includes dropdown menus, context menus, and taskbar/panel
 module Composit.Ui.Menu
 
-open SkiaSharp
+open Renderer
 open Composit.Ui.Reactive
 open Composit.Ui.Widget
 
@@ -11,12 +11,20 @@ open Composit.Ui.Widget
 // =============================================================================
 
 module MenuColors =
-    let menuBg = SKColor(35uy, 35uy, 45uy)
-    let menuBgHover = SKColor(55uy, 55uy, 70uy)
-    let menuBorder = SKColor(60uy, 60uy, 70uy)
-    let panelBg = SKColor(25uy, 25uy, 32uy, 230uy)  // Semi-transparent
-    let separator = SKColor(50uy, 50uy, 60uy)
-    let accentBlue = SKColor(88uy, 166uy, 255uy)
+    let mutable menuBg = Theme.active.SurfaceColor
+    let mutable menuBgHover = Theme.active.SurfaceLight
+    let mutable menuBorder = Theme.active.MidShadow
+    let mutable panelBg = Theme.active.PanelBg
+    let mutable separator = Theme.active.MidShadow
+    let mutable accentBlue = Theme.active.PrimaryColor
+
+    let applyTheme (t: Theme.Theme) =
+        menuBg <- t.SurfaceColor
+        menuBgHover <- t.SurfaceLight
+        menuBorder <- t.MidShadow
+        panelBg <- t.PanelBg
+        separator <- t.MidShadow
+        accentBlue <- t.PrimaryColor
 
 // =============================================================================
 // Menu Item Types
@@ -214,40 +222,19 @@ let private appEntry (launcher: AppInfo -> unit) closeLauncher (app: AppInfo) =
         hoverable (fun h -> hovered.Value <- h)
             (clickable (fun () -> closeLauncher(); launcher app)
                 (box bg
-                    (padXY 12.0f 10.0f
-                        (rowSpaced 12.0f [
-                            textStyled 24.0f Colors.text app.Icon
-                            columnSpaced 2.0f [
-                                textStyled 14.0f Colors.text app.Name
-                                textStyled 11.0f Colors.textDim app.Command
-                            ]
-                        ])))))
+                    (padXY 8.0f 6.0f
+                        (textStyled 12.0f Colors.text app.Name)))))
 
 /// App launcher widget
-let appLauncher (state: AppLauncherState) (apps: AppInfo list) (launcher: AppInfo -> unit) =
-    let closeLauncher () = state.IsOpen.Value <- false
-
+let appLauncher (state: AppLauncherState) (apps: AppInfo list) (launcher: AppInfo -> unit) (closeLauncher: unit -> unit) =
     dynamic (fun () ->
         if state.IsOpen.Value then
-            rounded 8.0f MenuColors.menuBg (
-                pad 12.0f (
-                    sizedW 300.0f (
-                        columnSpaced 12.0f [
-                            // Header
-                            rowSpaced 8.0f [
-                                textStyled 18.0f Colors.text "\u2318"
-                                textBoldStyled 16.0f Colors.text "Applications"
-                            ]
-
-                            divider
-
-                            // App list
-                            columnSpaced 4.0f [
-                                for app in apps ->
-                                    appEntry launcher closeLauncher app
-                            ]
-                        ]
-                    )
+            rounded 4.0f MenuColors.menuBg (
+                pad 4.0f (
+                    columnSpaced 0.0f [
+                        for app in apps ->
+                            appEntry launcher closeLauncher app
+                    ]
                 )
             )
         else empty
@@ -270,7 +257,7 @@ let windowButton (info: WindowInfo) (onClick: int -> unit) (onClose: int -> unit
         let bg =
             if info.Focused then MenuColors.accentBlue
             elif hovered.Value then MenuColors.menuBgHover
-            else SKColor(45uy, 45uy, 55uy)
+            else Color.rgb 45uy 45uy 55uy
 
         hoverable (fun h -> hovered.Value <- h)
             (clickable (fun () -> onClick info.Id)
@@ -324,22 +311,22 @@ let createDesktopPanelState () = {
 }
 
 /// Complete desktop panel with launcher, window list, and status area
-let desktopPanel (state: DesktopPanelState) (apps: AppInfo list) launcher windowClick windowClose =
-    let toggleLauncher () =
-        state.LauncherState.IsOpen.Value <- not state.LauncherState.IsOpen.Value
-
+let desktopPanel (state: DesktopPanelState) (apps: AppInfo list) launcher windowClick windowClose toggleLauncher =
     dynamic (fun () ->
-        columnSpaced 0.0f [
-            // App launcher popup (above panel)
-            appLauncher state.LauncherState apps launcher
+        // Panel bar only — launcher popup is a separate window
+        panel Top 36.0f
+            // Left: App launcher button
+            [ panelButton "Apps" "Applications" toggleLauncher ]
+            // Center: Window list
+            [ dynamic (fun () -> windowList state.Windows.Value windowClick windowClose) ]
+            // Right: Status area
+            [ dynamic (fun () -> statusArea state.ClockText.Value) ]
+    )
 
-            // Panel bar
-            panel Top 36.0f
-                // Left: App launcher button
-                [ panelButton "\u2630" "Applications" toggleLauncher ]
-                // Center: Window list
-                [ dynamic (fun () -> windowList state.Windows.Value windowClick windowClose) ]
-                // Right: Status area
-                [ dynamic (fun () -> statusArea state.ClockText.Value) ]
-        ]
+/// Standalone launcher popup widget (rendered in its own window)
+let launcherPopup (state: AppLauncherState) (apps: AppInfo list) (launcher: AppInfo -> unit) (closeLauncher: unit -> unit) =
+    dynamic (fun () ->
+        if state.IsOpen.Value then
+            appLauncher state apps launcher closeLauncher
+        else empty
     )

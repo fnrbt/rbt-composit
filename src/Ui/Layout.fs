@@ -1,8 +1,25 @@
 /// Layout calculation and rendering
 module Composit.Ui.Layout
 
-open SkiaSharp
+open Renderer
 open Composit.Ui.Widget
+
+/// Helper to create Renderer.Rect (since Widget.Rect shadows it)
+let inline rendererRect x y w h : Renderer.Types.Rect = { Pos = vec2 x y; Size = vec2 w h }
+
+// =============================================================================
+// Shared Font (loaded once, used by measure + paint)
+// =============================================================================
+
+let mutable private uiFont : Text.FontData option = None
+
+let ensureFont () =
+    match uiFont with
+    | Some f -> f
+    | None ->
+        let f = Text.loadFontFile "./NotoSans-Regular.ttf"
+        uiFont <- Some f
+        f
 
 // =============================================================================
 // Layout Constraints
@@ -38,12 +55,12 @@ let rec measure (widget: Widget) (c: Constraints) : Size =
     match widget with
     | Empty -> { Width = 0.0f; Height = 0.0f }
 
-    | Text(content, fontSize, _, bold) ->
-        use p = new SKPaint(TextSize = fontSize, IsAntialias = true)
-        if bold then
-            p.Typeface <- SKTypeface.FromFamilyName(null, SKFontStyleWeight.Bold, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright)
-        let w = p.MeasureText(content)
-        let h = -p.FontMetrics.Ascent + p.FontMetrics.Descent
+    | Text(content, fontSize, _, _bold) ->
+        let font = ensureFont()
+        let w = float32 (Text.measureWidth font (float fontSize) content)
+        let asc = float32 (abs (Text.ascender font (float fontSize)))
+        let desc = float32 (abs (Text.descender font (float fontSize)))
+        let h = asc + desc
         { Width = min w c.MaxW; Height = min h c.MaxH }
 
     | Image(buffer) ->
@@ -237,34 +254,34 @@ and layoutStack isRow mainAlign crossAlign spacing children bounds : LayoutNode 
 // Paint Pass
 // =============================================================================
 
-let rec paint (canvas: SKCanvas) (node: LayoutNode) =
+let rec paint (ctx: DrawContext) (node: LayoutNode) =
     match node.Widget with
     | Empty -> ()
 
-    | Text(content, fontSize, color, bold) ->
-        use p = new SKPaint(Color = color, TextSize = fontSize, IsAntialias = true)
-        if bold then
-            p.Typeface <- SKTypeface.FromFamilyName(null, SKFontStyleWeight.Bold, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright)
-        let y = node.Bounds.Y - p.FontMetrics.Ascent
-        canvas.DrawText(content, node.Bounds.X, y, p)
+    | Text(content, fontSize, color, _bold) ->
+        let font = ensureFont()
+        let asc = float32 (abs (Text.ascender font (float fontSize)))
+        let x = float node.Bounds.X
+        let y = float (node.Bounds.Y + asc)
+        ctx.SetFill(Solid color)
+        ctx.SetFont(font, float fontSize)
+        ctx.FillText(x, y, content)
 
     | Image(buffer) ->
         if buffer.Data <> 0n && buffer.Width > 0 && buffer.Height > 0 then
-            let info = SKImageInfo(buffer.Width, buffer.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
-            use img = SKImage.FromPixels(info, buffer.Data, buffer.Stride)
-            if img <> null then
-                let destRect = SKRect.Create(node.Bounds.X, node.Bounds.Y, node.Bounds.Width, node.Bounds.Height)
-                canvas.DrawImage(img, destRect)
+            let fb = Framebuffer.fromNative buffer.Data buffer.Width buffer.Height
+            ctx.Emit(Blit(fb, vec2 (float node.Bounds.X) (float node.Bounds.Y), 1.0))
 
     | Box(color, radius, _) ->
-        use p = new SKPaint(Color = color, IsAntialias = true)
-        let rect = SKRect.Create(node.Bounds.X, node.Bounds.Y, node.Bounds.Width, node.Bounds.Height)
-        if radius > 0.0f then canvas.DrawRoundRect(rect, radius, radius, p)
-        else canvas.DrawRect(rect, p)
-        for child in node.Children do paint canvas child
+        let r = rendererRect (float node.Bounds.X) (float node.Bounds.Y) (float node.Bounds.Width) (float node.Bounds.Height)
+        if radius > 0.0f then
+            ctx.Emit(FillRoundedRect(r, float radius * 1.0<px>, color))
+        else
+            ctx.Emit(FillRect(r, color))
+        for child in node.Children do paint ctx child
 
     | _ ->
-        for child in node.Children do paint canvas child
+        for child in node.Children do paint ctx child
 
 // =============================================================================
 // Hit Testing

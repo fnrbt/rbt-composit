@@ -15,10 +15,10 @@
     <Compile Include="src/Gbm.fs" />
     <Compile Include="src/Egl.fs" />
     <Compile Include="src/DrmBackend.fs" />
-    <Compile Include="src/Graphics.fs" />
     <Compile Include="src/Libinput.fs" />
     <Compile Include="src/Seat.fs" />
     <Compile Include="src/Compositor.fs" />
+    <Compile Include="src/Ui/Theme.fs" />
     <Compile Include="src/WindowDecorations.fs" />
     <Compile Include="src/Ui/Reactive.fs" />
     <Compile Include="src/Ui/Widget.fs" />
@@ -29,12 +29,32 @@
     <Compile Include="src/Backend.fs" />
     <Compile Include="src/Display.fs" />
     <Compile Include="src/TestControl.fs" />
+    <Compile Include="src/CudaInterop.fs" />
+    <Compile Include="src/Encoder.fs" />
+    <Compile Include="src/NvencEncoder.fs" />
+    <Compile Include="src/Streaming.fs" />
+    <Compile Include="src/WebSocketServer.fs" />
     <Compile Include="qemu-test/Qmp.fs" />
     <Compile Include="qemu-test/QemuTest.fs" />
     <Compile Include="src/Program.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="SkiaSharp" Version="2.88.9" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="2.88.9" />
+    <ProjectReference Include="../renderer/Renderer.fsproj" />
+  </ItemGroup>
+  <!-- Build CUDA BGRA→NV12 kernel (optional - GPU encoding won't work without it) -->
+  <Target Name="BuildCudaKernel" BeforeTargets="Build">
+    <Exec Command="nvcc -ptx -o $(OutputPath)cuda_bgra_to_nv12.ptx src/cuda_bgra_to_nv12.cu 2&gt;&amp;1 || echo '[build] CUDA kernel not built (install nvidia-cuda-toolkit)'"
+          WorkingDirectory="$(MSBuildProjectDirectory)"
+          IgnoreExitCode="true" />
+  </Target>
+  <!-- Build FFmpeg helper library (optional - streaming won't work without it) -->
+  <Target Name="BuildFFmpegHelper" BeforeTargets="Build">
+    <Exec Command="cc -shared -o $(OutputPath)libcomposit_ffmpeg.so -fPIC src/ffmpeg_helpers.c -lavcodec -lavutil -lswscale 2&gt;&amp;1 || echo '[build] FFmpeg helper not built (install libavcodec-dev libswscale-dev)'"
+          WorkingDirectory="$(MSBuildProjectDirectory)"
+          IgnoreExitCode="true" />
+  </Target>
+  <ItemGroup>
+    <Content Include="web/index.html" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../renderer/NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" Link="NotoSans-Regular.ttf" />
   </ItemGroup>
 </Project>
