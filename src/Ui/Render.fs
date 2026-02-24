@@ -1,13 +1,18 @@
-/// Render UI apps to SkiaSharp surfaces
+/// Render UI apps using renderer library
 module Composit.Ui.Render
 
-open SkiaSharp
+open Renderer
 open Composit.Ui.Widget
 open Composit.Ui.Layout
 open Composit.Ui.Apps
 
-/// Render an app window to a canvas
-let renderAppWindow (canvas: SKCanvas) (window: AppWindow) =
+/// Render an app window to a DrawContext, returning commands
+let renderAppWindowToCmds (window: AppWindow) : Cmd list =
+    let ctx = DrawContext()
+
+    // Clear with surface color
+    ctx.Clear(Colors.surface)
+
     // Build the widget tree
     let widget = window.Builder()
 
@@ -23,40 +28,47 @@ let renderAppWindow (canvas: SKCanvas) (window: AppWindow) =
     let layoutNode = layout widget bounds
 
     // Paint
-    paint canvas layoutNode
+    paint ctx layoutNode
 
-/// Create a SkiaSharp surface for an app window and render to it
-let renderAppWindowToSurface (window: AppWindow) : SKSurface =
-    let info = SKImageInfo(window.Width, window.Height, SKColorType.Bgra8888, SKAlphaType.Premul)
-    let surface = SKSurface.Create(info)
-    let canvas = surface.Canvas
+    ctx.ToCmds()
 
-    // Clear with surface color
-    canvas.Clear(Colors.surface)
+/// Shared raster backend for built-in window rendering (avoids per-frame allocation)
+let private sharedRaster = Raster.create()
 
-    // Render the app
-    renderAppWindow canvas window
+/// Cached framebuffers keyed by window title
+let private fbCache = System.Collections.Generic.Dictionary<string, Framebuffer>()
 
-    surface
-
-/// Copy a SkiaSharp surface to a pixel buffer at a given position
-let blitSurface (surface: SKSurface) (dstPixels: nativeint) (dstWidth: int) (dstHeight: int)
-                (dstX: int) (dstY: int) (srcWidth: int) (srcHeight: int) =
-    use pixmap = surface.PeekPixels()
-    if pixmap <> null then
-        let srcPtr = pixmap.GetPixels()
-        for y in 0 .. srcHeight - 1 do
-            let dy = dstY + y
-            if dy >= 0 && dy < dstHeight then
-                for x in 0 .. srcWidth - 1 do
-                    let dx = dstX + x
-                    if dx >= 0 && dx < dstWidth then
-                        let srcIdx = y * srcWidth + x
-                        let dstIdx = dy * dstWidth + dx
-                        let pixel = FSharp.NativeInterop.NativePtr.get
-                                        (FSharp.NativeInterop.NativePtr.ofNativeInt<uint32> srcPtr) srcIdx
-                        FSharp.NativeInterop.NativePtr.set
-                            (FSharp.NativeInterop.NativePtr.ofNativeInt<uint32> dstPixels) dstIdx pixel
+/// Render an app window to a Framebuffer, using cache when clean
+let renderAppWindowToFramebuffer (window: AppWindow) : Framebuffer =
+    if not window.NeedsRedraw then
+        match fbCache.TryGetValue(window.Title) with
+        | true, fb -> fb
+        | _ ->
+            // First render — allocate framebuffer
+            let cmds = renderAppWindowToCmds window
+            sharedRaster.Init window.Width window.Height
+            sharedRaster.Submit cmds
+            let fb = sharedRaster.Finish()
+            fbCache.[window.Title] <- fb
+            fb
+    else
+        let cmds = renderAppWindowToCmds window
+        match fbCache.TryGetValue(window.Title) with
+        | true, fb when fb.W = window.Width && fb.H = window.Height ->
+            // Reuse cached framebuffer — zero allocation
+            sharedRaster.InitInto fb
+            sharedRaster.Submit cmds
+            sharedRaster.Finish() |> ignore
+            window.NeedsRedraw <- false
+            fb
+        | _ ->
+            // Size changed or first render — allocate new
+            sharedRaster.Init window.Width window.Height
+            sharedRaster.Submit cmds
+            let fb = sharedRaster.Finish()
+            fbCache.[window.Title] <- fb
+            window.NeedsRedraw <- false
+            fb
 
 /// State for managing built-in app windows
 type AppWindowManager() =
@@ -73,21 +85,16 @@ type AppWindowManager() =
     /// Tick all apps (call once per frame or periodically)
     member _.Tick() =
         tickCounter <- tickCounter + 1
-        // Update clock every frame
+        // Update clock every frame — marks its own window dirty
         Clock.tick()
         // Update desktop panel clock
         DesktopPanel.tickClock()
         // Update system monitor every 60 frames (~1 second at 60fps)
         if tickCounter % 60 = 0 then
             SystemMonitor.tick()
-        // Mark all windows as needing redraw when their data changes
+        // Clock and panel update every frame; other windows only redraw on interaction
         for w in windows do
-            w.NeedsRedraw <- true
-
-    /// Render all windows to a framebuffer
-    member _.RenderAll(fbPtr: nativeint, fbWidth: int, fbHeight: int) =
-        for window in windows do
-            if window.NeedsRedraw then
-                use surface = renderAppWindowToSurface window
-                blitSurface surface fbPtr fbWidth fbHeight window.X window.Y window.Width window.Height
-                window.NeedsRedraw <- false
+            match w.Title with
+            | "Clock" | "Panel" -> w.NeedsRedraw <- true
+            | "System Monitor" -> if tickCounter % 60 = 0 then w.NeedsRedraw <- true
+            | _ -> ()

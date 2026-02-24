@@ -730,7 +730,6 @@ type GrabRequest =
 /// GPU context for dmabuf import and GPU-accelerated compositing
 type GpuContext = {
     EglDisplay: nativeint
-    GrContext: SkiaSharp.GRContext
     /// eglCreateImageKHR function pointer (loaded via eglGetProcAddress)
     CreateImageKHR: nativeint
     /// glEGLImageTargetTexture2DOES function pointer
@@ -789,6 +788,7 @@ type CompositorState = {
     mutable PendingScreencopyFrames: WlScreencopyFrame list
     // Cursor Shape
     mutable CurrentCursorShape: uint32 option
+    mutable CursorHidden: bool
     // Fractional Scale
     mutable FractionalScales: Map<uint32, WlFractionalScale>  // surface id -> fractional scale
     /// Default scale factor (120 = 1.0x, 180 = 1.5x, 240 = 2.0x)
@@ -839,6 +839,7 @@ module CompositorState =
         PendingScreencopyFrames = []
         // Cursor Shape
         CurrentCursorShape = None
+        CursorHidden = false
         // Fractional Scale
         FractionalScales = Map.empty
         PreferredScale = 120u  // 1.0x scale (120/120 = 1.0)
@@ -1021,6 +1022,10 @@ module Events =
         let off = writeInt32 buf off y
         let off = writeInt32 buf off width
         writeInt32 buf off height
+
+    /// xdg_popup.popup_done (opcode 1) — dismiss the popup
+    let xdgPopupDone (buf: byte[]) offset popupId =
+        writeHeader buf offset popupId 8 1
 
     /// zxdg_toplevel_decoration_v1.configure (opcode 0)
     /// mode: 1 = client_side, 2 = server_side
@@ -1843,11 +1848,13 @@ module Handlers =
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
             // Apply pending state to current
+            // Accumulate frame callbacks (don't replace - unfired callbacks from previous commits must be preserved)
+            let accumulatedCallbacks = surface.Current.FrameCallbacks @ surface.Pending.FrameCallbacks
             surface.Current <- {
                 Buffer = surface.Pending.Buffer
                 BufferX = surface.Pending.BufferX
                 BufferY = surface.Pending.BufferY
-                FrameCallbacks = surface.Pending.FrameCallbacks
+                FrameCallbacks = accumulatedCallbacks
                 InputRegion = surface.Pending.InputRegion
                 OpaqueRegion = surface.Pending.OpaqueRegion
                 Damage = surface.Pending.Damage
@@ -2003,21 +2010,68 @@ module Handlers =
                 | _ -> None
 
             // Calculate popup position based on positioner
-            let parentX, parentY =
+            // Find parent toplevel for absolute positioning
+            let parentToplevel =
                 match parent with
                 | Some p ->
-                    // Find parent toplevel position
-                    state.Toplevels
-                    |> List.tryFind (fun t -> t.XdgSurface.Id = p.Id)
-                    |> Option.map (fun t -> t.X, t.Y)
-                    |> Option.defaultValue (0, 0)
-                | None -> (0, 0)
+                    state.Toplevels |> List.tryFind (fun t -> t.XdgSurface.Id = p.Id)
+                | None -> None
 
-            let anchorX = parentX + positioner.AnchorRect.X + positioner.AnchorRect.Width / 2
-            let anchorY = parentY + positioner.AnchorRect.Y + positioner.AnchorRect.Height / 2
+            // Also check if parent is itself a popup (nested menus)
+            let parentPopup =
+                match parent with
+                | Some p ->
+                    state.Popups |> List.tryFind (fun pp -> pp.XdgSurface.Id = p.Id)
+                | None -> None
+
+            let parentX, parentY =
+                match parentToplevel with
+                | Some t ->
+                    // Account for SSD decorations (BorderWidth=2, TitleBarHeight=24)
+                    let useSSD = not t.UseClientDecorations && not (t.States.Contains(XdgToplevelState.Fullscreen))
+                    if useSSD then
+                        (t.X + 2, t.Y + 24 + 2)
+                    else
+                        (t.X, t.Y)
+                | None ->
+                    match parentPopup with
+                    | Some pp -> (pp.X, pp.Y)
+                    | None -> (0, 0)
+
+            // xdg_positioner anchor: which point on the anchor rect
+            // 0=none(center), 1=top, 2=bottom, 3=left, 4=right, 5=top-left, 6=bottom-left, 7=top-right, 8=bottom-right
+            let ar = positioner.AnchorRect
+            let anchorX =
+                match positioner.Anchor with
+                | 3u | 5u | 6u -> ar.X                          // left
+                | 4u | 7u | 8u -> ar.X + ar.Width               // right
+                | _ -> ar.X + ar.Width / 2                       // center/top/bottom
+            let anchorY =
+                match positioner.Anchor with
+                | 1u | 5u | 7u -> ar.Y                          // top
+                | 2u | 6u | 8u -> ar.Y + ar.Height              // bottom
+                | _ -> ar.Y + ar.Height / 2                      // center/left/right
+
+            // xdg_positioner gravity: which direction popup grows from anchor
+            // Same enum values as anchor
             let offX, offY = positioner.Offset
-            let popupX = anchorX + offX
-            let popupY = anchorY + offY
+            let gravityX =
+                match positioner.Gravity with
+                | 3u | 5u | 6u -> anchorX - positioner.Width + offX   // left
+                | 4u | 7u | 8u -> anchorX + offX                      // right
+                | _ -> anchorX - positioner.Width / 2 + offX           // center
+            let gravityY =
+                match positioner.Gravity with
+                | 1u | 5u | 7u -> anchorY - positioner.Height + offY  // top
+                | 2u | 6u | 8u -> anchorY + offY                      // bottom
+                | _ -> anchorY - positioner.Height / 2 + offY          // center
+
+            // Position relative to parent (for configure event)
+            let relX = gravityX
+            let relY = gravityY
+            // Absolute position for rendering
+            let popupX = parentX + gravityX
+            let popupY = parentY + gravityY
 
             let popup = {
                 XdgPopup.Id = popupId
@@ -2033,12 +2087,12 @@ module Handlers =
             // Set role on surface
             xdgSurface.Surface.Role <- Some "xdg_popup"
 
-            // Send configure
+            // Send configure with position relative to parent
             let serial = CompositorState.nextSerial state
             xdgSurface.ConfigureSerial <- serial
 
             let mutable off = 0
-            off <- Events.xdgPopupConfigure client.SendBuffer off popupId 0 0 positioner.Width positioner.Height
+            off <- Events.xdgPopupConfigure client.SendBuffer off popupId relX relY positioner.Width positioner.Height
             off <- Events.xdgSurfaceConfigure client.SendBuffer off xdgSurface.Id serial
             client.SendOffset <- off
         | _ ->
@@ -2306,6 +2360,8 @@ module Handlers =
         if surfaceId = 0u then
             // Hide cursor
             state.Cursor.Surface <- None
+            state.CursorHidden <- true
+            state.CurrentCursorShape <- None
         else
             match client.Objects.TryFind surfaceId with
             | Some (Surface surface) ->
@@ -2313,6 +2369,8 @@ module Handlers =
                 state.Cursor.Surface <- Some surface
                 state.Cursor.HotspotX <- hotspotX
                 state.Cursor.HotspotY <- hotspotY
+                state.CursorHidden <- false
+                state.CurrentCursorShape <- None
             | _ ->
                 printfn "[proto] Cursor surface %d not found" surfaceId
 
@@ -2347,10 +2405,10 @@ module Handlers =
             }
             client.Objects <- client.Objects.Add(decorationId, XdgToplevelDecorationObj decoration)
 
-            // Send configure event with mode = 1 (client_side)
-            let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decorationId 1u
+            // Send configure event with mode = 2 (server_side)
+            let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decorationId 2u
             client.SendOffset <- off
-            toplevel.UseClientDecorations <- true
+            toplevel.UseClientDecorations <- false
         | _ ->
             printfn "[proto] Toplevel %d not found" toplevelId
 
@@ -3492,6 +3550,7 @@ module Handlers =
 
         // Store the cursor shape in compositor state
         state.CurrentCursorShape <- Some shape
+        state.CursorHidden <- false
         // Clear the surface-based cursor since we're using shape-based
         state.Cursor.Surface <- None
 
@@ -3630,9 +3689,12 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 6us -> Handlers.xdgPositionerSetOffset client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown xdg_positioner opcode %d" opcode
 
-        | XdgPopupObj _ ->
+        | XdgPopupObj popup ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->  // destroy
+                printfn "[proto] xdg_popup.destroy %d" objectId
+                state.Popups <- state.Popups |> List.filter (fun p -> p.Id <> objectId)
+                client.Objects <- client.Objects.Remove(objectId)
             | 1us -> Handlers.xdgPopupGrab client state objectId payload payloadOff
             | 2us -> ()  // reposition (v3)
             | _ -> printfn "[proto] Unknown xdg_popup opcode %d" opcode
@@ -3717,11 +3779,17 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 1us -> Handlers.xdgDecorationManagerGetToplevelDecoration client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zxdg_decoration_manager_v1 opcode %d" opcode
 
-        | XdgToplevelDecorationObj _ ->
+        | XdgToplevelDecorationObj decoration ->
             match opcode with
             | 0us -> ()  // destroy
-            | 1us -> ()  // set_mode
-            | 2us -> ()  // unset_mode
+            | 1us ->  // set_mode — always respond with server_side (mode=2)
+                let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decoration.Id 2u
+                client.SendOffset <- off
+                decoration.Toplevel.UseClientDecorations <- false
+            | 2us ->  // unset_mode — default to server_side
+                let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decoration.Id 2u
+                client.SendOffset <- off
+                decoration.Toplevel.UseClientDecorations <- false
             | _ -> printfn "[proto] Unknown zxdg_toplevel_decoration_v1 opcode %d" opcode
 
         | LinuxDmabuf ->

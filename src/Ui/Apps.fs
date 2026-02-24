@@ -5,6 +5,7 @@ open System
 open System.IO
 open Composit.Ui.Reactive
 open Composit.Ui.Widget
+open Composit.Compositor
 
 // =============================================================================
 // Clock App
@@ -175,13 +176,28 @@ module SystemMonitor =
 
 type AppWindow = {
     Title: string
-    X: int
-    Y: int
-    Width: int
-    Height: int
+    mutable X: int
+    mutable Y: int
+    mutable Width: int
+    mutable Height: int
     Builder: unit -> Widget
     mutable NeedsRedraw: bool
 }
+
+type SceneWindow =
+    | WaylandWindow of XdgToplevel
+    | BuiltinWindow of AppWindow
+
+module SceneWindow =
+    let id = function
+        | WaylandWindow tl -> int tl.Id
+        | BuiltinWindow w -> -(abs (w.Title.GetHashCode()) % 1000000 + 1)
+    let title = function
+        | WaylandWindow tl -> if tl.Title = "" then tl.AppId else tl.Title
+        | BuiltinWindow w -> w.Title
+    let isVisible = function
+        | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped
+        | BuiltinWindow _ -> true
 
 /// Create a clock window
 let createClockWindow x y =
@@ -212,14 +228,17 @@ module DesktopPanel =
 
     /// Apps available in the launcher
     let defaultApps = [
-        { Name = "Terminal"; Icon = ">_"; Command = "foot" }
-        { Name = "Files"; Icon = "\U0001F4C1"; Command = "thunar" }
-        { Name = "Browser"; Icon = "\U0001F310"; Command = "firefox" }
-        { Name = "Editor"; Icon = "\U0001F4DD"; Command = "gedit" }
+        { Name = "Terminal"; Icon = ""; Command = "foot" }
+        { Name = "Files"; Icon = ""; Command = "thunar" }
+        { Name = "Editor"; Icon = ""; Command = "mousepad" }
+        { Name = "Calculator"; Icon = ""; Command = "gnome-calculator" }
     ]
 
     /// Panel state
     let panelState = createDesktopPanelState()
+
+    /// Reference to the launcher popup window (set after creation)
+    let mutable launcherWindow: AppWindow option = None
 
     /// Mutable callback for launching apps
     let mutable onLaunchApp: (string -> unit) = fun _ -> ()
@@ -238,6 +257,23 @@ module DesktopPanel =
     let tickClock () =
         panelState.ClockText.Value <- DateTime.Now.ToString("HH:mm")
 
+    /// Toggle launcher visibility (called from panel button and close actions)
+    let toggleLauncher () =
+        let opening = not panelState.LauncherState.IsOpen.Value
+        panelState.LauncherState.IsOpen.Value <- opening
+        match launcherWindow with
+        | Some lw ->
+            lw.Height <- if opening then 110 else 0
+            lw.NeedsRedraw <- true
+        | None -> ()
+
+    /// Close the launcher popup
+    let closeLauncher () =
+        panelState.LauncherState.IsOpen.Value <- false
+        match launcherWindow with
+        | Some lw -> lw.Height <- 0; lw.NeedsRedraw <- true
+        | None -> ()
+
     /// Panel widget builder
     let view () =
         desktopPanel
@@ -246,6 +282,15 @@ module DesktopPanel =
             (fun app -> onLaunchApp app.Command)
             (fun id -> onFocusWindow id)
             (fun id -> onCloseWindow id)
+            toggleLauncher
+
+    /// Launcher popup widget builder
+    let launcherView () =
+        Menu.launcherPopup
+            panelState.LauncherState
+            defaultApps
+            (fun app -> onLaunchApp app.Command)
+            closeLauncher
 
 /// Create a desktop panel window (full width, at top of screen)
 let createDesktopPanel screenWidth =
@@ -254,5 +299,302 @@ let createDesktopPanel screenWidth =
         X = 0; Y = 0
         Width = screenWidth; Height = 36
         Builder = fun () -> dynamic DesktopPanel.view
+        NeedsRedraw = true
+    }
+
+/// Create the launcher popup window (positioned below panel, left-aligned)
+let createLauncherPopup () =
+    let w = {
+        Title = "Launcher"
+        X = 0; Y = 36
+        Width = 160; Height = 0  // starts hidden (height=0)
+        Builder = fun () -> dynamic DesktopPanel.launcherView
+        NeedsRedraw = true
+    }
+    DesktopPanel.launcherWindow <- Some w
+    w
+
+// =============================================================================
+// About Box
+// =============================================================================
+
+module AboutBox =
+    let view () =
+        let t = Theme.active
+        box t.PanelBg (
+            pad 16.0f (
+                columnSpaced 12.0f [
+                    center (textBoldStyled 18.0f t.TextColor "Composit")
+                    center (textStyled 12.0f t.TextDimColor "F# Wayland Compositor")
+                    divider
+                    beosPanel (
+                        columnSpaced 6.0f [
+                            textStyled 12.0f t.TextColor "Version 0.1"
+                            textStyled 12.0f t.TextColor "Built with .NET 10 and F#"
+                            textStyled 12.0f t.TextDimColor "Renderer: Software rasterizer"
+                            textStyled 12.0f t.TextDimColor "Protocols: xdg-shell, layer-shell"
+                        ]
+                    )
+                    divider
+                    center (textStyled 11.0f t.TextDimColor "Copyright 2025 Composit Authors")
+                ]
+            )
+        )
+
+let createAboutWindow x y =
+    {
+        Title = "About Composit"
+        X = x; Y = y
+        Width = 280; Height = 240
+        Builder = fun () -> dynamic AboutBox.view
+        NeedsRedraw = true
+    }
+
+// =============================================================================
+// Preferences Panel
+// =============================================================================
+
+module Preferences =
+    open Renderer
+
+    let private selectedTheme = Reactive.signal Theme.active.Name
+
+    let private switchTheme (name: string) =
+        let newTheme =
+            if name = "Modern" then Theme.modernTheme
+            else Theme.beosTheme
+        Theme.active <- newTheme
+        Colors.applyTheme newTheme
+        Menu.MenuColors.applyTheme newTheme
+        Composit.WindowDecorations.syncFromTheme()
+        selectedTheme.Value <- newTheme.Name
+
+    let private themeOption (name: string) (theme: Theme.Theme) =
+        let hovered = Reactive.signal false
+        dynamic (fun () ->
+            let isSelected = selectedTheme.Value = name
+            let t = Theme.active
+            let bg =
+                if isSelected then t.PrimaryColor
+                elif hovered.Value then t.SurfaceLight
+                else t.ControlBg
+            let fg = if isSelected then Color.white else t.TextColor
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> switchTheme name)
+                    (box bg
+                        (padXY 12.0f 8.0f
+                            (rowSpaced 12.0f [
+                                // Theme name
+                                columnSpaced 2.0f [
+                                    textBoldStyled 14.0f fg name
+                                    textStyled 11.0f (if isSelected then Color.rgb 200uy 200uy 200uy else t.TextDimColor)
+                                        (if name = "BeOS" then "Tabbed title bars, 3D bevels" else "Dark theme, rounded corners")
+                                ]
+                                // Color swatches
+                                rowSpaced 3.0f [
+                                    colorSwatch theme.DesktopColor
+                                    colorSwatch theme.ActiveTabColor
+                                    colorSwatch theme.PanelBg
+                                    colorSwatch theme.PrimaryColor
+                                ]
+                            ])))))
+
+    let view () =
+        let t = Theme.active
+        box t.PanelBg (
+            pad 12.0f (
+                columnSpaced 10.0f [
+                    textBoldStyled 14.0f t.TextColor "Preferences"
+                    divider
+                    textStyled 12.0f t.TextDimColor "Theme"
+                    columnSpaced 4.0f [
+                        themeOption "BeOS" Theme.beosTheme
+                        themeOption "Modern" Theme.modernTheme
+                    ]
+                    divider
+                    textStyled 12.0f t.TextDimColor "Active Colors"
+                    rowSpaced 6.0f [
+                        columnSpaced 2.0f [
+                            colorSwatch t.DesktopColor
+                            textStyled 9.0f t.TextDimColor "Desktop"
+                        ]
+                        columnSpaced 2.0f [
+                            colorSwatch t.ActiveTabColor
+                            textStyled 9.0f t.TextDimColor "Tab"
+                        ]
+                        columnSpaced 2.0f [
+                            colorSwatch t.PanelBg
+                            textStyled 9.0f t.TextDimColor "Panel"
+                        ]
+                        columnSpaced 2.0f [
+                            colorSwatch t.PrimaryColor
+                            textStyled 9.0f t.TextDimColor "Primary"
+                        ]
+                        columnSpaced 2.0f [
+                            colorSwatch t.ErrorColor
+                            textStyled 9.0f t.TextDimColor "Error"
+                        ]
+                    ]
+                ]
+            )
+        )
+
+let createPreferencesWindow x y =
+    {
+        Title = "Preferences"
+        X = x; Y = y
+        Width = 320; Height = 320
+        Builder = fun () -> dynamic Preferences.view
+        NeedsRedraw = true
+    }
+
+// =============================================================================
+// BeOS Widget Demo
+// =============================================================================
+
+module BeOSDemo =
+    open Renderer
+
+    let private clickCount = Reactive.signal 0
+    let private sliderVal = Reactive.signal 0.4f
+    let private checkA = Reactive.signal true
+    let private checkB = Reactive.signal false
+
+    /// BeOS-style checkbox
+    let private beosCheck (label: string) (state: Reactive.Signal<bool>) =
+        let hovered = Reactive.signal false
+        dynamic (fun () ->
+            let t = Theme.active
+            let checked = state.Value
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> state.Value <- not state.Value)
+                    (rowSpaced 6.0f [
+                        // Checkbox square (inset bevel)
+                        box (if hovered.Value then t.MidHighlight else t.Shadow) (
+                            Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                                box t.Highlight (
+                                    Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                                        sized 12.0f 12.0f (
+                                            box t.DocumentBg (
+                                                if checked then
+                                                    center (textStyled 10.0f t.TextColor "X")
+                                                else empty
+                                            ))))))
+                        textStyled 12.0f t.TextColor label
+                    ])))
+
+    /// BeOS-style progress bar with bevel inset
+    let private beosProgressBar (progress: float32) =
+        let t = Theme.active
+        let w = 180.0f
+        let h = 16.0f
+        sizedW w (
+            // Inset frame
+            box t.Shadow (
+                Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                    box t.Highlight (
+                        Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                            sizedH h (
+                                box t.DocumentBg (
+                                    SizedBox(Some (w * (min 1.0f (max 0.0f progress))), Some h,
+                                        box (Color.rgb 102uy 152uy 203uy) empty)
+                                )))))))
+
+    /// BeOS-style text input (non-functional display)
+    let private beosTextInput (text: string) =
+        let t = Theme.active
+        box t.Shadow (
+            Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                box t.Highlight (
+                    Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                        box t.DocumentBg (
+                            padXY 4.0f 3.0f (
+                                textStyled 12.0f t.TextColor text))))))
+
+    let view () =
+        let t = Theme.active
+        let clicks = clickCount.Value
+        box t.PanelBg (
+            pad 10.0f (
+                columnSpaced 8.0f [
+                    textBoldStyled 13.0f t.TextColor "BeOS Widget Demo"
+                    sizedH 1.0f (box t.Shadow empty)
+
+                    // Raised buttons
+                    textStyled 11.0f t.TextDimColor "Buttons"
+                    rowSpaced 6.0f [
+                        beosButton "Click Me" (fun () -> clickCount.Value <- clicks + 1)
+                        beosButton "Reset" (fun () -> clickCount.Value <- 0)
+                        beosButton "Disabled" (fun () -> ())
+                    ]
+                    textStyled 11.0f t.TextDimColor (sprintf "Clicked: %d times" clicks)
+
+                    sizedH 1.0f (box t.Shadow empty)
+
+                    // Checkboxes
+                    textStyled 11.0f t.TextDimColor "Checkboxes"
+                    rowSpaced 16.0f [
+                        beosCheck "Show grid" checkA
+                        beosCheck "Antialiasing" checkB
+                    ]
+
+                    sizedH 1.0f (box t.Shadow empty)
+
+                    // Progress bar
+                    textStyled 11.0f t.TextDimColor "Progress"
+                    beosProgressBar sliderVal.Value
+                    rowSpaced 6.0f [
+                        beosButton "-" (fun () -> sliderVal.Value <- max 0.0f (sliderVal.Value - 0.1f))
+                        textStyled 11.0f t.TextColor (sprintf "%.0f%%" (sliderVal.Value * 100.0f))
+                        beosButton "+" (fun () -> sliderVal.Value <- min 1.0f (sliderVal.Value + 0.1f))
+                    ]
+
+                    sizedH 1.0f (box t.Shadow empty)
+
+                    // Text inputs
+                    textStyled 11.0f t.TextDimColor "Text Fields"
+                    rowSpaced 8.0f [
+                        sizedW 120.0f (beosTextInput "Hello, BeOS!")
+                        sizedW 80.0f (beosTextInput "/boot/home")
+                    ]
+
+                    sizedH 1.0f (box t.Shadow empty)
+
+                    // Inset panel with info
+                    textStyled 11.0f t.TextDimColor "Inset Panel"
+                    beosPanel (
+                        columnSpaced 4.0f [
+                            rowSpaced 8.0f [
+                                textStyled 11.0f t.TextColor "Theme:"
+                                textBoldStyled 11.0f t.PrimaryColor t.Name
+                            ]
+                            rowSpaced 8.0f [
+                                textStyled 11.0f t.TextColor "Border:"
+                                textStyled 11.0f t.TextColor (sprintf "%dpx bevel" t.BorderWidth)
+                            ]
+                            rowSpaced 8.0f [
+                                textStyled 11.0f t.TextColor "Tab:"
+                                textStyled 11.0f t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width")
+                            ]
+                            rowSpaced 4.0f [
+                                textStyled 11.0f t.TextColor "Colors:"
+                                colorSwatch t.ActiveTabColor
+                                colorSwatch t.DesktopColor
+                                colorSwatch t.PrimaryColor
+                                colorSwatch t.ErrorColor
+                                colorSwatch t.SuccessColor
+                            ]
+                        ]
+                    )
+                ]
+            )
+        )
+
+let createBeOSDemoWindow x y =
+    {
+        Title = "BeOS Widget Demo"
+        X = x; Y = y
+        Width = 340; Height = 440
+        Builder = fun () -> dynamic BeOSDemo.view
         NeedsRedraw = true
     }
