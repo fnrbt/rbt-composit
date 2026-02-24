@@ -206,6 +206,32 @@ let flushClient (client: Client) =
         sendToClient client.Fd client.SendBuffer client.SendOffset
         client.SendOffset <- 0
 
+/// Ensure pointer focus is on the given surface, sending leave/enter events if needed.
+/// Call before sendPointerButton when a click targets a surface that may not have pointer focus
+/// (e.g., when a dialog appeared under the cursor without mouse movement).
+let ensurePointerFocus (state: CompositorState) (surface: WlSurface) (relX: int) (relY: int) =
+    let needsChange =
+        match state.PointerFocusedSurface with
+        | Some prev -> prev.Id <> surface.Id
+        | None -> true
+    if needsChange then
+        match state.PointerFocusedSurface with
+        | Some oldSurface ->
+            match findClientForSurface state.Clients oldSurface.Id with
+            | Some oldClient ->
+                sendPointerLeave oldClient state oldSurface
+                sendPointerFrame oldClient
+                flushClient oldClient
+            | None -> ()
+        | None -> ()
+        match findClientForSurface state.Clients surface.Id with
+        | Some newClient ->
+            sendPointerEnter newClient state surface relX relY
+            sendPointerFrame newClient
+            flushClient newClient
+        | None -> ()
+        state.PointerFocusedSurface <- Some surface
+
 /// Send data to client with a file descriptor via SCM_RIGHTS
 let sendToClientWithFd (clientFd: int) (data: byte[]) (len: int) (sendFd: int) =
     use dataPin = fixed data
@@ -411,29 +437,41 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
 let wlBufferToSurface (buffer: WlBuffer) : SurfaceBuffer =
     { Data = buffer.RawData; Width = buffer.Width; Height = buffer.Height; Stride = buffer.Stride }
 
+/// Cached managed-array framebuffer per buffer to avoid native memory leak from UnmanagedMemoryManager
+let private managedFbCache = System.Collections.Generic.Dictionary<uint32, Framebuffer>()
+
 /// Emit a Blit command for a client surface buffer onto a DrawContext
 let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: float32) =
     if buffer.Width > 0 && buffer.Height > 0 then
+        // Skip if buffer data has been invalidated (buffer/pool destroyed)
         match buffer.Data with
-        | Some (ShmData(memory, stride)) ->
-            let expectedSize = stride * buffer.Height
-            if memory.Length >= expectedSize then
-                use handle = memory.Pin()
-                let ptr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> handle.Pointer)
-                // stride is in bytes; Framebuffer.fromNative assumes tightly packed uint32 (stride = w*4)
-                // For SHM buffers the stride should match width * 4
-                let fb = Framebuffer.fromNative ptr buffer.Width buffer.Height
-                ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
-
-        | Some (DmaBufGpu(_planes, _textureOpt)) ->
-            // GPU path placeholder - DmaBuf requires GPU context
-            ()
-
-        | None ->
-            // Legacy fallback: use RawData pointer if available
-            if buffer.RawData <> 0n then
-                let fb = Framebuffer.fromNative buffer.RawData buffer.Width buffer.Height
-                ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
+        | Some (ShmData(memory, _stride)) when memory.Length >= buffer.Width * buffer.Height * 4 ->
+            let fb =
+                match managedFbCache.TryGetValue(buffer.Id) with
+                | true, fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
+                | _ ->
+                    let fb = Framebuffer.create buffer.Width buffer.Height Color.black
+                    managedFbCache.[buffer.Id] <- fb
+                    fb
+            let byteCount = buffer.Width * buffer.Height * 4
+            let srcSpan = memory.Span.Slice(0, byteCount)
+            let dstSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
+            srcSpan.CopyTo(dstSpan)
+            ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
+        | _ when buffer.RawData <> 0n ->
+            let fb =
+                match managedFbCache.TryGetValue(buffer.Id) with
+                | true, fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
+                | _ ->
+                    let fb = Framebuffer.create buffer.Width buffer.Height Color.black
+                    managedFbCache.[buffer.Id] <- fb
+                    fb
+            let byteCount = buffer.Width * buffer.Height * 4
+            let src = Span<byte>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> buffer.RawData), byteCount)
+            let dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
+            src.CopyTo(dst)
+            ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
+        | _ -> () // Buffer data invalidated, skip rendering
 
 /// Compositor font (loaded once)
 let mutable private compositorFont : Text.FontData option = None
@@ -1149,10 +1187,6 @@ let updateFocus (server: Server) =
 let renderFrame (server: Server) =
     server.FrameCount <- server.FrameCount + 1UL
 
-    // Flush stdout occasionally
-    if server.FrameCount % 60UL = 0UL then
-        Console.Out.Flush()
-
     // Tick built-in app windows (updates clock, system stats, etc.)
     server.AppWindows.Tick()
 
@@ -1523,6 +1557,9 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         | Some popup ->
             // Click inside popup — deliver button event to popup surface
             let surface = popup.XdgSurface.Surface
+            let relX = px - popup.X
+            let relY = py - popup.Y
+            ensurePointerFocus server.CompositorState surface relX relY
             match findClientForSurface server.CompositorState.Clients surface.Id with
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
@@ -1536,7 +1573,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             for popup in server.CompositorState.Popups do
                 match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface.Id with
                 | Some client ->
-                    client.SendOffset <- Events.xdgPopupDone client.SendBuffer 0 popup.Id
+                    client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
                     flushClient client
                 | None -> ()
 
@@ -1553,6 +1590,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 raiseSceneWindow server sw
 
             // Send button event to client
+            ensurePointerFocus server.CompositorState surface relX relY
             match findClientForSurface server.CompositorState.Clients surface.Id with
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
@@ -1754,8 +1792,8 @@ let processWsInput (server: Server) =
         let messages = ws.PollInput()
         if messages.IsEmpty then ()
         else
-        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
         for msg in messages do
+            let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
             match msg with
             | Composit.Streaming.MouseMove(x, y) ->
                 // Set absolute pointer position
@@ -1900,6 +1938,9 @@ let processWsInput (server: Server) =
                 match popupHit with
                 | Some popup ->
                     let surface = popup.XdgSurface.Surface
+                    let relX = px - popup.X
+                    let relY = py - popup.Y
+                    ensurePointerFocus server.CompositorState surface relX relY
                     match findClientForSurface server.CompositorState.Clients surface.Id with
                     | Some client ->
                         sendPointerButton client server.CompositorState time evdevButton pressed
@@ -1913,10 +1954,8 @@ let processWsInput (server: Server) =
                     for popup in server.CompositorState.Popups do
                         match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface.Id with
                         | Some client ->
-                            client.SendOffset <- Events.xdgPopupDone client.SendBuffer 0 popup.Id
-                            if client.SendOffset > 0 then
-                                flushClient client
-                                client.SendOffset <- 0
+                            client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
+                            flushClient client
                         | None -> ()
 
                 // Check launcher popup first (on top of panel)
@@ -1983,6 +2022,7 @@ let processWsInput (server: Server) =
                             setFocus server (Some sw)
                             raiseSceneWindow server sw
 
+                        ensurePointerFocus server.CompositorState surface relX relY
                         match findClientForSurface server.CompositorState.Clients surface.Id with
                         | Some client ->
                             sendPointerButton client server.CompositorState time evdevButton pressed
