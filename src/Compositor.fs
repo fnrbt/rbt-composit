@@ -1948,7 +1948,7 @@ module Handlers =
                 MinHeight = 0
                 MaxWidth = 0
                 MaxHeight = 0
-                UseClientDecorations = false
+                UseClientDecorations = true  // Assume CSD unless client negotiates SSD via decoration protocol
             }
             client.Objects <- client.Objects.Add(toplevelId, XdgToplevelObj toplevel)
             state.Toplevels <- toplevel :: state.Toplevels
