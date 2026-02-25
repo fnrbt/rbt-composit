@@ -791,6 +791,9 @@ type CompositorState = {
     // Cursor Shape
     mutable CurrentCursorShape: uint32 option
     mutable CursorHidden: bool
+    /// Stack of grabbed popups (most recent first). When a popup grabs,
+    /// pointer events outside it dismiss it.
+    mutable GrabbedPopups: XdgPopup list
     // Fractional Scale
     mutable FractionalScales: Map<uint32, WlFractionalScale>  // surface id -> fractional scale
     /// Default scale factor (120 = 1.0x, 180 = 1.5x, 240 = 2.0x)
@@ -842,6 +845,7 @@ module CompositorState =
         // Cursor Shape
         CurrentCursorShape = None
         CursorHidden = false
+        GrabbedPopups = []
         // Fractional Scale
         FractionalScales = Map.empty
         PreferredScale = 120u  // 1.0x scale (120/120 = 1.0)
@@ -1830,13 +1834,11 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
-            // Release the previous buffer if it's being replaced by a different one.
-            // The compositor has already rendered the previous frame, so the old buffer is no longer needed.
-            match surface.Current.Buffer, surface.Pending.Buffer with
-            | Some oldBuf, Some newBuf when oldBuf.Busy && oldBuf.Id <> newBuf.Id ->
-                client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
-                oldBuf.Busy <- false
-            | Some oldBuf, None when oldBuf.Busy ->
+            // Release the previous buffer when a new commit arrives.
+            // This implements proper double-buffering: the old buffer is released when
+            // the client provides new content, not immediately after rendering.
+            match surface.Current.Buffer with
+            | Some oldBuf when oldBuf.Busy ->
                 client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
                 oldBuf.Busy <- false
             | _ -> ()
@@ -2157,8 +2159,11 @@ module Handlers =
     let xdgPopupGrab (client: Client) (state: CompositorState) objectId payload off =
         let seatId, off = readUint32 payload off
         let serial, _ = readUint32 payload off
-        printfn "[proto] xdg_popup.grab seat=%d serial=%d" seatId serial
-        // For now just acknowledge - actual grab would track focus
+        // Track the grabbed popup for pointer routing
+        match client.Objects.TryFind objectId with
+        | Some (XdgPopupObj popup) ->
+            state.GrabbedPopups <- popup :: state.GrabbedPopups
+        | _ -> ()
 
     /// xdg_toplevel.set_title (opcode 2)
     let xdgToplevelSetTitle (client: Client) (state: CompositorState) objectId payload off =
@@ -3714,7 +3719,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         | XdgPopupObj popup ->
             match opcode with
             | 0us ->  // destroy
-                printfn "[proto] xdg_popup.destroy %d" objectId
+                state.GrabbedPopups <- state.GrabbedPopups |> List.filter (fun p -> p.Id <> objectId)
                 state.Popups <- state.Popups |> List.filter (fun p -> p.Id <> objectId)
                 client.Objects <- client.Objects.Remove(objectId)
             | 1us -> Handlers.xdgPopupGrab client state objectId payload payloadOff
@@ -4097,13 +4102,6 @@ let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) 
                     offset <- Events.callbackDone client.SendBuffer offset cb.Id time
                     client.Objects <- client.Objects.Remove(cb.Id)
                 surface.Current.FrameCallbacks <- []
-
-            // Release buffer (mapped or not — cursor surfaces etc. need releases too)
-            match surface.Current.Buffer with
-            | Some buffer when buffer.Busy ->
-                offset <- Events.bufferRelease client.SendBuffer offset buffer.Id
-                buffer.Busy <- false
-            | _ -> ()
         | _ -> ()
     client.SendOffset <- offset
 
