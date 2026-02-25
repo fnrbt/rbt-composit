@@ -991,7 +991,6 @@ let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool
         toplevel.XdgSurface.ConfigureSerial <- serial
         let statesArray = toplevel.States |> Set.toArray
         let mutable off = 0
-        // Send 0x0 to let the client keep its current size (only state change)
         off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id 0 0 statesArray
         off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
         client.SendOffset <- off
@@ -1045,16 +1044,11 @@ let hitTestScene (sceneStack: SceneWindow list) (x: float) (y: float) : SceneHit
                         | _ -> Some (SceneDecorationHit(sw, hit))
                     else None
                 else
-                    let bufW, bufH =
-                        match surface.Current.Buffer with
-                        | Some buf -> buf.Width, buf.Height
-                        | None -> gw + geomX, gh + geomY
-                    let surfX = toplevel.X - geomX
-                    let surfY = toplevel.Y - geomY
-                    if px >= surfX && px < surfX + bufW &&
-                       py >= surfY && py < surfY + bufH then
-                        let relX = px - surfX
-                        let relY = py - surfY
+                    // For CSD windows, hit test against geometry bounds (not full buffer with shadows)
+                    if px >= toplevel.X && px < toplevel.X + gw &&
+                       py >= toplevel.Y && py < toplevel.Y + gh then
+                        let relX = px - toplevel.X + geomX
+                        let relY = py - toplevel.Y + geomY
                         Some (SceneToplevelClientHit(toplevel, relX, relY))
                     else None
 
@@ -1857,7 +1851,8 @@ let processWsInput (server: Server) =
 
                 let surfaceUnderCursor, relX, relY =
                     match popupHit with
-                    | Some (popup, rx, ry) -> Some popup.XdgSurface.Surface, rx, ry
+                    | Some (popup, rx, ry) ->
+                        Some popup.XdgSurface.Surface, rx, ry
                     | None ->
                         let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
                         match sceneHit with
