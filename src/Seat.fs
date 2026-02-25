@@ -11,7 +11,7 @@ open Composit.Libinput
 // XKB Keymap (minimal - just enough for US keyboard)
 // ============================================================================
 
-/// Minimal XKB keymap for US keyboard
+/// XKB keymap for US keyboard with full navigation/function keys
 let defaultKeymap = """xkb_keymap {
     xkb_keycodes "evdev" {
         minimum = 8;
@@ -32,10 +32,22 @@ let defaultKeymap = """xkb_keymap {
         <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
         <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;
         <RTSH> = 62;
-        <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
+        <KPMU> = 63; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
         <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71;
         <FK06> = 72; <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76;
-        <RCTL> = 105; <RALT> = 108;
+        <NMLK> = 77; <SCLK> = 78;
+        <KP7> = 79; <KP8> = 80; <KP9> = 81; <KPSU> = 82;
+        <KP4> = 83; <KP5> = 84; <KP6> = 85; <KPAD> = 86;
+        <KP1> = 87; <KP2> = 88; <KP3> = 89; <KP0> = 90;
+        <KPDL> = 91;
+        <FK11> = 95; <FK12> = 96;
+        <KPEN> = 104; <RCTL> = 105; <KPDV> = 106;
+        <RALT> = 108;
+        <HOME> = 110; <UP> = 111; <PGUP> = 112;
+        <LEFT> = 113; <RGHT> = 114;
+        <END> = 115; <DOWN> = 116; <PGDN> = 117;
+        <INS> = 118; <DELE> = 119;
+        <LWIN> = 133; <RWIN> = 134; <MENU> = 135;
     };
     xkb_types "complete" { include "complete" };
     xkb_compat "complete" { include "complete" };
