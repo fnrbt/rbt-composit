@@ -4965,6 +4965,7 @@ let main argv =
         Activation.register compState
         ForeignToplevel.register compState
         InputMethod.register compState
+        OutputManagement.register compState
         let server = {
             Loop = loop
             WlDisplay = wlDisplay
