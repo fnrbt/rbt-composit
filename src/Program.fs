@@ -4980,6 +4980,7 @@ let main argv =
         DataExchange.register compState
         Activation.register compState
         ForeignToplevel.register compState
+        InputMethod.register compState
         let server = {
             Loop = loop
             WlDisplay = wlDisplay

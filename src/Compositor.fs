@@ -676,6 +676,15 @@ type DmaBufBuffer = {
     mutable GpuTexture: GpuTextureInfo option
 }
 
+/// A zwp_input_method_v2: an input-method (IME) bound to a seat. Accumulates the
+/// commit_string/preedit it stages, applied to the focused text_input on `commit`.
+type WlInputMethod = {
+    Id: uint32
+    OwnerClientFd: int
+    mutable PendingCommit: string option
+    mutable PendingPreedit: (string * int * int) option
+}
+
 /// A zwlr_foreign_toplevel_handle_v1: a per-manager-client handle to a toplevel.
 /// Tracks last-sent title/activated so the per-frame reconcile only resends on change.
 type ForeignToplevelHandle = {
@@ -758,6 +767,11 @@ type WlObject =
     // wlr foreign-toplevel management (taskbars)
     | ForeignToplevelManager
     | ForeignToplevelHandleObj of ForeignToplevelHandle
+    // input-method-v2 (IME)
+    | InputMethodManager
+    | InputMethodObj of WlInputMethod
+    | InputMethodKeyboardGrabObj
+    | InputPopupSurfaceObj
 
 type Client = {
     Fd: int
@@ -851,6 +865,10 @@ type CompositorState = {
     /// synchronously (clients like wlrctl expect them during the bind roundtrip, before the
     /// per-frame reconcile would run). Set by Composit.Desktop.ForeignToplevel.
     mutable ForeignToplevelSync: CompositorState -> unit
+    /// The bound input-method (IME), at most one per seat. Relays to/from text_input.
+    mutable ActiveInputMethod: WlInputMethod option
+    /// Hook for dispatching input-method-v2 requests. Set by Composit.Desktop.InputMethod.
+    mutable InputMethodDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
     /// A surface that requested activation (xdg_activation_v1.activate) and should be
     /// focused+raised by the main loop. The activation handler lives in a module
     /// compiled before Program.fs (which owns setFocus), so it defers via this field.
@@ -918,6 +936,8 @@ module CompositorState =
         ActivationDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.Activation
         ForeignToplevelDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.ForeignToplevel
         ForeignToplevelSync = (fun _ -> ())  // registered by Composit.Desktop.ForeignToplevel
+        ActiveInputMethod = None
+        InputMethodDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.InputMethod
         PendingActivation = None
         // Idle Inhibit
         IdleInhibitors = []
@@ -1619,6 +1639,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 20u "wp_cursor_shape_manager_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 21u "zxdg_output_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 22u "zwlr_foreign_toplevel_manager_v1" 3u
+        off <- Events.registryGlobal client.SendBuffer off registryId 23u "zwp_input_method_manager_v2" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1701,6 +1722,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, CursorShapeManager)
         | "zxdg_output_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, XdgOutputManager)
+        | "zwp_input_method_manager_v2" ->
+            client.Objects <- client.Objects.Add(newId, InputMethodManager)
         | "zwlr_foreign_toplevel_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
@@ -3176,6 +3199,15 @@ module Handlers =
         | Some (TextInputObj ti) ->
             ti.Enabled <- true
             state.ActiveTextInput <- Some ti
+            // Tell a bound IME a text input became active: input_method.activate + done.
+            match state.ActiveInputMethod with
+            | Some im ->
+                match state.Clients |> List.tryFind (fun c -> c.Fd = im.OwnerClientFd) with
+                | Some imc ->
+                    imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodV2Activate (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
+                    imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodV2Done (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
+                | None -> ()
+            | None -> ()
         | _ -> ()
 
     /// zwp_text_input_v3.disable (opcode 1)
@@ -3870,6 +3902,10 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // wlr foreign-toplevel management — handled in Composit.Desktop.ForeignToplevel.
         | ForeignToplevelManager | ForeignToplevelHandleObj _ ->
             state.ForeignToplevelDispatch client state objectId opcode payload payloadOff
+
+        // input-method-v2 (IME) — handled in Composit.Desktop.InputMethod.
+        | InputMethodManager | InputMethodObj _ | InputMethodKeyboardGrabObj | InputPopupSurfaceObj ->
+            state.InputMethodDispatch client state objectId opcode payload payloadOff
 
         | _ ->
             printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode
