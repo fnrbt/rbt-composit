@@ -3223,6 +3223,21 @@ let consumePendingActivation (server: Server) =
         | Some w -> setFocus server (Some w); raiseSceneWindow server w
         | None -> ()
 
+/// If an IME has grabbed the keyboard and a text input is active, deliver the key to the
+/// IME's grab (it intercepts keystrokes) and return true so the caller skips the surface.
+let routeKeyToIme (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) : bool =
+    let st = server.CompositorState
+    match st.ActiveInputMethod with
+    | Some im when im.GrabId.IsSome && (match st.ActiveTextInput with Some ti -> ti.Enabled | None -> false) ->
+        match st.Clients |> List.tryFind (fun c -> c.Fd = im.OwnerClientFd) with
+        | Some imc ->
+            let serial = CompositorState.nextSerial st
+            imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Key (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.GrabId.Value serial time keycode (if pressed then 1u else 0u)
+            flushClient imc
+            true
+        | None -> false
+    | _ -> false
+
 let private isWm2Theme () =
     (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
 
@@ -4661,6 +4676,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     server.RepeatNextTime <- now + 600L
                     server.RepeatInDelay <- true
 
+                    if routeKeyToIme server time scancode true then () else
                     match server.CompositorState.FocusedSurface with
                     | Some surface ->
                         match findClientForSurface server.CompositorState.Clients surface with
@@ -4694,6 +4710,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 | Some kc when kc = scancode -> server.RepeatKeycode <- None
                 | _ -> ()
 
+                if routeKeyToIme server time scancode false then () else
                 match server.CompositorState.FocusedSurface with
                 | Some surface ->
                     match findClientForSurface server.CompositorState.Clients surface with
@@ -5239,6 +5256,8 @@ let main argv =
 
                     KeyPress = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        if routeKeyToIme server time keycode true then Ok ()
+                        else
                         match server.CompositorState.FocusedSurface with
                         | Some surface ->
                             match findClientForSurface server.CompositorState.Clients surface with
@@ -5252,6 +5271,8 @@ let main argv =
 
                     KeyRelease = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        if routeKeyToIme server time keycode false then Ok ()
+                        else
                         match server.CompositorState.FocusedSurface with
                         | Some surface ->
                             match findClientForSurface server.CompositorState.Clients surface with

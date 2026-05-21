@@ -47,7 +47,7 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
     | Some InputMethodManager ->
         match Composit.WlProtocol.decodeZwpInputMethodManagerV2Request span (int opcode) with
         | Some (Composit.WlProtocol.ZwpInputMethodManagerV2Request.GetInputMethod(seat, imId)) ->
-            let im = { WlInputMethod.Id = imId; OwnerClientFd = client.Fd; PendingCommit = None; PendingPreedit = None }
+            let im = { WlInputMethod.Id = imId; OwnerClientFd = client.Fd; PendingCommit = None; PendingPreedit = None; GrabId = None }
             client.Objects <- client.Objects.Add(imId, InputMethodObj im)
             match state.ActiveInputMethod with
             | Some _ ->  // one IME per seat already bound: this one is unavailable
@@ -63,7 +63,16 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
         | Some (Composit.WlProtocol.ZwpInputMethodV2Request.DeleteSurroundingText _) -> ()  // MVP: not relayed
         | Some (Composit.WlProtocol.ZwpInputMethodV2Request.Commit _serial) -> commitToTextInput state im
         | Some (Composit.WlProtocol.ZwpInputMethodV2Request.GetInputPopupSurface(id, _surface)) -> client.Objects <- client.Objects.Add(id, InputPopupSurfaceObj)
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.GrabKeyboard kbd) -> client.Objects <- client.Objects.Add(kbd, InputMethodKeyboardGrabObj)
+        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.GrabKeyboard kbd) ->
+            client.Objects <- client.Objects.Add(kbd, InputMethodKeyboardGrabObj)
+            im.GrabId <- Some kbd
+            // Send the xkb keymap (+ repeat info) so the IME can interpret keycodes.
+            let fd, size = createKeymapFd ()
+            if fd >= 0 then
+                client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Keymap (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 1u fd size
+                client.FdsToSend.Enqueue(fd)
+                client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2RepeatInfo (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 25 600
+            printfn "[input-method] grab_keyboard -> %d" kbd
         | Some Composit.WlProtocol.ZwpInputMethodV2Request.Destroy ->
             client.Objects <- client.Objects.Remove(objectId)
             match state.ActiveInputMethod with

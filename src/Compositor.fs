@@ -683,6 +683,8 @@ type WlInputMethod = {
     OwnerClientFd: int
     mutable PendingCommit: string option
     mutable PendingPreedit: (string * int * int) option
+    /// zwp_input_method_keyboard_grab_v2 id, if the IME grabbed the keyboard.
+    mutable GrabId: uint32 option
 }
 
 /// A zwlr_foreign_toplevel_handle_v1: a per-manager-client handle to a toplevel.
@@ -1030,6 +1032,18 @@ module BufferCleanup =
         | None ->
             // Legacy buffer - nothing to clean up
             ()
+
+/// Create a memfd holding the xkb keymap; returns (fd, byteLength). Shared by
+/// wl_keyboard and the input-method keyboard grab. fd is sent via SCM_RIGHTS.
+let createKeymapFd () : int * uint32 =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(Seat.defaultKeymap + "\x00")
+    let fd = Native.memfd_create "xkb-keymap" 0u
+    if fd >= 0 then
+        Native.ftruncate(fd, int64 bytes.Length) |> ignore
+        use pin = fixed bytes
+        Native.write(fd, FSharp.NativeInterop.NativePtr.toNativeInt pin, unativeint bytes.Length) |> ignore
+        Native.lseek(fd, 0L, 0) |> ignore
+    fd, uint32 bytes.Length
 
 // ============================================================================
 // Wire Protocol Helpers
