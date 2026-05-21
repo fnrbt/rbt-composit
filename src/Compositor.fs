@@ -181,6 +181,8 @@ type SurfaceState = {
     mutable Damage: DamageRect list
     /// Accumulated damage regions (buffer coordinates)
     mutable BufferDamage: DamageRect list
+    /// True when wl_surface.attach was called since last commit
+    mutable BufferAttached: bool
 }
 
 type WlSurface = {
@@ -216,6 +218,10 @@ module XdgToplevelState =
 
 type XdgToplevel = {
     Id: uint32
+    /// Process-unique identity. Id is the per-client Wayland object id and
+    /// collides across clients (two apps' toplevels are often both id 27);
+    /// Uid disambiguates them for scene-stack / focus / raise bookkeeping.
+    Uid: int
     XdgSurface: XdgSurface
     mutable Title: string
     mutable AppId: string
@@ -236,6 +242,8 @@ type XdgToplevel = {
     mutable MaxHeight: int
     /// true when client draws its own decorations (CSD)
     mutable UseClientDecorations: bool
+    /// Per-window decoration theme override (None = use runtime decoration rules)
+    mutable DecorationTheme: Composit.Ui.Theme.Theme option
 }
 
 type XdgPositioner = {
@@ -319,17 +327,56 @@ type WlDataSource = {
     Id: uint32
     mutable MimeTypes: string list
     mutable OwnerClientFd: int  // fd of the client that created this source
+    /// Bound version of wl_data_device_manager that created this source
+    /// (3 = supports dnd actions / dnd_drop_performed / dnd_finished).
+    Version: uint32
+    /// dnd actions advertised by the source (wl_data_source.set_actions, v3).
+    /// Bitmask: 1=copy, 2=move, 4=ask.
+    mutable Actions: uint32
+    /// True once this source has been used to start a drag (wl_data_device.start_drag).
+    mutable IsDrag: bool
 }
 
 type WlDataOffer = {
     Id: uint32
     Source: WlDataSource option
+    /// True for offers created during a drag-and-drop session (vs clipboard selection).
+    IsDrag: bool
+    /// mime type the destination accepted (wl_data_offer.accept). None = rejected.
+    mutable Accepted: string option
+    /// dnd actions the destination supports (wl_data_offer.set_actions, v3).
+    mutable DestActions: uint32
+    /// destination's preferred action (wl_data_offer.set_actions, v3).
+    mutable PreferredAction: uint32
 }
 
 type WlDataDevice = {
     Id: uint32
     Seat: WlSeat
+    /// Bound version of wl_data_device_manager (3 = supports dnd actions).
+    Version: uint32
     mutable Selection: WlDataSource option
+}
+
+/// Active drag-and-drop session. There is at most one at a time.
+type DragSession = {
+    /// Data source, or None for a client-internal drag (no inter-client transfer).
+    Source: WlDataSource option
+    /// Surface that initiated the drag (origin of the implicit pointer grab).
+    Origin: WlSurface
+    /// Optional drag icon surface, rendered following the pointer.
+    Icon: WlSurface option
+    /// Serial of the originating pointer button press.
+    Serial: uint32
+    /// fd of the client currently under the pointer (the drag target), -1 if none.
+    mutable CurrentTargetFd: int
+    /// data_offer created for the current target, if any.
+    mutable CurrentOffer: WlDataOffer option
+    /// Negotiated action sent to source/offer (1=copy, 2=move, 4=ask), 0 = none.
+    mutable SelectedAction: uint32
+    /// True after the pointer button was released over a target (drop performed).
+    /// The session stays alive until the destination calls wl_data_offer.finish.
+    mutable Dropped: bool
 }
 
 type WlSubsurface = {
@@ -629,6 +676,15 @@ type DmaBufBuffer = {
     mutable GpuTexture: GpuTextureInfo option
 }
 
+/// A zwlr_foreign_toplevel_handle_v1: a per-manager-client handle to a toplevel.
+/// Tracks last-sent title/activated so the per-frame reconcile only resends on change.
+type ForeignToplevelHandle = {
+    Id: uint32
+    ToplevelUid: int
+    mutable LastTitle: string
+    mutable LastActivated: bool
+}
+
 type WlObject =
     | Display
     | Registry of uint32  // name counter
@@ -648,7 +704,7 @@ type WlObject =
     | KeyboardObj of WlKeyboard
     | PointerObj of WlPointer
     | OutputObj of WlOutput
-    | DataDeviceManager
+    | DataDeviceManager of version: uint32
     | DataDeviceObj of WlDataDevice
     | DataSourceObj of WlDataSource
     | DataOfferObj of WlDataOffer
@@ -699,11 +755,18 @@ type WlObject =
     // XDG Output
     | XdgOutputManager
     | XdgOutputObj of outputId: uint32
+    // wlr foreign-toplevel management (taskbars)
+    | ForeignToplevelManager
+    | ForeignToplevelHandleObj of ForeignToplevelHandle
 
 type Client = {
     Fd: int
     mutable Objects: Map<uint32, WlObject>
     mutable NextId: uint32
+    /// Next id for server-allocated objects (new_id events the server sends, e.g.
+    /// wl_data_offer). Wayland reserves [0xff000000, 0xffffffff] for the server;
+    /// using the client range collides with client-allocated ids and aborts the client.
+    mutable NextServerId: uint32
     mutable SendBuffer: byte[]
     mutable SendOffset: int
     /// Queue of file descriptors to send with next message (via SCM_RIGHTS)
@@ -760,6 +823,38 @@ type CompositorState = {
     mutable Cursor: CursorInfo
     /// Global clipboard selection
     mutable CurrentSelection: WlDataSource option
+    /// Active drag-and-drop session (at most one at a time)
+    mutable ActiveDrag: DragSession option
+    /// Implicit pointer grab: while any pointer button is held, focus is locked to
+    /// the surface that received the first button-down. Tuple is (surface, originX,
+    /// originY) where origin is the surface's screen position (pointer - relative),
+    /// so motion coords stay correct even when the pointer leaves the surface.
+    /// Per the protocol, sending wl_pointer.leave mid-press makes clients assume the
+    /// button was released — so we must NOT change focus while buttons are held.
+    mutable PointerGrab: (WlSurface * int * int) option
+    /// Count of pointer buttons currently held (grab releases when it hits 0).
+    mutable PointerButtonCount: int
+    /// Hook for dispatching data-exchange requests (wl_data_device_manager / _device /
+    /// _source / _offer). The protocol plumbing (the big dispatch match) lives here, but
+    /// all the data-exchange *policy* (selection, drag sessions, action negotiation,
+    /// fd forwarding) lives in Composit.Desktop.DataExchange, which compiles after this
+    /// file and registers itself via this hook at startup. Args: client, state,
+    /// objectId, opcode, payload, payload offset.
+    mutable DataDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
+    /// Hook for dispatching xdg-activation requests (xdg_activation_v1 / token).
+    /// Registered by Composit.Desktop.Activation. Same rationale as DataDispatch.
+    mutable ActivationDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
+    /// Hook for dispatching wlr foreign-toplevel-management requests. Registered by
+    /// Composit.Desktop.ForeignToplevel.
+    mutable ForeignToplevelDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
+    /// Called when a client binds the foreign-toplevel manager, to emit current toplevels
+    /// synchronously (clients like wlrctl expect them during the bind roundtrip, before the
+    /// per-frame reconcile would run). Set by Composit.Desktop.ForeignToplevel.
+    mutable ForeignToplevelSync: CompositorState -> unit
+    /// A surface that requested activation (xdg_activation_v1.activate) and should be
+    /// focused+raised by the main loop. The activation handler lives in a module
+    /// compiled before Program.fs (which owns setFocus), so it defers via this field.
+    mutable PendingActivation: WlSurface option
     // Idle Inhibit
     mutable IdleInhibitors: WlIdleInhibitor list
     // Viewporter
@@ -816,6 +911,14 @@ module CompositorState =
         PointerFocusedSurface = None
         Cursor = { Surface = None; HotspotX = 0; HotspotY = 0 }
         CurrentSelection = None
+        ActiveDrag = None
+        PointerGrab = None
+        PointerButtonCount = 0
+        DataDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.DataExchange
+        ActivationDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.Activation
+        ForeignToplevelDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.ForeignToplevel
+        ForeignToplevelSync = (fun _ -> ())  // registered by Composit.Desktop.ForeignToplevel
+        PendingActivation = None
         // Idle Inhibit
         IdleInhibitors = []
         // Viewporter
@@ -949,7 +1052,9 @@ module Wire =
 
     let readString (buf: byte[]) off =
         let len, off = readUint32 buf off
-        let s = Text.Encoding.UTF8.GetString(buf, off, int len - 1)
+        // len includes the trailing NUL; len=0 is a null string (e.g. a
+        // rejecting wl_data_offer.accept). Guard against the -1 length.
+        let s = if len = 0u then "" else Text.Encoding.UTF8.GetString(buf, off, int len - 1)
         s, off + ((int len + 3) &&& ~~~3)
 
 // ============================================================================
@@ -1040,34 +1145,21 @@ module Events =
         writeUint32 buf off mode
 
     /// wl_data_device.data_offer (opcode 0)
+    // wl_data_device / _source / _offer event encoders now delegate to the XML-generated
+    // Composit.WlProtocol (opcodes correct by construction). The generated encoders write
+    // at span offset 0 and return the byte count; we slice SendBuffer at `offset` and add.
     let dataDeviceDataOffer (buf: byte[]) offset deviceId offerId =
-        let off = writeHeader buf offset deviceId 12 0
-        writeUint32 buf off offerId
+        offset + Composit.WlProtocol.encodeWlDataDeviceDataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
-    /// wl_data_device.selection (opcode 2)
     let dataDeviceSelection (buf: byte[]) offset deviceId offerId =
-        let off = writeHeader buf offset deviceId 12 2
-        writeUint32 buf off offerId
+        offset + Composit.WlProtocol.encodeWlDataDeviceSelection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
-    /// wl_data_offer.offer (opcode 0)
     let dataOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
-        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
-        let padded = (bytes.Length + 3) &&& ~~~3
-        let size = 8 + 4 + padded
-        let off = writeHeader buf offset offerId size 0
-        let off = writeUint32 buf off (uint32 bytes.Length)
-        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
-        off + padded
+        offset + Composit.WlProtocol.encodeWlDataOfferOffer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
 
-    /// wl_data_source.send (opcode 1) - fd is sent via ancillary
+    /// fd is sent via ancillary data; the generated encoder takes but ignores it.
     let dataSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
-        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
-        let padded = (bytes.Length + 3) &&& ~~~3
-        let size = 8 + 4 + padded
-        let off = writeHeader buf offset sourceId size 1
-        let off = writeUint32 buf off (uint32 bytes.Length)
-        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
-        off + padded
+        offset + Composit.WlProtocol.encodeWlDataSourceSend (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
 
     /// zwp_linux_dmabuf_v1.format (opcode 0)
     let linuxDmabufFormat (buf: byte[]) offset dmabufId format =
@@ -1109,38 +1201,22 @@ module Events =
     // ========================================================================
 
     /// zwp_primary_selection_device_v1.data_offer (opcode 0)
+    // primary-selection event encoders delegate to generated Composit.WlProtocol.
     let primarySelectionDeviceDataOffer (buf: byte[]) offset deviceId offerId =
-        let off = writeHeader buf offset deviceId 12 0
-        writeUint32 buf off offerId
+        offset + Composit.WlProtocol.encodeZwpPrimarySelectionDeviceV1DataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
-    /// zwp_primary_selection_device_v1.selection (opcode 1)
     let primarySelectionDeviceSelection (buf: byte[]) offset deviceId offerId =
-        let off = writeHeader buf offset deviceId 12 1
-        writeUint32 buf off offerId
+        offset + Composit.WlProtocol.encodeZwpPrimarySelectionDeviceV1Selection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
-    /// zwp_primary_selection_offer_v1.offer (opcode 0)
     let primarySelectionOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
-        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
-        let padded = (bytes.Length + 3) &&& ~~~3
-        let size = 8 + 4 + padded
-        let off = writeHeader buf offset offerId size 0
-        let off = writeUint32 buf off (uint32 bytes.Length)
-        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
-        off + padded
+        offset + Composit.WlProtocol.encodeZwpPrimarySelectionOfferV1Offer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
 
-    /// zwp_primary_selection_source_v1.send (opcode 0) - fd via ancillary
+    /// fd via ancillary; the generated encoder takes but ignores it.
     let primarySelectionSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
-        let bytes = System.Text.Encoding.UTF8.GetBytes(mimeType + "\x00")
-        let padded = (bytes.Length + 3) &&& ~~~3
-        let size = 8 + 4 + padded
-        let off = writeHeader buf offset sourceId size 0
-        let off = writeUint32 buf off (uint32 bytes.Length)
-        Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
-        off + padded
+        offset + Composit.WlProtocol.encodeZwpPrimarySelectionSourceV1Send (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
 
-    /// zwp_primary_selection_source_v1.cancelled (opcode 1)
     let primarySelectionSourceCancelled (buf: byte[]) offset sourceId =
-        writeHeader buf offset sourceId 8 1
+        offset + Composit.WlProtocol.encodeZwpPrimarySelectionSourceV1Cancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
     // ========================================================================
     // Pointer Constraints Events
@@ -1194,77 +1270,45 @@ module Events =
 
     /// wl_data_device.enter (opcode 1)
     let dataDeviceEnter (buf: byte[]) offset deviceId serial surfaceId x y offerId =
-        let off = writeHeader buf offset deviceId 28 1
-        let off = writeUint32 buf off serial
-        let off = writeUint32 buf off surfaceId
-        let off = writeInt32 buf off x  // Fixed 24.8
-        let off = writeInt32 buf off y
-        writeUint32 buf off offerId
+        offset + Composit.WlProtocol.encodeWlDataDeviceEnter (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId serial surfaceId x y offerId
 
-    /// wl_data_device.leave (opcode 2) - but selection is 2, leave would be different
-    /// Actually data_device events: data_offer=0, enter=1, leave=2, motion=3, drop=4, selection=5
-    /// Wait, the existing code has selection at opcode 2. Let me check the protocol...
-    /// Per wayland.xml: data_offer=0, enter=1, leave=2, motion=3, drop=4, selection=5
-    /// The existing dataDeviceSelection uses opcode 2 which is wrong - should be 5
-    /// But I won't fix that bug now, just add the new ones correctly
-
-    /// wl_data_device.leave (opcode 2)
     let dataDeviceLeave (buf: byte[]) offset deviceId =
-        writeHeader buf offset deviceId 8 2
+        offset + Composit.WlProtocol.encodeWlDataDeviceLeave (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
 
-    /// wl_data_device.motion (opcode 3)
     let dataDeviceMotion (buf: byte[]) offset deviceId time x y =
-        let off = writeHeader buf offset deviceId 20 3
-        let off = writeUint32 buf off time
-        let off = writeInt32 buf off x  // Fixed 24.8
-        writeInt32 buf off y
+        offset + Composit.WlProtocol.encodeWlDataDeviceMotion (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId time x y
 
-    /// wl_data_device.drop (opcode 4)
     let dataDeviceDrop (buf: byte[]) offset deviceId =
-        writeHeader buf offset deviceId 8 4
+        offset + Composit.WlProtocol.encodeWlDataDeviceDrop (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
 
-    /// wl_data_source.target (opcode 0)
+    /// wl_data_source.target (opcode 0); mime is allow-null (None = rejected).
     let dataSourceTarget (buf: byte[]) offset sourceId (mimeType: string option) =
-        match mimeType with
-        | Some mime ->
-            let bytes = System.Text.Encoding.UTF8.GetBytes(mime + "\x00")
-            let padded = (bytes.Length + 3) &&& ~~~3
-            let size = 8 + 4 + padded
-            let off = writeHeader buf offset sourceId size 0
-            let off = writeUint32 buf off (uint32 bytes.Length)
-            Buffer.BlockCopy(bytes, 0, buf, off, bytes.Length)
-            off + padded
-        | None ->
-            // Empty string for null
-            let off = writeHeader buf offset sourceId 12 0
-            writeUint32 buf off 0u
+        let mime = match mimeType with Some m -> m | None -> null
+        offset + Composit.WlProtocol.encodeWlDataSourceTarget (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mime
 
-    /// wl_data_source.dnd_drop_performed (opcode 2)
-    let dataSourceDndDropPerformed (buf: byte[]) offset sourceId =
-        writeHeader buf offset sourceId 8 2
+    // wl_data_source events (wayland.xml): target=0, send=1, cancelled=2,
+    // dnd_drop_performed=3, dnd_finished=4, action=5. These were previously
+    // mis-numbered (2/3/4/5), so `action` arrived as `dnd_finished` and
+    // `dnd_drop_performed` arrived as `cancelled`, making strict clients (GTK)
+    // abort the data source and write nothing.
 
-    /// wl_data_source.dnd_finished (opcode 3)
-    let dataSourceDndFinished (buf: byte[]) offset sourceId =
-        writeHeader buf offset sourceId 8 3
-
-    /// wl_data_source.action (opcode 4)
-    let dataSourceAction (buf: byte[]) offset sourceId action =
-        let off = writeHeader buf offset sourceId 12 4
-        writeUint32 buf off action
-
-    /// wl_data_source.cancelled (opcode 5)
     let dataSourceCancelled (buf: byte[]) offset sourceId =
-        writeHeader buf offset sourceId 8 5
+        offset + Composit.WlProtocol.encodeWlDataSourceCancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
-    /// wl_data_offer.source_actions (opcode 1)
+    let dataSourceDndDropPerformed (buf: byte[]) offset sourceId =
+        offset + Composit.WlProtocol.encodeWlDataSourceDndDropPerformed (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+
+    let dataSourceDndFinished (buf: byte[]) offset sourceId =
+        offset + Composit.WlProtocol.encodeWlDataSourceDndFinished (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+
+    let dataSourceAction (buf: byte[]) offset sourceId action =
+        offset + Composit.WlProtocol.encodeWlDataSourceAction (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId action
+
     let dataOfferSourceActions (buf: byte[]) offset offerId actions =
-        let off = writeHeader buf offset offerId 12 1
-        writeUint32 buf off actions
+        offset + Composit.WlProtocol.encodeWlDataOfferSourceActions (System.Span<byte>(buf, offset, buf.Length - offset)) offerId actions
 
-    /// wl_data_offer.action (opcode 2)
     let dataOfferAction (buf: byte[]) offset offerId action =
-        let off = writeHeader buf offset offerId 12 2
-        writeUint32 buf off action
+        offset + Composit.WlProtocol.encodeWlDataOfferAction (System.Span<byte>(buf, offset, buf.Length - offset)) offerId action
 
     // ========================================================================
     // Fractional Scale Events
@@ -1395,6 +1439,36 @@ module Events =
         let off = writeHeader buf offset xdgOutputId (8 + 4 + strLen) 4
         writeString buf off description
 
+    // ---- wlr foreign-toplevel management ----
+    let private strSize (s: string) =
+        let n = Text.Encoding.UTF8.GetBytes(s + "\x00").Length
+        (n + 3) &&& ~~~3
+
+    // foreign-toplevel event encoders delegate to generated Composit.WlProtocol.
+    let foreignToplevelManagerToplevel (buf: byte[]) offset managerId handleId =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelManagerV1Toplevel (System.Span<byte>(buf, offset, buf.Length - offset)) managerId handleId
+
+    let foreignToplevelManagerFinished (buf: byte[]) offset managerId =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelManagerV1Finished (System.Span<byte>(buf, offset, buf.Length - offset)) managerId
+
+    let foreignToplevelHandleTitle (buf: byte[]) offset handleId (title: string) =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Title (System.Span<byte>(buf, offset, buf.Length - offset)) handleId title
+
+    let foreignToplevelHandleAppId (buf: byte[]) offset handleId (appId: string) =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1AppId (System.Span<byte>(buf, offset, buf.Length - offset)) handleId appId
+
+    /// state is a wl_array of uint32 enum values; pack to bytes for the generated array writer.
+    let foreignToplevelHandleState (buf: byte[]) offset handleId (states: uint32[]) =
+        let bytes = Array.zeroCreate<byte> (states.Length * 4)
+        System.Buffer.BlockCopy(states, 0, bytes, 0, bytes.Length)
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1State (System.Span<byte>(buf, offset, buf.Length - offset)) handleId bytes
+
+    let foreignToplevelHandleDone (buf: byte[]) offset handleId =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Done (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
+
+    let foreignToplevelHandleClosed (buf: byte[]) offset handleId =
+        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Closed (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
+
 // ============================================================================
 // Native SHM Helpers
 // ============================================================================
@@ -1493,6 +1567,9 @@ type ProtocolHandler = Client -> CompositorState -> uint32 -> byte[] -> int -> u
 module Handlers =
     open Wire
 
+    /// Monotonic counter for XdgToplevel.Uid (process-unique window identity).
+    let mutable private nextToplevelUid = 0
+
     /// wl_display.sync (opcode 0)
     let displaySync (client: Client) (state: CompositorState) objectId payload off =
         let callbackId, _ = readUint32 payload off
@@ -1541,6 +1618,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 19u "zwlr_screencopy_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 20u "wp_cursor_shape_manager_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 21u "zxdg_output_manager_v1" 3u
+        off <- Events.registryGlobal client.SendBuffer off registryId 22u "zwlr_foreign_toplevel_manager_v1" 3u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1582,7 +1660,7 @@ module Handlers =
             off <- Seat.OutputEvents.donev client.SendBuffer off newId
             client.SendOffset <- off
         | "wl_data_device_manager" ->
-            client.Objects <- client.Objects.Add(newId, DataDeviceManager)
+            client.Objects <- client.Objects.Add(newId, DataDeviceManager version)
         | "wl_subcompositor" ->
             client.Objects <- client.Objects.Add(newId, Subcompositor)
         | "zxdg_decoration_manager_v1" ->
@@ -1623,6 +1701,11 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, CursorShapeManager)
         | "zxdg_output_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, XdgOutputManager)
+        | "zwlr_foreign_toplevel_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
+            // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
+            // reconcile (Composit.Desktop.ForeignToplevel) then handles ongoing changes.
+            state.ForeignToplevelSync state
         | _ ->
             printfn "[proto] Unknown interface: %s" iface
 
@@ -1642,6 +1725,7 @@ module Handlers =
                 OpaqueRegion = None
                 Damage = []
                 BufferDamage = []
+                BufferAttached = false
             }
             Current = {
                 Buffer = None
@@ -1652,6 +1736,7 @@ module Handlers =
                 OpaqueRegion = None
                 Damage = []
                 BufferDamage = []
+                BufferAttached = false
             }
             Mapped = false
             Role = None
@@ -1777,6 +1862,7 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
+            surface.Pending.BufferAttached <- true
             if bufferId = 0u then
                 surface.Pending.Buffer <- None
             else
@@ -1834,38 +1920,54 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
-            // Release the previous buffer when a new commit arrives.
-            // This implements proper double-buffering: the old buffer is released when
-            // the client provides new content, not immediately after rendering.
-            match surface.Current.Buffer with
-            | Some oldBuf when oldBuf.Busy ->
-                client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
-                oldBuf.Busy <- false
-            | _ -> ()
+            // Per Wayland spec: "after commit, there is no pending buffer until the next attach."
+            // Only release/replace the buffer if wl_surface.attach was called since last commit.
+            // Without this check, commits without attach would spuriously release the current
+            // buffer, allowing the client to write to it while the compositor still reads it.
+            let bufferAttached = surface.Pending.BufferAttached
+
+            if bufferAttached then
+                // Release the previous buffer (only if it's a different buffer than the new one)
+                let sameBuffer =
+                    match surface.Current.Buffer, surface.Pending.Buffer with
+                    | Some oldBuf, Some newBuf -> obj.ReferenceEquals(oldBuf, newBuf)
+                    | _ -> false
+                if not sameBuffer then
+                    match surface.Current.Buffer with
+                    | Some oldBuf when oldBuf.Busy ->
+                        client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
+                        oldBuf.Busy <- false
+                    | _ -> ()
 
             // Apply pending state to current
             // Accumulate frame callbacks (don't replace - unfired callbacks from previous commits must be preserved)
             let accumulatedCallbacks = surface.Current.FrameCallbacks @ surface.Pending.FrameCallbacks
+            let newBuffer = if bufferAttached then surface.Pending.Buffer else surface.Current.Buffer
+            let newBufferX = if bufferAttached then surface.Pending.BufferX else surface.Current.BufferX
+            let newBufferY = if bufferAttached then surface.Pending.BufferY else surface.Current.BufferY
             surface.Current <- {
-                Buffer = surface.Pending.Buffer
-                BufferX = surface.Pending.BufferX
-                BufferY = surface.Pending.BufferY
+                Buffer = newBuffer
+                BufferX = newBufferX
+                BufferY = newBufferY
                 FrameCallbacks = accumulatedCallbacks
                 InputRegion = surface.Pending.InputRegion
                 OpaqueRegion = surface.Pending.OpaqueRegion
                 Damage = surface.Pending.Damage
                 BufferDamage = surface.Pending.BufferDamage
+                BufferAttached = false
             }
             // Clear pending state
+            surface.Pending.BufferAttached <- false
             surface.Pending.FrameCallbacks <- []
             surface.Pending.Damage <- []
             surface.Pending.BufferDamage <- []
 
-            // Mark buffer as busy (compositor is using it)
-            match surface.Current.Buffer with
-            | Some buffer ->
-                buffer.Busy <- true
-            | None -> ()
+            // Mark new buffer as busy (compositor is using it)
+            if bufferAttached then
+                match surface.Current.Buffer with
+                | Some buffer ->
+                    buffer.Busy <- true
+                | None -> ()
 
             // Mark as mapped if we have a buffer and role
             if surface.Current.Buffer.IsSome && surface.Role.IsSome then
@@ -1926,8 +2028,10 @@ module Handlers =
         | Some (XdgSurfaceObj xdgSurface) ->
             // Cascade windows: each new window offset by 50 pixels
             let cascadeOffset = state.Toplevels.Length * 50
+            nextToplevelUid <- nextToplevelUid + 1
             let toplevel = {
                 XdgToplevel.Id = toplevelId
+                Uid = nextToplevelUid
                 XdgSurface = xdgSurface
                 Title = ""
                 AppId = ""
@@ -1946,6 +2050,7 @@ module Handlers =
                 MaxWidth = 0
                 MaxHeight = 0
                 UseClientDecorations = true  // Assume CSD unless client negotiates SSD via decoration protocol
+                DecorationTheme = None
             }
             client.Objects <- client.Objects.Add(toplevelId, XdgToplevelObj toplevel)
             state.Toplevels <- toplevel :: state.Toplevels
@@ -2198,36 +2303,8 @@ module Handlers =
             seat.Pointer <- Some pointer
         | _ -> ()
 
-    /// wl_data_device_manager.create_data_source (opcode 0)
-    let dataDeviceManagerCreateDataSource (client: Client) (state: CompositorState) objectId payload off =
-        let sourceId, _ = readUint32 payload off
-        printfn "[proto] wl_data_device_manager.create_data_source -> %d" sourceId
-
-        let source = { WlDataSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
-        client.Objects <- client.Objects.Add(sourceId, DataSourceObj source)
-
-    /// wl_data_device_manager.get_data_device (opcode 1)
-    let dataDeviceManagerGetDataDevice (client: Client) (state: CompositorState) objectId payload off =
-        let deviceId, off = readUint32 payload off
-        let seatId, _ = readUint32 payload off
-        printfn "[proto] wl_data_device_manager.get_data_device -> %d (seat=%d)" deviceId seatId
-
-        match client.Objects.TryFind seatId with
-        | Some (SeatObj seat) ->
-            let device = { WlDataDevice.Id = deviceId; Seat = seat; Selection = None }
-            client.Objects <- client.Objects.Add(deviceId, DataDeviceObj device)
-        | _ ->
-            printfn "[proto] Seat %d not found" seatId
-
-    /// wl_data_source.offer (opcode 0)
-    let dataSourceOffer (client: Client) (state: CompositorState) objectId payload off =
-        let mimeType, _ = readString payload off
-        printfn "[proto] wl_data_source.offer mime=%s" mimeType
-
-        match client.Objects.TryFind objectId with
-        | Some (DataSourceObj source) ->
-            source.MimeTypes <- mimeType :: source.MimeTypes
-        | _ -> ()
+    // Data-exchange handlers (data_device_manager / _device / _source / _offer) moved
+    // to Composit.Desktop.DataExchange and reached via state.DataDispatch.
 
     /// wl_subcompositor.get_subsurface (opcode 1)
     let subcompositorGetSubsurface (client: Client) (state: CompositorState) objectId payload off =
@@ -2263,52 +2340,6 @@ module Handlers =
             subsurface.Y <- y
         | _ -> ()
 
-    /// wl_data_device.set_selection (opcode 1)
-    let dataDeviceSetSelection (client: Client) (state: CompositorState) objectId payload off =
-        let sourceId, off = readUint32 payload off
-        let serial, _ = readUint32 payload off
-        printfn "[proto] wl_data_device.set_selection source=%d serial=%d" sourceId serial
-
-        match client.Objects.TryFind objectId with
-        | Some (DataDeviceObj device) ->
-            if sourceId = 0u then
-                device.Selection <- None
-                state.CurrentSelection <- None
-            else
-                match client.Objects.TryFind sourceId with
-                | Some (DataSourceObj source) ->
-                    device.Selection <- Some source
-                    state.CurrentSelection <- Some source
-                    printfn "[clipboard] Selection set, mime types: %A" source.MimeTypes
-                | _ -> ()
-        | _ -> ()
-
-    /// wl_data_offer.receive (opcode 1) - fd comes from client
-    let dataOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
-        let mimeType, _ = readString payload off
-        printfn "[clipboard] data_offer.receive mime=%s fd=%d" mimeType fd
-
-        match client.Objects.TryFind objectId with
-        | Some (DataOfferObj offer) ->
-            match offer.Source with
-            | Some source ->
-                // Find the source owner client and send data_source.send
-                match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
-                | Some sourceClient ->
-                    printfn "[clipboard] Forwarding to source client fd=%d" sourceClient.Fd
-                    let off = Events.dataSourceSend sourceClient.SendBuffer 0 source.Id mimeType
-                    sourceClient.SendOffset <- off
-                    // Queue the fd to send with ancillary data
-                    sourceClient.FdsToSend.Enqueue(fd)
-                | None ->
-                    printfn "[clipboard] Source client not found"
-                    Native.close fd |> ignore
-            | None ->
-                printfn "[clipboard] Offer has no source"
-                Native.close fd |> ignore
-        | _ ->
-            printfn "[clipboard] Offer not found"
-            Native.close fd |> ignore
 
     /// wl_seat.get_keyboard (opcode 1)
     let seatGetKeyboard (client: Client) (state: CompositorState) objectId payload off =
@@ -2643,180 +2674,6 @@ module Handlers =
             state.Viewports <- state.Viewports.Remove(viewport.Surface.Id)
         | _ -> ()
         client.Objects <- client.Objects.Remove(objectId)
-
-    // ========================================================================
-    // XDG Activation Handlers (xdg_activation_v1)
-    // ========================================================================
-
-    /// xdg_activation_v1.get_activation_token (opcode 1)
-    let xdgActivationGetActivationToken (client: Client) (state: CompositorState) objectId payload off =
-        let tokenId, _ = readUint32 payload off
-        printfn "[proto] xdg_activation_v1.get_activation_token -> %d" tokenId
-
-        let token = {
-            XdgActivationToken.Id = tokenId
-            Token = None
-            Serial = 0u
-            AppId = None
-            Surface = None
-        }
-        client.Objects <- client.Objects.Add(tokenId, XdgActivationTokenObj token)
-
-    /// xdg_activation_token_v1.set_serial (opcode 0)
-    let xdgActivationTokenSetSerial (client: Client) (state: CompositorState) objectId payload off =
-        let serial, off = readUint32 payload off
-        let seatId, _ = readUint32 payload off
-        printfn "[proto] xdg_activation_token_v1.set_serial serial=%d seat=%d" serial seatId
-
-        match client.Objects.TryFind objectId with
-        | Some (XdgActivationTokenObj token) ->
-            token.Serial <- serial
-        | _ -> ()
-
-    /// xdg_activation_token_v1.set_app_id (opcode 1)
-    let xdgActivationTokenSetAppId (client: Client) (state: CompositorState) objectId payload off =
-        let appId, _ = readString payload off
-        printfn "[proto] xdg_activation_token_v1.set_app_id: %s" appId
-
-        match client.Objects.TryFind objectId with
-        | Some (XdgActivationTokenObj token) ->
-            token.AppId <- Some appId
-        | _ -> ()
-
-    /// xdg_activation_token_v1.set_surface (opcode 2)
-    let xdgActivationTokenSetSurface (client: Client) (state: CompositorState) objectId payload off =
-        let surfaceId, _ = readUint32 payload off
-        printfn "[proto] xdg_activation_token_v1.set_surface surface=%d" surfaceId
-
-        match client.Objects.TryFind objectId, client.Objects.TryFind surfaceId with
-        | Some (XdgActivationTokenObj token), Some (Surface surface) ->
-            token.Surface <- Some surface
-        | _ -> ()
-
-    /// xdg_activation_token_v1.commit (opcode 3)
-    let xdgActivationTokenCommit (client: Client) (state: CompositorState) objectId =
-        printfn "[proto] xdg_activation_token_v1.commit %d" objectId
-
-        match client.Objects.TryFind objectId with
-        | Some (XdgActivationTokenObj token) ->
-            // Generate a unique token string
-            let tokenStr = sprintf "composit-%d-%d" objectId (CompositorState.nextSerial state)
-            token.Token <- Some tokenStr
-            state.ActivationTokens <- state.ActivationTokens.Add(tokenStr, token)
-
-            // Send done event with the token string
-            client.SendOffset <- Events.xdgActivationTokenDone client.SendBuffer 0 objectId tokenStr
-            printfn "[activation] Generated token: %s" tokenStr
-        | _ -> ()
-
-    /// xdg_activation_v1.activate (opcode 0)
-    let xdgActivationActivate (client: Client) (state: CompositorState) objectId payload off =
-        let tokenStr, off = readString payload off
-        let surfaceId, _ = readUint32 payload off
-        printfn "[proto] xdg_activation_v1.activate token=%s surface=%d" tokenStr surfaceId
-
-        match state.ActivationTokens.TryFind tokenStr with
-        | Some token ->
-            // Find the target surface and focus/raise it
-            match client.Objects.TryFind surfaceId with
-            | Some (Surface targetSurface) ->
-                // Find the toplevel for this surface
-                match state.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = targetSurface.Id) with
-                | Some toplevel ->
-                    printfn "[activation] Activating surface %d (toplevel %s)" surfaceId toplevel.Title
-                    // Move to front of toplevels list (raise)
-                    state.Toplevels <- toplevel :: (state.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id))
-                    // Focus the surface
-                    state.FocusedSurface <- Some targetSurface
-                | None ->
-                    printfn "[activation] No toplevel found for surface %d" surfaceId
-            | _ ->
-                printfn "[activation] Surface %d not found" surfaceId
-            // Remove used token
-            state.ActivationTokens <- state.ActivationTokens.Remove(tokenStr)
-        | None ->
-            printfn "[activation] Unknown token: %s" tokenStr
-
-    // ========================================================================
-    // Primary Selection Handlers (zwp_primary_selection_device_manager_v1)
-    // ========================================================================
-
-    /// zwp_primary_selection_device_manager_v1.create_source (opcode 0)
-    let primarySelectionManagerCreateSource (client: Client) (state: CompositorState) objectId payload off =
-        let sourceId, _ = readUint32 payload off
-        printfn "[proto] zwp_primary_selection_device_manager_v1.create_source -> %d" sourceId
-
-        let source = { WlPrimarySelectionSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
-        client.Objects <- client.Objects.Add(sourceId, PrimarySelectionSourceObj source)
-
-    /// zwp_primary_selection_device_manager_v1.get_device (opcode 1)
-    let primarySelectionManagerGetDevice (client: Client) (state: CompositorState) objectId payload off =
-        let deviceId, off = readUint32 payload off
-        let seatId, _ = readUint32 payload off
-        printfn "[proto] zwp_primary_selection_device_manager_v1.get_device -> %d (seat=%d)" deviceId seatId
-
-        match client.Objects.TryFind seatId with
-        | Some (SeatObj seat) ->
-            let device = { WlPrimarySelectionDevice.Id = deviceId; Seat = seat; Selection = None }
-            client.Objects <- client.Objects.Add(deviceId, PrimarySelectionDeviceObj device)
-        | _ ->
-            printfn "[proto] Seat %d not found" seatId
-
-    /// zwp_primary_selection_source_v1.offer (opcode 0)
-    let primarySelectionSourceOffer (client: Client) (state: CompositorState) objectId payload off =
-        let mimeType, _ = readString payload off
-        printfn "[proto] zwp_primary_selection_source_v1.offer mime=%s" mimeType
-
-        match client.Objects.TryFind objectId with
-        | Some (PrimarySelectionSourceObj source) ->
-            source.MimeTypes <- mimeType :: source.MimeTypes
-        | _ -> ()
-
-    /// zwp_primary_selection_device_v1.set_selection (opcode 1)
-    let primarySelectionDeviceSetSelection (client: Client) (state: CompositorState) objectId payload off =
-        let sourceId, off = readUint32 payload off
-        let serial, _ = readUint32 payload off
-        printfn "[proto] zwp_primary_selection_device_v1.set_selection source=%d serial=%d" sourceId serial
-
-        match client.Objects.TryFind objectId with
-        | Some (PrimarySelectionDeviceObj device) ->
-            if sourceId = 0u then
-                device.Selection <- None
-                state.CurrentPrimarySelection <- None
-            else
-                match client.Objects.TryFind sourceId with
-                | Some (PrimarySelectionSourceObj source) ->
-                    device.Selection <- Some source
-                    state.CurrentPrimarySelection <- Some source
-                    printfn "[primary-selection] Selection set, mime types: %A" source.MimeTypes
-                | _ -> ()
-        | _ -> ()
-
-    /// zwp_primary_selection_offer_v1.receive (opcode 0) - fd comes from client
-    let primarySelectionOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
-        let mimeType, _ = readString payload off
-        printfn "[primary-selection] offer.receive mime=%s fd=%d" mimeType fd
-
-        match client.Objects.TryFind objectId with
-        | Some (PrimarySelectionOfferObj offer) ->
-            match offer.Source with
-            | Some source ->
-                // Find the source owner client and send primary_selection_source.send
-                match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
-                | Some sourceClient ->
-                    printfn "[primary-selection] Forwarding to source client fd=%d" sourceClient.Fd
-                    let off = Events.primarySelectionSourceSend sourceClient.SendBuffer 0 source.Id mimeType
-                    sourceClient.SendOffset <- off
-                    sourceClient.FdsToSend.Enqueue(fd)
-                | None ->
-                    printfn "[primary-selection] Source client not found"
-                    Native.close fd |> ignore
-            | None ->
-                printfn "[primary-selection] Offer has no source"
-                Native.close fd |> ignore
-        | _ ->
-            printfn "[primary-selection] Offer not found"
-            Native.close fd |> ignore
 
     // ========================================================================
     // xdg_toplevel State Handlers (maximize/fullscreen)
@@ -3750,39 +3607,12 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 0us -> ()  // release
             | _ -> printfn "[proto] Unknown wl_output opcode %d" opcode
 
-        | DataDeviceManager ->
-            match opcode with
-            | 0us -> Handlers.dataDeviceManagerCreateDataSource client state objectId payload payloadOff
-            | 1us -> Handlers.dataDeviceManagerGetDataDevice client state objectId payload payloadOff
-            | _ -> printfn "[proto] Unknown wl_data_device_manager opcode %d" opcode
-
-        | DataDeviceObj _ ->
-            match opcode with
-            | 0us -> ()  // start_drag
-            | 1us -> Handlers.dataDeviceSetSelection client state objectId payload payloadOff
-            | 2us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_data_device opcode %d" opcode
-
-        | DataSourceObj _ ->
-            match opcode with
-            | 0us -> Handlers.dataSourceOffer client state objectId payload payloadOff
-            | 1us -> ()  // destroy
-            | 2us -> ()  // set_actions (v3)
-            | _ -> printfn "[proto] Unknown wl_data_source opcode %d" opcode
-
-        | DataOfferObj _ ->
-            match opcode with
-            | 0us -> ()  // accept
-            | 1us ->     // receive - needs fd from client
-                if client.ReceivedFds.Count > 0 then
-                    let fd = client.ReceivedFds.Dequeue()
-                    Handlers.dataOfferReceive client state objectId payload payloadOff fd
-                else
-                    printfn "[proto] data_offer.receive missing fd"
-            | 2us -> ()  // destroy
-            | 3us -> ()  // finish (v3)
-            | 4us -> ()  // set_actions (v3)
-            | _ -> printfn "[proto] Unknown wl_data_offer opcode %d" opcode
+        // Data-exchange (clipboard / primary-selection / drag-and-drop) request
+        // handling lives in Composit.Desktop.DataExchange, registered via DataDispatch.
+        | DataDeviceManager _ | DataDeviceObj _ | DataSourceObj _ | DataOfferObj _
+        | PrimarySelectionDeviceManager | PrimarySelectionDeviceObj _
+        | PrimarySelectionSourceObj _ | PrimarySelectionOfferObj _ ->
+            state.DataDispatch client state objectId opcode payload payloadOff
 
         | Subcompositor ->
             match opcode with
@@ -3828,16 +3658,17 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_v1 opcode %d" opcode
 
         | LinuxBufferParams _ ->
+            // zwp_linux_buffer_params_v1 requests: destroy=0, add=1, create=2, create_immed=3
             match opcode with
-            | 0us ->  // add - needs fd from client
+            | 0us -> ()  // destroy
+            | 1us ->  // add - needs fd from client
                 if client.ReceivedFds.Count > 0 then
                     let fd = client.ReceivedFds.Dequeue()
                     Handlers.linuxBufferParamsAdd client state objectId payload payloadOff fd
                 else
                     printfn "[proto] linux_buffer_params.add missing fd"
-            | 1us -> Handlers.linuxBufferParamsCreate client state objectId payload payloadOff
-            | 2us -> Handlers.linuxBufferParamsCreateImmed client state objectId payload payloadOff
-            | 3us -> ()  // destroy
+            | 2us -> Handlers.linuxBufferParamsCreate client state objectId payload payloadOff
+            | 3us -> Handlers.linuxBufferParamsCreateImmed client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_linux_buffer_params_v1 opcode %d" opcode
 
         | DmaBufBufferObj _ ->
@@ -3878,54 +3709,14 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         // XDG Activation
         // ====================================================================
-        | XdgActivation ->
-            match opcode with
-            | 0us -> Handlers.xdgActivationActivate client state objectId payload payloadOff
-            | 1us -> Handlers.xdgActivationGetActivationToken client state objectId payload payloadOff
-            | 2us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown xdg_activation_v1 opcode %d" opcode
-
-        | XdgActivationTokenObj _ ->
-            match opcode with
-            | 0us -> Handlers.xdgActivationTokenSetSerial client state objectId payload payloadOff
-            | 1us -> Handlers.xdgActivationTokenSetAppId client state objectId payload payloadOff
-            | 2us -> Handlers.xdgActivationTokenSetSurface client state objectId payload payloadOff
-            | 3us -> Handlers.xdgActivationTokenCommit client state objectId
-            | 4us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown xdg_activation_token_v1 opcode %d" opcode
+        // xdg-activation request handling lives in Composit.Desktop.Activation.
+        | XdgActivation | XdgActivationTokenObj _ ->
+            state.ActivationDispatch client state objectId opcode payload payloadOff
 
         // ====================================================================
         // Primary Selection
         // ====================================================================
-        | PrimarySelectionDeviceManager ->
-            match opcode with
-            | 0us -> Handlers.primarySelectionManagerCreateSource client state objectId payload payloadOff
-            | 1us -> Handlers.primarySelectionManagerGetDevice client state objectId payload payloadOff
-            | 2us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown zwp_primary_selection_device_manager_v1 opcode %d" opcode
-
-        | PrimarySelectionDeviceObj _ ->
-            match opcode with
-            | 0us -> ()  // destroy
-            | 1us -> Handlers.primarySelectionDeviceSetSelection client state objectId payload payloadOff
-            | _ -> printfn "[proto] Unknown zwp_primary_selection_device_v1 opcode %d" opcode
-
-        | PrimarySelectionSourceObj _ ->
-            match opcode with
-            | 0us -> Handlers.primarySelectionSourceOffer client state objectId payload payloadOff
-            | 1us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown zwp_primary_selection_source_v1 opcode %d" opcode
-
-        | PrimarySelectionOfferObj _ ->
-            match opcode with
-            | 0us ->  // receive - needs fd from client
-                if client.ReceivedFds.Count > 0 then
-                    let fd = client.ReceivedFds.Dequeue()
-                    Handlers.primarySelectionOfferReceive client state objectId payload payloadOff fd
-                else
-                    printfn "[proto] primary_selection_offer.receive missing fd"
-            | 1us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown zwp_primary_selection_offer_v1 opcode %d" opcode
+        // Primary selection is handled in Composit.Desktop.DataExchange (DataDispatch).
 
         // ====================================================================
         // Pointer Constraints
@@ -4015,15 +3806,18 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | _ -> printfn "[proto] Unknown zwp_text_input_manager_v3 opcode %d" opcode
 
         | TextInputObj _ ->
+            // zwp_text_input_v3 requests: destroy=0, enable=1, disable=2,
+            // set_surrounding_text=3, set_text_change_cause=4, set_content_type=5,
+            // set_cursor_rectangle=6, commit=7
             match opcode with
-            | 0us -> Handlers.textInputEnable client state objectId
-            | 1us -> Handlers.textInputDisable client state objectId
-            | 2us -> Handlers.textInputSetSurroundingText client state objectId payload payloadOff
-            | 3us -> Handlers.textInputSetTextChangeCause client state objectId payload payloadOff
-            | 4us -> Handlers.textInputSetContentType client state objectId payload payloadOff
-            | 5us -> Handlers.textInputSetCursorRectangle client state objectId payload payloadOff
-            | 6us -> Handlers.textInputCommit client state objectId
-            | 7us -> ()  // destroy
+            | 0us -> ()  // destroy
+            | 1us -> Handlers.textInputEnable client state objectId
+            | 2us -> Handlers.textInputDisable client state objectId
+            | 3us -> Handlers.textInputSetSurroundingText client state objectId payload payloadOff
+            | 4us -> Handlers.textInputSetTextChangeCause client state objectId payload payloadOff
+            | 5us -> Handlers.textInputSetContentType client state objectId payload payloadOff
+            | 6us -> Handlers.textInputSetCursorRectangle client state objectId payload payloadOff
+            | 7us -> Handlers.textInputCommit client state objectId
             | _ -> printfn "[proto] Unknown zwp_text_input_v3 opcode %d" opcode
 
         // ====================================================================
@@ -4073,6 +3867,10 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 0us -> ()  // destroy
             | _ -> printfn "[proto] Unknown zxdg_output_v1 opcode %d" opcode
 
+        // wlr foreign-toplevel management — handled in Composit.Desktop.ForeignToplevel.
+        | ForeignToplevelManager | ForeignToplevelHandleObj _ ->
+            state.ForeignToplevelDispatch client state objectId opcode payload payloadOff
+
         | _ ->
             printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode
 
@@ -4082,6 +3880,7 @@ let createClient fd =
         Fd = fd
         Objects = Map.empty.Add(1u, Display)  // Object 1 is always wl_display
         NextId = 2u
+        NextServerId = 0xff000000u
         SendBuffer = Array.zeroCreate<byte> 4096
         SendOffset = 0
         FdsToSend = System.Collections.Generic.Queue<int>()
@@ -4110,10 +3909,14 @@ let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) 
 // ============================================================================
 
 /// Find the client that owns a surface
-let findClientForSurface (clients: Client list) (surfaceId: uint32) =
+/// Find the client that owns a surface. Matches by reference, not just id:
+/// surface ids are per-client and collide across clients, so an id-only lookup
+/// returns whichever client happens to be first — delivering pointer/keyboard
+/// events to the wrong client. The id is still used for a fast first probe.
+let findClientForSurface (clients: Client list) (surface: WlSurface) =
     clients |> List.tryFind (fun c ->
-        match c.Objects.TryFind(surfaceId) with
-        | Some (Surface _) -> true
+        match c.Objects.TryFind(surface.Id) with
+        | Some (Surface s) -> obj.ReferenceEquals(s, surface)
         | _ -> false)
 
 /// Find keyboard object for a client
@@ -4133,79 +3936,6 @@ let findPointerForClient (client: Client) =
         match obj with
         | PointerObj ptr -> Some ptr
         | _ -> None)
-
-/// Send keyboard enter event to focused surface
-/// Send selection offer to a client
-let sendSelectionOffer (client: Client) (state: CompositorState) =
-    match state.CurrentSelection with
-    | None -> ()
-    | Some source ->
-        // Find client's data device
-        let dataDevice =
-            client.Objects
-            |> Map.toSeq
-            |> Seq.tryPick (fun (_, obj) ->
-                match obj with
-                | DataDeviceObj d -> Some d
-                | _ -> None)
-        match dataDevice with
-        | None -> ()
-        | Some device ->
-            // Create a new data_offer
-            let offerId = client.NextId
-            client.NextId <- client.NextId + 1u
-            let offer = { WlDataOffer.Id = offerId; Source = Some source }
-            client.Objects <- client.Objects.Add(offerId, DataOfferObj offer)
-
-            let mutable off = 0
-            // Send data_device.data_offer
-            off <- Events.dataDeviceDataOffer client.SendBuffer off device.Id offerId
-
-            // Send data_offer.offer for each mime type
-            for mime in source.MimeTypes do
-                off <- Events.dataOfferOffer client.SendBuffer off offerId mime
-
-            // Send data_device.selection
-            off <- Events.dataDeviceSelection client.SendBuffer off device.Id offerId
-
-            client.SendOffset <- off
-            printfn "[clipboard] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
-
-/// Send primary selection offer to a client
-let sendPrimarySelectionOffer (client: Client) (state: CompositorState) =
-    match state.CurrentPrimarySelection with
-    | None -> ()
-    | Some source ->
-        // Find client's primary selection device
-        let device =
-            client.Objects
-            |> Map.toSeq
-            |> Seq.tryPick (fun (_, obj) ->
-                match obj with
-                | PrimarySelectionDeviceObj d -> Some d
-                | _ -> None)
-        match device with
-        | None -> ()
-        | Some dev ->
-            // Create a new primary selection offer
-            let offerId = client.NextId
-            client.NextId <- client.NextId + 1u
-            let offer = { WlPrimarySelectionOffer.Id = offerId; Source = Some source }
-            client.Objects <- client.Objects.Add(offerId, PrimarySelectionOfferObj offer)
-
-            let mutable off = 0
-            // Send data_offer event
-            off <- Events.primarySelectionDeviceDataOffer client.SendBuffer off dev.Id offerId
-
-            // Send offer events for each mime type
-            for mime in source.MimeTypes do
-                off <- Events.primarySelectionOfferOffer client.SendBuffer off offerId mime
-
-            // Send selection event
-            off <- Events.primarySelectionDeviceSelection client.SendBuffer off dev.Id offerId
-
-            client.SendOffset <- off
-            printfn "[primary-selection] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
 
 /// Find touch object for a client
 let findTouchForClient (client: Client) =

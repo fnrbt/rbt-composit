@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Composit Remote Desktop</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; min-height: 100vh; font-family: system-ui, sans-serif; color: #e0e0e0; overflow: auto; }
+body.zoomed { align-items: flex-start; }
+#topbar { position: sticky; top: 0; z-index: 20; align-self: stretch; display: flex; align-items: center; gap: 10px; padding: 8px; background: #1a1a2e; }
+#status { padding: 8px 16px; font-size: 14px; background: #16213e; border-radius: 4px; }
+#zoomControl { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; background: #16213e; border-radius: 4px; user-select: none; }
+#zoomToggle { width: 16px; height: 16px; }
+#container { position: relative; overflow: hidden; }
+canvas {
+  display: block;
+  background: #000;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+#overlay { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; pointer-events: none; }
+#overlay.hidden { display: none; }
+.stats { position: fixed; top: 8px; right: 8px; font-size: 12px; background: rgba(0,0,0,0.7); padding: 8px; border-radius: 4px; font-family: monospace; }
+</style>
+</head>
+<body>
+
+<div id="topbar">
+  <div id="status">Connecting...</div>
+  <label id="zoomControl">
+    <input id="zoomToggle" type="checkbox">
+    <span>Zoom</span>
+  </label>
+</div>
+<div id="container">
+  <canvas id="display" width="1920" height="1080"></canvas>
+  <div id="overlay">
+    <p>Click to interact</p>
+  </div>
+</div>
+<div class="stats" id="stats"></div>
+
+<script>
+'use strict';
+
+const canvas = document.getElementById('display');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+const statusEl = document.getElementById('status');
+const overlayEl = document.getElementById('overlay');
+const statsEl = document.getElementById('stats');
+const zoomToggleEl = document.getElementById('zoomToggle');
+const clientBuild = 'desktop-client 2026-05-20.2';
+const urlParams = new URLSearchParams(location.search);
+const zoomQuery = (urlParams.get('zoom') || '').toLowerCase();
+const zoomParam = Number.parseFloat(zoomQuery);
+const zoomScale = Number.isFinite(zoomParam) && zoomParam > 0 ? zoomParam : 1;
+let zoomEnabled = !(zoomQuery === '0' || zoomQuery === 'off' || zoomQuery === 'false' || urlParams.get('fit') === 'contain');
+let initialFocusApplied = false;
+zoomToggleEl.checked = zoomEnabled;
+document.body.classList.toggle('zoomed', zoomEnabled);
+
+// Connection state
+let ws = null;
+let decoder = null;
+let frameCount = 0;
+let lastFpsTime = performance.now();
+let fps = 0;
+let connected = false;
+let decoderMode = urlParams.get('decoder') === 'annexb' ? 'annexb' : 'avcc';
+let decoderErrorCount = 0;
+let lastDecoderError = '';
+let reconnectDelayMs = 2000;
+let reconnectTimer = null;
+let lastKeyframeRequestTime = 0;
+let compatAllKeyframes = false;
+let decodedFrameTotal = 0;
+let videoMessageTotal = 0;
+let lastOutputTime = 0;
+let lastVideoMessageTime = 0;
+let submittedChunkTotal = 0;
+let decoderConfiguredTime = 0;
+let lastSubmittedTime = 0;
+let noOutputRecoveryCount = 0;
+let usingBitmapFallback = false;
+let bitmapBufferCanvas = document.createElement('canvas');
+let bitmapBufferCtx = bitmapBufferCanvas.getContext('2d');
+bitmapBufferCtx.imageSmoothingEnabled = false;
+
+function closeDecoder() {
+  if (decoder) {
+    try { decoder.close(); } catch (_) {}
+    decoder = null;
+  }
+}
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delayMs);
+}
+
+function requestFreshKeyframe(message, force = false) {
+  const now = performance.now();
+  if (!force && now - lastKeyframeRequestTime < 350) return;
+  lastKeyframeRequestTime = now;
+  waitingForKeyframe = true;
+  submittedChunkTotal = 0;
+  decoderConfiguredTime = 0;
+  lastSubmittedTime = 0;
+  closeDecoder();
+  statusEl.textContent = message + ' - requesting keyframe';
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(new Uint8Array([0x06]));
+    } catch (_) {
+      scheduleReconnect(150);
+    }
+  } else {
+    scheduleReconnect(150);
+  }
+}
+
+function enableCompatibilityStream(message) {
+  if (!compatAllKeyframes) {
+    compatAllKeyframes = true;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(new Uint8Array([0x07, 0x01])); } catch (_) {}
+    }
+  }
+  requestFreshKeyframe(message + ' - using all-keyframe compatibility stream', true);
+}
+
+function enableBitmapFallback(message) {
+  if (!usingBitmapFallback) {
+    usingBitmapFallback = true;
+    closeDecoder();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(new Uint8Array([0x08, 0x01])); } catch (_) {}
+    }
+  }
+  waitingForKeyframe = false;
+  statusEl.textContent = message + ' - bitmap fallback';
+}
+
+
+// ---- WebSocket Connection ----
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const basePath = location.pathname.replace(/\/+$/, '');
+  const url = proto + '//' + location.host + basePath + '/ws';
+  statusEl.textContent = 'Connecting to ' + url + '...';
+
+  ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    statusEl.textContent = 'Connected - waiting for video...';
+    connected = true;
+    decoderErrorCount = 0;
+    lastDecoderError = '';
+    compatAllKeyframes = false;
+    decodedFrameTotal = 0;
+    videoMessageTotal = 0;
+    lastOutputTime = performance.now();
+    lastVideoMessageTime = 0;
+    submittedChunkTotal = 0;
+    decoderConfiguredTime = 0;
+    lastSubmittedTime = 0;
+    noOutputRecoveryCount = 0;
+    usingBitmapFallback = false;
+    // Release all modifier keys to clear any stale compositor state from previous sessions
+    for (const sc of [29, 97, 42, 54, 56, 100, 125, 126]) sendKey(sc, false);
+    if (urlParams.get('bitmap') === '1') {
+      enableBitmapFallback('Bitmap mode requested');
+    } else {
+      initDecoder();
+    }
+  };
+
+  ws.onmessage = (evt) => {
+    if (evt.data instanceof Blob) {
+      evt.data.arrayBuffer().then(ab => {
+        const arr = new Uint8Array(ab);
+    handleBinaryMessage(arr);
+      });
+      return;
+    }
+    if (evt.data instanceof ArrayBuffer) {
+      const arr = new Uint8Array(evt.data);
+handleBinaryMessage(arr);
+    }
+  };
+
+  ws.onclose = () => {
+    statusEl.textContent = 'Disconnected. Reconnecting...';
+    connected = false;
+    closeDecoder();
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = 2000;
+    scheduleReconnect(delay);
+  };
+
+  ws.onerror = () => {
+    statusEl.textContent = 'Connection error';
+  };
+}
+
+// ---- H.264 Decoder (WebCodecs, AVCC format) ----
+
+// Parse Annex B NAL units: split by start codes (00 00 00 01 or 00 00 01)
+function parseNALUnits(data) {
+  const units = [];
+  let i = 0;
+  while (i < data.length - 3) {
+    // Find start code
+    if (data[i] === 0 && data[i+1] === 0) {
+      let scLen;
+      if (data[i+2] === 1) scLen = 3;
+      else if (data[i+2] === 0 && i + 3 < data.length && data[i+3] === 1) scLen = 4;
+      else { i++; continue; }
+      const nalStart = i + scLen;
+      // Find next start code or end
+      let nalEnd = data.length;
+      for (let j = nalStart + 1; j < data.length - 3; j++) {
+        if (data[j] === 0 && data[j+1] === 0 && (data[j+2] === 1 || (data[j+2] === 0 && j + 3 < data.length && data[j+3] === 1))) {
+          nalEnd = j;
+          break;
+        }
+      }
+      units.push(data.subarray(nalStart, nalEnd));
+      i = nalEnd;
+    } else {
+      i++;
+    }
+  }
+  return units;
+}
+
+// Convert NAL units to AVCC format (4-byte length prefix per NAL)
+function nalUnitsToAVCC(units) {
+  let totalLen = 0;
+  for (const u of units) totalLen += 4 + u.length;
+  const out = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const u of units) {
+    out[offset] = (u.length >> 24) & 0xff;
+    out[offset+1] = (u.length >> 16) & 0xff;
+    out[offset+2] = (u.length >> 8) & 0xff;
+    out[offset+3] = u.length & 0xff;
+    out.set(u, offset + 4);
+    offset += 4 + u.length;
+  }
+  return out;
+}
+
+// Build AVCDecoderConfigurationRecord from SPS and PPS NAL units
+function buildAVCConfig(sps, pps) {
+  const len = 11 + sps.length + pps.length;
+  const buf = new Uint8Array(len);
+  buf[0] = 1; // configurationVersion
+  buf[1] = sps[1]; // AVCProfileIndication
+  buf[2] = sps[2]; // profile_compatibility
+  buf[3] = sps[3]; // AVCLevelIndication
+  buf[4] = 0xff; // lengthSizeMinusOne = 3 (4-byte lengths)
+  buf[5] = 0xe1; // numOfSequenceParameterSets = 1
+  buf[6] = (sps.length >> 8) & 0xff;
+  buf[7] = sps.length & 0xff;
+  buf.set(sps, 8);
+  buf[8 + sps.length] = 1; // numOfPictureParameterSets = 1
+  buf[9 + sps.length] = (pps.length >> 8) & 0xff;
+  buf[10 + sps.length] = pps.length & 0xff;
+  buf.set(pps, 11 + sps.length);
+  return buf;
+}
+
+let decoderDescription = null; // AVCDecoderConfigurationRecord
+let decoderCodec = null;
+
+async function initDecoder() {
+  if (!('VideoDecoder' in window)) {
+    if (!window.isSecureContext) {
+      statusEl.textContent = 'Error: WebCodecs requires HTTPS. Use https:// to connect.';
+    } else {
+      statusEl.textContent = 'Error: WebCodecs API not available in this browser';
+    }
+    return;
+  }
+
+  statusEl.textContent = 'Waiting for keyframe to configure decoder...';
+}
+
+function createDecoder(description, sps) {
+  // Build codec string from SPS: avc1.PPCCLL (profile_idc, constraint, level_idc)
+  const codec = 'avc1.' + [sps[1], sps[2], sps[3]].map(b => b.toString(16).padStart(2, '0')).join('');
+
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close();
+
+      frameCount++;
+      decodedFrameTotal++;
+      noOutputRecoveryCount = 0;
+      lastOutputTime = performance.now();
+      statusEl.textContent = 'Streaming';
+      overlayEl.classList.add('hidden');
+      const now = performance.now();
+      if (now - lastFpsTime >= 1000) {
+        fps = frameCount;
+        frameCount = 0;
+        lastFpsTime = now;
+      }
+    },
+    error: (e) => {
+      console.error('Decoder error:', e);
+      decoderErrorCount++;
+      lastDecoderError = e.message || String(e);
+      const failedMode = decoderMode;
+      decoderMode = failedMode === 'avcc' ? 'annexb' : 'avcc';
+      const message = 'Decoder error in ' + failedMode + ': ' + lastDecoderError + ' - retrying ' + decoderMode;
+      if (decoderErrorCount >= 2) enableCompatibilityStream(message);
+      else requestFreshKeyframe(message);
+    }
+  });
+
+  const config = {
+    codec,
+    codedWidth: canvas.width,
+    codedHeight: canvas.height,
+    optimizeForLatency: true,
+  };
+  if (decoderMode === 'avcc') {
+    config.description = description;
+    config.avc = { format: 'avc' };
+  } else {
+    config.avc = { format: 'annexb' };
+  }
+
+  try {
+    decoder.configure(config);
+  } catch (e) {
+    console.error('Decoder configure error:', e);
+    try { decoder.close(); } catch (_) {}
+    decoder = null;
+    decoderErrorCount++;
+    lastDecoderError = e.message || String(e);
+    decoderMode = decoderMode === 'avcc' ? 'annexb' : 'avcc';
+    const message = 'Decoder configure failed: ' + lastDecoderError + ' - retrying ' + decoderMode;
+    if (decoderErrorCount >= 2) enableCompatibilityStream(message);
+    else requestFreshKeyframe(message);
+    return false;
+  }
+
+  decoderCodec = codec;
+  decoderConfiguredTime = performance.now();
+  submittedChunkTotal = 0;
+  lastSubmittedTime = 0;
+  console.log('Decoder configured with ' + codec + ' mode=' + decoderMode);
+  statusEl.textContent = 'Decoder ready (' + codec + ', ' + decoderMode + ')';
+  return true;
+}
+
+function drawBitmapFrame(data) {
+  if (data.length < 9) return;
+  const w = data[1] | (data[2] << 8);
+  const h = data[3] | (data[4] << 8);
+  const payload = data.subarray(9);
+  if (w <= 0 || h <= 0 || payload.length < w * h * 4) return;
+
+  if (bitmapBufferCanvas.width !== w || bitmapBufferCanvas.height !== h) {
+    bitmapBufferCanvas.width = w;
+    bitmapBufferCanvas.height = h;
+  }
+
+  const pixels = new Uint8ClampedArray(w * h * 4);
+  pixels.set(payload.subarray(0, pixels.length));
+  bitmapBufferCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(bitmapBufferCanvas, 0, 0, canvas.width, canvas.height);
+
+  frameCount++;
+  decodedFrameTotal++;
+  lastOutputTime = performance.now();
+  statusEl.textContent = 'Streaming bitmap fallback';
+  overlayEl.classList.add('hidden');
+  const now = performance.now();
+  if (now - lastFpsTime >= 1000) {
+    fps = frameCount;
+    frameCount = 0;
+    lastFpsTime = now;
+  }
+}
+
+// ---- Cursor Shape Mapping (wp_cursor_shape_v1 enum → CSS cursor) ----
+
+const cursorMap = {
+  0: 'none', 1: 'default', 2: 'context-menu', 3: 'help', 4: 'pointer',
+  5: 'progress', 6: 'wait', 7: 'cell', 8: 'crosshair', 9: 'text',
+  10: 'vertical-text', 11: 'alias', 12: 'copy', 13: 'move', 14: 'no-drop',
+  15: 'not-allowed', 16: 'grab', 17: 'grabbing', 18: 'e-resize', 19: 'n-resize',
+  20: 'ne-resize', 21: 'nw-resize', 22: 's-resize', 23: 'se-resize',
+  24: 'sw-resize', 25: 'w-resize', 26: 'ew-resize', 27: 'ns-resize',
+  28: 'nesw-resize', 29: 'nwse-resize', 30: 'col-resize', 31: 'row-resize',
+  32: 'all-scroll', 33: 'zoom-in', 34: 'zoom-out', 255: 'default'
+};
+
+// ---- Message Handling ----
+
+let waitingForKeyframe = true;
+
+function handleBinaryMessage(data) {
+  if (data.length < 2) return;
+
+  const msgType = data[0];
+
+  // Cursor shape update (type 0x01)
+  if (msgType === 0x01) {
+    currentCursorShape = data[1];
+    currentCursorCss = cursorMap[currentCursorShape] || 'default';
+    container.style.cursor = currentCursorCss;
+    return;
+  }
+
+  if (msgType === 0x02) {
+    videoMessageTotal++;
+    lastVideoMessageTime = performance.now();
+    drawBitmapFrame(data);
+    return;
+  }
+
+  // Pointer warp update (type 0x03)
+  if (msgType === 0x03 && data.length >= 5) {
+    // Browsers cannot move the host cursor for normal pages. Do not synthesize
+    // a second cursor here; the compositor-side pointer will resync on the next
+    // real mouse event.
+    return;
+  }
+
+  if (msgType !== 0x00 || data.length < 6) return; // Only handle video messages
+  if (usingBitmapFallback) return;
+  videoMessageTotal++;
+  lastVideoMessageTime = performance.now();
+
+  const frameType = data[1]; // 0=IDR, 1=P-frame
+  const isKeyframe = frameType === 0;
+
+  // Skip P-frames until we have a decoder
+  if (waitingForKeyframe && !isKeyframe) return;
+
+  const timestampMs = data[2] | (data[3] << 8) | (data[4] << 16) | (data[5] << 24);
+  const annexBData = data.subarray(6);
+  const nalUnits = parseNALUnits(annexBData);
+
+  if (isKeyframe) {
+    // Extract SPS (type 7) and PPS (type 8) from keyframe
+    const sps = nalUnits.find(u => (u[0] & 0x1f) === 7);
+    const pps = nalUnits.find(u => (u[0] & 0x1f) === 8);
+    if (sps && pps) {
+      const desc = buildAVCConfig(sps, pps);
+      // Create or reconfigure decoder with fresh SPS/PPS
+      if (!decoder || decoder.state === 'closed') {
+        if (!createDecoder(desc, sps)) return;
+      }
+      decoderDescription = desc;
+      waitingForKeyframe = false;
+    } else {
+      console.warn('Keyframe missing SPS/PPS, skipping');
+      return;
+    }
+  }
+
+  if (!decoder || decoder.state === 'closed') return;
+
+  // Drop frames when decoder can't keep up — reset and wait for next keyframe
+  if (decoder.decodeQueueSize > 5 && !isKeyframe) {
+    return; // Skip P-frames when queue is backed up
+  }
+  if (decoder.decodeQueueSize > 10) {
+    // Queue is severely backed up even with keyframes — hard reset
+    decoder.reset();
+    decoder.configure({
+      codec: decoderCodec,
+      codedWidth: canvas.width,
+      codedHeight: canvas.height,
+      optimizeForLatency: true,
+      ...(decoderMode === 'avcc' ? { description: decoderDescription, avc: { format: 'avc' } } : { avc: { format: 'annexb' } }),
+    });
+    waitingForKeyframe = true;
+    return;
+  }
+
+  let chunkData;
+  if (decoderMode === 'annexb') {
+    chunkData = annexBData;
+  } else {
+    // Filter to video NAL units only (exclude SPS=7, PPS=8, SEI=6 for avc1)
+    const videoNals = nalUnits.filter(u => {
+      const type = u[0] & 0x1f;
+      return type !== 7 && type !== 8 && type !== 6;
+    });
+    if (videoNals.length === 0) return;
+    chunkData = nalUnitsToAVCC(videoNals);
+  }
+
+  try {
+    const chunk = new EncodedVideoChunk({
+      type: isKeyframe ? 'key' : 'delta',
+      timestamp: timestampMs * 1000,
+      data: chunkData,
+    });
+    decoder.decode(chunk);
+    submittedChunkTotal++;
+    lastSubmittedTime = performance.now();
+
+    if (isKeyframe) {
+      statusEl.textContent = decodedFrameTotal > 0 ? 'Streaming' : 'Decoding video...';
+    }
+  } catch (e) {
+    console.error('Decode error:', e);
+    decoderErrorCount++;
+    lastDecoderError = e.message || String(e);
+    statusEl.textContent = 'Decode error: ' + lastDecoderError;
+    waitingForKeyframe = true;
+    if (decoderErrorCount >= 2) enableCompatibilityStream('Decode submit failed: ' + lastDecoderError);
+    else requestFreshKeyframe('Decode submit failed: ' + lastDecoderError);
+  }
+}
+
+// ---- Input Handling ----
+
+let inputSentCount = 0;
+let currentCursorCss = 'default';
+let currentCursorShape = 1;
+
+function clampCanvasX(x) {
+  return Math.max(0, Math.min(canvas.width - 1, x));
+}
+
+function clampCanvasY(y) {
+  return Math.max(0, Math.min(canvas.height - 1, y));
+}
+
+function eventCanvasCoords(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: clampCanvasX(Math.round((e.clientX - rect.left) * canvas.width / rect.width)),
+    y: clampCanvasY(Math.round((e.clientY - rect.top) * canvas.height / rect.height)),
+    rect
+  };
+}
+
+function updatePointerFromEvent(e, sendMove = true) {
+  const p = eventCanvasCoords(e);
+  if (sendMove) sendMouseMove(p.x, p.y);
+}
+
+function sendInput(data) {
+  if (!connected || !ws || ws.readyState !== 1) return;
+  ws.send(data);
+  inputSentCount++;
+}
+
+// Mouse move (absolute coordinates)
+function sendMouseMove(x, y) {
+  const buf = new ArrayBuffer(5);
+  const view = new DataView(buf);
+  view.setUint8(0, 1); // MouseMove
+  view.setInt16(1, x, true);
+  view.setInt16(3, y, true);
+  sendInput(buf);
+}
+
+// Mouse button
+function sendMouseButton(button, pressed) {
+  const buf = new ArrayBuffer(3);
+  const view = new DataView(buf);
+  view.setUint8(0, 2); // MouseButton
+  // Map browser button to evdev: 0=left(1), 1=middle(3), 2=right(2)
+  const btnMap = [1, 3, 2];
+  view.setUint8(1, btnMap[button] || 1);
+  view.setUint8(2, pressed ? 1 : 0);
+  sendInput(buf);
+}
+
+// Key down/up
+function sendKey(scancode, down) {
+  const buf = new ArrayBuffer(5);
+  const view = new DataView(buf);
+  view.setUint8(0, down ? 3 : 4); // KeyDown or KeyUp
+  view.setUint32(1, scancode, true);
+  sendInput(buf);
+}
+
+// Scroll
+function sendScroll(dx, dy) {
+  const buf = new ArrayBuffer(5);
+  const view = new DataView(buf);
+  view.setUint8(0, 5); // Scroll
+  view.setInt16(1, dx, true);
+  view.setInt16(3, dy, true);
+  sendInput(buf);
+}
+
+// ---- Browser Key → Linux Evdev Scancode Mapping ----
+
+const keyMap = {
+  'Escape': 1, 'Digit1': 2, 'Digit2': 3, 'Digit3': 4, 'Digit4': 5,
+  'Digit5': 6, 'Digit6': 7, 'Digit7': 8, 'Digit8': 9, 'Digit9': 10,
+  'Digit0': 11, 'Minus': 12, 'Equal': 13, 'Backspace': 14, 'Tab': 15,
+  'KeyQ': 16, 'KeyW': 17, 'KeyE': 18, 'KeyR': 19, 'KeyT': 20,
+  'KeyY': 21, 'KeyU': 22, 'KeyI': 23, 'KeyO': 24, 'KeyP': 25,
+  'BracketLeft': 26, 'BracketRight': 27, 'Enter': 28, 'ControlLeft': 29,
+  'KeyA': 30, 'KeyS': 31, 'KeyD': 32, 'KeyF': 33, 'KeyG': 34,
+  'KeyH': 35, 'KeyJ': 36, 'KeyK': 37, 'KeyL': 38, 'Semicolon': 39,
+  'Quote': 40, 'Backquote': 41, 'ShiftLeft': 42, 'Backslash': 43,
+  'KeyZ': 44, 'KeyX': 45, 'KeyC': 46, 'KeyV': 47, 'KeyB': 48,
+  'KeyN': 49, 'KeyM': 50, 'Comma': 51, 'Period': 52, 'Slash': 53,
+  'ShiftRight': 54, 'NumpadMultiply': 55, 'AltLeft': 56, 'Space': 57,
+  'CapsLock': 58, 'F1': 59, 'F2': 60, 'F3': 61, 'F4': 62, 'F5': 63,
+  'F6': 64, 'F7': 65, 'F8': 66, 'F9': 67, 'F10': 68,
+  'NumLock': 69, 'ScrollLock': 70,
+  'Numpad7': 71, 'Numpad8': 72, 'Numpad9': 73, 'NumpadSubtract': 74,
+  'Numpad4': 75, 'Numpad5': 76, 'Numpad6': 77, 'NumpadAdd': 78,
+  'Numpad1': 79, 'Numpad2': 80, 'Numpad3': 81, 'Numpad0': 82,
+  'NumpadDecimal': 83, 'F11': 87, 'F12': 88,
+  'NumpadEnter': 96, 'ControlRight': 97, 'NumpadDivide': 98,
+  'AltRight': 100, 'Home': 102, 'ArrowUp': 103, 'PageUp': 104,
+  'ArrowLeft': 105, 'ArrowRight': 106, 'End': 107, 'ArrowDown': 108,
+  'PageDown': 109, 'Insert': 110, 'Delete': 111,
+  'MetaLeft': 125, 'MetaRight': 126, 'ContextMenu': 127,
+};
+
+// ---- Event Listeners ----
+
+const container = document.getElementById('container');
+let hasFocus = false;
+
+// Focus tracking — click on canvas to capture keyboard
+container.setAttribute('tabindex', '0');
+container.addEventListener('mouseenter', () => { container.focus(); });
+container.addEventListener('focus', () => { hasFocus = true; overlayEl.classList.add('hidden'); });
+container.addEventListener('blur', () => {
+  // Escape causes blur — refocus so keys keep reaching the compositor
+  if (connected) { setTimeout(() => container.focus(), 0); return; }
+  hasFocus = false;
+  if (decodedFrameTotal === 0) overlayEl.classList.remove('hidden');
+});
+
+// Mouse move — always absolute coordinates, no pointer lock needed
+container.addEventListener('mousemove', (e) => {
+  updatePointerFromEvent(e, true);
+});
+
+// Mouse buttons
+container.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  container.focus();
+  updatePointerFromEvent(e, true);
+  sendMouseButton(e.button, true);
+});
+
+container.addEventListener('mouseup', (e) => {
+  e.preventDefault();
+  updatePointerFromEvent(e, true);
+  sendMouseButton(e.button, false);
+});
+
+// Context menu prevention
+container.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// Modifier sync — browser doesn't fire keyup when focus leaves the window (e.g. Alt+Tab),
+// so we track held modifiers and sync from the browser's event properties on every key event.
+const heldModifiers = { ctrl: false, shift: false, alt: false, meta: false };
+
+function releaseAllModifiers() {
+  if (heldModifiers.ctrl)  { heldModifiers.ctrl = false;  sendKey(29, false); }
+  if (heldModifiers.shift) { heldModifiers.shift = false; sendKey(42, false); }
+  if (heldModifiers.alt)   { heldModifiers.alt = false;   sendKey(56, false); }
+  if (heldModifiers.meta)  { heldModifiers.meta = false;  sendKey(125, false); }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseAllModifiers();
+});
+window.addEventListener('blur', () => releaseAllModifiers());
+
+function syncModifiers(e) {
+  if (e.ctrlKey !== heldModifiers.ctrl) {
+    heldModifiers.ctrl = e.ctrlKey;
+    sendKey(29, e.ctrlKey);  // LCtrl
+  }
+  if (e.shiftKey !== heldModifiers.shift) {
+    heldModifiers.shift = e.shiftKey;
+    sendKey(42, e.shiftKey);  // LShift
+  }
+  if (e.altKey !== heldModifiers.alt) {
+    heldModifiers.alt = e.altKey;
+    sendKey(56, e.altKey);  // LAlt
+  }
+  if (e.metaKey !== heldModifiers.meta) {
+    heldModifiers.meta = e.metaKey;
+    sendKey(125, e.metaKey);  // LMeta
+  }
+}
+
+// Keyboard — capture at document level to intercept browser shortcuts (Ctrl+D, etc.)
+document.addEventListener('keydown', (e) => {
+  if (!connected || !hasFocus) return;
+  syncModifiers(e);
+  const scancode = keyMap[e.code];
+  if (scancode !== undefined) {
+    e.preventDefault();
+    sendKey(scancode, true);
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  if (!connected || !hasFocus) return;
+  syncModifiers(e);
+  const scancode = keyMap[e.code];
+  if (scancode !== undefined) {
+    e.preventDefault();
+    sendKey(scancode, false);
+  }
+});
+
+// Scroll
+container.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  // Clamp to int16 range and send discrete scroll amounts
+  const dx = Math.max(-32768, Math.min(32767, Math.round(e.deltaX)));
+  const dy = Math.max(-32768, Math.min(32767, Math.round(e.deltaY)));
+  sendScroll(dx, dy);
+}, { passive: false });
+
+// ---- Stats Display ----
+
+setInterval(() => {
+  const streamMode = usingBitmapFallback ? 'bitmap' : (compatAllKeyframes ? 'all-IDR' : 'delta');
+  statsEl.textContent = `${clientBuild} | FPS: ${fps} | q: ${decoder?.decodeQueueSize||0} | rx: ${videoMessageTotal} | out: ${decodedFrameTotal} | ${decoderCodec || 'no codec'} | ${decoderMode} | ${streamMode} | errors: ${decoderErrorCount}${lastDecoderError ? ' | ' + lastDecoderError : ''}`;
+}, 1000);
+
+setInterval(() => {
+  const now = performance.now();
+  const receiving = connected && videoMessageTotal > 0 && now - lastVideoMessageTime < 2000;
+  const submittedNoOutput = receiving && !usingBitmapFallback && submittedChunkTotal > 0 && decodedFrameTotal === 0 && decoderConfiguredTime > 0 && now - decoderConfiguredTime > 1600;
+  if (submittedNoOutput) {
+    noOutputRecoveryCount++;
+    if (noOutputRecoveryCount === 1) {
+      decoderMode = decoderMode === 'avcc' ? 'annexb' : 'avcc';
+      requestFreshKeyframe('Decoder accepted chunks but produced no frames - retrying ' + decoderMode, true);
+    } else {
+      enableBitmapFallback('Decoder accepted chunks but produced no frames');
+    }
+    return;
+  }
+
+  const stalledAfterFirstFrame = receiving && decodedFrameTotal > 0 && !waitingForKeyframe && now - lastOutputTime > 1500;
+  if (stalledAfterFirstFrame) {
+    if (!compatAllKeyframes && decodedFrameTotal <= 2) {
+      enableCompatibilityStream('Video stalled after initial frame');
+    } else if (compatAllKeyframes && decodedFrameTotal <= 2) {
+      enableBitmapFallback('Video stalled after initial frame');
+    } else {
+      requestFreshKeyframe('Video stalled');
+    }
+  }
+}, 750);
+
+// ---- Auto-resize canvas to fit window ----
+
+function resizeCanvas() {
+  const maxW = window.innerWidth - 40;
+  const maxH = window.innerHeight - 80;
+  const maxScale = Math.min(maxW / canvas.width, maxH / canvas.height);
+  let scale = maxScale;
+
+  // wm2-style one-pixel geometry looks wrong when the canvas is shrunk to a
+  // fractional CSS size. Preserve pixel-aligned scales by default; use
+  // ?fit=contain to opt back into exact fit-to-window scaling.
+  if (zoomEnabled) {
+    scale = zoomScale;
+  } else if (urlParams.get('fit') !== 'contain') {
+    if (maxScale >= 0.9) scale = 1;
+    else if (maxScale >= 0.5) scale = 0.5;
+    else if (maxScale >= 1 / 3) scale = 1 / 3;
+    else if (maxScale >= 0.25) scale = 0.25;
+  }
+
+  let w = canvas.width * scale;
+  let h = canvas.height * scale;
+  canvas.style.width = Math.round(w) + 'px';
+  canvas.style.height = Math.round(h) + 'px';
+  document.body.classList.toggle('zoomed', zoomEnabled);
+
+  if (!initialFocusApplied && zoomEnabled && urlParams.get('focus') === 'wm2') {
+    initialFocusApplied = true;
+    const sourceX = 890;
+    const sourceY = 45;
+    requestAnimationFrame(() => {
+      window.scrollTo({
+        left: canvas.offsetLeft + sourceX * scale - 32,
+        top: canvas.offsetTop + sourceY * scale - 32
+      });
+    });
+  }
+
+}
+
+zoomToggleEl.addEventListener('change', () => {
+  zoomEnabled = zoomToggleEl.checked;
+  initialFocusApplied = false;
+  resizeCanvas();
+});
+
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ---- Start ----
+
+connect();
+
+</script>
+</body>
+</html>

@@ -14,6 +14,7 @@ open Composit.Backend
 open Composit.Display
 open Composit.DrmBackend
 open Composit.Compositor
+open Composit.Desktop
 open Composit.WindowDecorations
 open Composit.Libinput
 open Composit.Ui.Render
@@ -85,11 +86,27 @@ type GrabMode =
     | MoveGrab of toplevel: XdgToplevel * startX: float * startY: float * origX: int * origY: int
     | ResizeGrab of toplevel: XdgToplevel * startX: float * startY: float * origW: int * origH: int * edges: uint32
     | AppWindowMoveGrab of window: Composit.Ui.Apps.AppWindow * startX: float * startY: float * origX: int * origY: int
+    | AppWindowResizeGrab of window: Composit.Ui.Apps.AppWindow * startX: float * startY: float * origW: int * origH: int * edges: uint32
+    | Wm2ButtonGrab of window: Composit.Ui.Apps.SceneWindow * startMs: int64 * deleteArmed: bool
 
-/// Drag and drop state
-type DragState =
-    | NoDrag
-    | Dragging of source: WlDataSource option * origin: WlSurface * icon: WlSurface option * serial: uint32 * enterSurface: WlSurface option
+type Wm2MenuAction =
+    | Wm2MenuNew
+    | Wm2MenuRestoreWindow of id: int
+    | Wm2MenuExit
+
+type Wm2MenuItem = {
+    Label: string
+    Action: Wm2MenuAction
+    AlignRight: bool
+}
+
+type Wm2MenuState = {
+    X: int
+    Y: int
+    Width: int
+    EntryHeight: int
+    Items: Wm2MenuItem list
+}
 
 type Server = {
     Loop: IoUringEventLoop
@@ -114,8 +131,6 @@ type Server = {
     mutable FbdevFd: int
     /// Current grab mode for interactive move/resize
     mutable Grab: GrabMode
-    /// Drag and drop state
-    mutable Drag: DragState
     /// Keyboard repeat state
     mutable RepeatKeycode: uint32 option
     mutable RepeatNextTime: int64  // Unix milliseconds for next repeat
@@ -128,6 +143,12 @@ type Server = {
     AppWindows: AppWindowManager
     /// Unified z-order for all windows, first = front/top
     mutable SceneStack: SceneWindow list
+    /// wm2-style hidden/iconic windows, restored through the root menu
+    mutable HiddenWindows: SceneWindow list
+    /// Active wm2 root menu, if any
+    mutable Wm2Menu: Wm2MenuState option
+    /// Temporary cursor override used by wm2's long-hold delete affordance.
+    mutable Wm2CursorOverride: byte option
     /// Always-on-top panel, not in SceneStack
     mutable PanelWindow: AppWindow option
     /// Launcher popup, rendered on top of panel
@@ -141,6 +162,8 @@ type Server = {
     mutable Encoder: EncoderBackend option
     /// WebSocket server (for remote desktop)
     mutable WsServer: Composit.WebSocketServer.WsServer option
+    /// Direct UDP streaming server (for native remote desktop clients)
+    mutable StreamServer: Composit.Streaming.StreamingServer option
 }
 
 and EncoderBackend =
@@ -217,14 +240,14 @@ let ensurePointerFocus (state: CompositorState) (surface: WlSurface) (relX: int)
     if needsChange then
         match state.PointerFocusedSurface with
         | Some oldSurface ->
-            match findClientForSurface state.Clients oldSurface.Id with
+            match findClientForSurface state.Clients oldSurface with
             | Some oldClient ->
                 sendPointerLeave oldClient state oldSurface
                 sendPointerFrame oldClient
                 flushClient oldClient
             | None -> ()
         | None -> ()
-        match findClientForSurface state.Clients surface.Id with
+        match findClientForSurface state.Clients surface with
         | Some newClient ->
             sendPointerEnter newClient state surface relX relY
             sendPointerFrame newClient
@@ -263,6 +286,10 @@ let sendToClientWithFd (clientFd: int) (data: byte[]) (len: int) (sendFd: int) =
     msg.msg_controllen <- 24un
 
     Native.sendmsg(clientFd, &msg, 0) |> ignore
+    // Close our copy of the transferred fd: the receiver got a dup via SCM_RIGHTS.
+    // If we keep it open, a pipe's write-end never fully closes, so the reading
+    // end never sees EOF (e.g. clipboard/DnD data transfers hang or never flush).
+    Native.close(sendFd) |> ignore
 
 /// Save framebuffer as PPM (easily converted to PNG)
 let saveFramebufferAsPpm (path: string) (fb: byte[]) (width: int) (height: int) =
@@ -284,6 +311,84 @@ let saveFramebufferAsPpm (path: string) (fb: byte[]) (width: int) (height: int) 
             rgb.[dstOff + 2] <- fb.[srcOff]      // B
     file.Write(rgb, 0, rgb.Length)
     printfn "[screenshot] Saved %s (%dx%d)" path width height
+
+/// CRC32 (PNG polynomial) over a byte span.
+let private crc32Table =
+    let t = Array.zeroCreate<uint32> 256
+    for n in 0..255 do
+        let mutable c = uint32 n
+        for _ in 0..7 do
+            c <- if c &&& 1u <> 0u then 0xEDB88320u ^^^ (c >>> 1) else c >>> 1
+        t.[n] <- c
+    t
+
+let private crc32 (data: byte[]) =
+    let mutable c = 0xFFFFFFFFu
+    for b in data do
+        c <- crc32Table.[int ((c ^^^ uint32 b) &&& 0xFFu)] ^^^ (c >>> 8)
+    c ^^^ 0xFFFFFFFFu
+
+/// Save a BGRA framebuffer as a PNG (truecolor RGB), no external dependencies.
+/// Used by the headless e2e screenshot path — pure software, no video encoding.
+let saveFramebufferAsPng (path: string) (fb: byte[]) (width: int) (height: int) =
+    let beU32 (v: uint32) = [| byte (v >>> 24); byte (v >>> 16); byte (v >>> 8); byte v |]
+    let chunk (typ: string) (data: byte[]) =
+        let typeBytes = System.Text.Encoding.ASCII.GetBytes typ
+        let crc = crc32 (Array.append typeBytes data)
+        Array.concat [ beU32 (uint32 data.Length); typeBytes; data; beU32 crc ]
+
+    // Raw image: each row prefixed with filter byte 0, pixels as RGB (BGRA -> RGB).
+    let stride = width * 3
+    let raw = Array.zeroCreate<byte> (height * (stride + 1))
+    for y in 0..height-1 do
+        let rowOff = y * (stride + 1)
+        raw.[rowOff] <- 0uy  // filter: none
+        for x in 0..width-1 do
+            let s = (y * width + x) * 4
+            let d = rowOff + 1 + x * 3
+            raw.[d] <- fb.[s + 2]      // R
+            raw.[d + 1] <- fb.[s + 1]  // G
+            raw.[d + 2] <- fb.[s]      // B
+
+    let idat =
+        use ms = new System.IO.MemoryStream()
+        (use z = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Fastest)
+         z.Write(raw, 0, raw.Length))
+        ms.ToArray()
+
+    let ihdr = Array.concat [ beU32 (uint32 width); beU32 (uint32 height); [| 8uy; 2uy; 0uy; 0uy; 0uy |] ]
+    use file = System.IO.File.Create(path)
+    file.Write([| 0x89uy; 0x50uy; 0x4Euy; 0x47uy; 0x0Duy; 0x0Auy; 0x1Auy; 0x0Auy |], 0, 8)
+    let ihdrChunk = chunk "IHDR" ihdr
+    file.Write(ihdrChunk, 0, ihdrChunk.Length)
+    let idatChunk = chunk "IDAT" idat
+    file.Write(idatChunk, 0, idatChunk.Length)
+    let iendChunk = chunk "IEND" [||]
+    file.Write(iendChunk, 0, iendChunk.Length)
+    printfn "[screenshot] Saved PNG %s (%dx%d)" path width height
+
+/// Save a renderer framebuffer as PPM for direct paint fixtures.
+let saveRendererFramebufferAsPpm (path: string) (fb: Renderer.Types.Framebuffer) =
+    match Renderer.Types.Framebuffer.tryGetArray fb with
+    | None -> failwith "Renderer framebuffer is not array-backed"
+    | Some pixels ->
+        use file = System.IO.File.Create(path)
+        use writer = new System.IO.StreamWriter(file)
+        writer.WriteLine("P6")
+        writer.WriteLine($"{fb.W} {fb.H}")
+        writer.WriteLine("255")
+        writer.Flush()
+
+        let rgb = Array.zeroCreate<byte> (fb.W * fb.H * 3)
+        for y in 0 .. fb.H - 1 do
+            for x in 0 .. fb.W - 1 do
+                let p = pixels.[y * fb.W + x]
+                let dst = (y * fb.W + x) * 3
+                rgb.[dst] <- Renderer.Types.Pixel.r p
+                rgb.[dst + 1] <- Renderer.Types.Pixel.g p
+                rgb.[dst + 2] <- Renderer.Types.Pixel.b p
+        file.Write(rgb, 0, rgb.Length)
+        printfn "[fixture] Saved %s (%dx%d)" path fb.W fb.H
 
 /// Save a small thumbnail and output as base64 for serial extraction
 let saveFramebufferThumbnail (fb: byte[]) (width: int) (height: int) (scale: int) =
@@ -475,25 +580,282 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
 
 /// Compositor font (loaded once)
 let mutable private compositorFont : Text.FontData option = None
+let mutable private compositorBoldFont : Text.FontData option = None
 
 let getCompositorFont () =
     match compositorFont with
     | Some f -> f
     | None ->
-        let f = Text.loadFontFile "./NotoSans-Regular.ttf"
+        let fontPath =
+            [ System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
+              System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
+              System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
+            |> List.tryFind System.IO.File.Exists
+            |> Option.defaultValue "./NotoSans-Regular.ttf"
+        let f = Text.loadFontFile fontPath
         compositorFont <- Some f
         f
+
+let getCompositorBoldFont () =
+    match compositorBoldFont with
+    | Some f -> f
+    | None ->
+        let fontPath =
+            [ System.IO.Path.Combine(System.Environment.CurrentDirectory, "DejaVuSans-Bold.ttf")
+              System.IO.Path.Combine(AppContext.BaseDirectory, "DejaVuSans-Bold.ttf")
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" ]
+            |> List.tryFind System.IO.File.Exists
+        let f =
+            match fontPath with
+            | Some path -> Text.loadFontFile path
+            | None -> getCompositorFont()
+        compositorBoldFont <- Some f
+        f
+
+let private getMotifTitleFont () =
+    let fontPath = Environment.GetEnvironmentVariable("COMPOSIT_MOTIF_TITLE_FONT")
+    if not (String.IsNullOrWhiteSpace fontPath) && System.IO.File.Exists fontPath then
+        Text.loadFontFile fontPath
+    else
+        getCompositorBoldFont()
+
+let private motifEnvFloat (name: string) fallback =
+    let value = Environment.GetEnvironmentVariable(name)
+    if String.IsNullOrWhiteSpace value then
+        fallback
+    else
+        match Double.TryParse(value, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+        | true, parsed -> parsed
+        | false, _ -> fallback
+
+let private measuredTabWidth (theme: Composit.Ui.Theme.Theme) (title: string) (clientWidth: int) =
+    match theme.TabStyle with
+    | Composit.Ui.Theme.Tab ->
+        let outerWidth = clientWidth + theme.BorderWidth * 2
+        let font = getCompositorFont()
+        let titleTextWidth = int (Text.measureWidth font 12.0 title)
+        let controlsWidth = theme.ButtonSize * 3 + WindowDecorations.ButtonSpacing + 22
+        Some (min outerWidth (max (theme.ButtonSize * 3 + WindowDecorations.ButtonSpacing * 2 + 16) (titleTextWidth + controlsWidth)))
+    | _ -> None
+
+let private calculateDecorationGeometry (theme: Composit.Ui.Theme.Theme) (title: string) (contentX: int) (contentY: int) (contentWidth: int) (contentHeight: int) =
+    WindowDecorations.calculateGeometryForThemeWithTabWidth theme (measuredTabWidth theme title contentWidth) contentX contentY contentWidth contentHeight
+
+let private displayTitle (title: string) (appId: string) =
+    if String.IsNullOrWhiteSpace title then appId else title
+
+let private toplevelDecorationTheme (toplevel: XdgToplevel) =
+    match toplevel.DecorationTheme with
+    | Some theme -> theme
+    | None ->
+        Composit.Ui.Theme.decorationThemeFor {
+            Kind = Composit.Ui.Theme.WaylandClient
+            Title = displayTitle toplevel.Title toplevel.AppId
+            AppId = toplevel.AppId
+        }
+
+let private builtinDecorationTheme (window: AppWindow) =
+    match window.DecorationTheme with
+    | Some theme -> theme
+    | None ->
+        Composit.Ui.Theme.decorationThemeFor {
+            Kind = Composit.Ui.Theme.BuiltinApp
+            Title = window.Title
+            AppId = ""
+        }
 
 /// Lighten/darken a color by offset (clamped to 0-255)
 let private adjustColor (c: Color) (offset: int) : Color =
     let clamp v = byte (max 0 (min 255 v))
     Color.rgb (clamp (int c.R + offset)) (clamp (int c.G + offset)) (clamp (int c.B + offset))
 
+let private fillRectWithPaint (ctx: DrawContext) x y w h paint =
+    let p = [
+        PathSeg.MoveTo(vec2 x y)
+        PathSeg.LineTo(vec2 (x + w) y)
+        PathSeg.LineTo(vec2 (x + w) (y + h))
+        PathSeg.LineTo(vec2 x (y + h))
+        PathSeg.Close
+    ]
+    ctx.Emit(FillPath(p, paint, FillRule.NonZero))
+
+let private fillRendererRectWithPaint (ctx: DrawContext) (r: Renderer.Types.Rect) paint =
+    fillRectWithPaint ctx (float r.Pos.X) (float r.Pos.Y) (float r.Size.X) (float r.Size.Y) paint
+
+let private drawBevelBox (ctx: DrawContext) x y w h fillColor hi midHi midSh sh =
+    ctx.Emit(FillRect(rendererRect (float x) (float y) (float w) (float h), fillColor))
+    ctx.Emit(Line(vec2 (float x) (float y), vec2 (float (x + w - 1)) (float y), hi, 1.0<px>))
+    ctx.Emit(Line(vec2 (float x) (float (y + 1)), vec2 (float x) (float (y + h - 1)), hi, 1.0<px>))
+    ctx.Emit(Line(vec2 (float (x + 1)) (float (y + 1)), vec2 (float (x + w - 2)) (float (y + 1)), midHi, 1.0<px>))
+    ctx.Emit(Line(vec2 (float (x + 1)) (float (y + 2)), vec2 (float (x + 1)) (float (y + h - 2)), midHi, 1.0<px>))
+    ctx.Emit(Line(vec2 (float x) (float (y + h - 1)), vec2 (float (x + w - 1)) (float (y + h - 1)), sh, 1.0<px>))
+    ctx.Emit(Line(vec2 (float (x + w - 1)) (float y), vec2 (float (x + w - 1)) (float (y + h - 1)), sh, 1.0<px>))
+    ctx.Emit(Line(vec2 (float (x + 1)) (float (y + h - 2)), vec2 (float (x + w - 2)) (float (y + h - 2)), midSh, 1.0<px>))
+    ctx.Emit(Line(vec2 (float (x + w - 2)) (float (y + 1)), vec2 (float (x + w - 2)) (float (y + h - 2)), midSh, 1.0<px>))
+
+let private motifActiveMenuButtonRows = [|
+    "4A5E79536885536885536885536885536885536885536885536885536885536885536885536885536885536885536885536885"
+    "84A1C78AB1E585ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE3"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC598BCEA2C4F19EC1EF9EC1EF9EC1EF9EC1EF9EC1EF9EC1EF9EC1EF9EC1EF8DADD73D577A5588CC5588CC"
+    "84A1C76292D25588CC598BCE96BAEB5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB93D577A5588CC5588CC"
+    "84A1C76292D25588CC598BCE96BAEB5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB93D577A5588CC5588CC"
+    "84A1C76292D25588CC598BCE96BAEB5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB93D577A5588CC5588CC"
+    "84A1C76292D25588CC598BCE93B5E245679445679445679445679445679445679445679445679442618B3D577A5588CC5588CC"
+    "84A1C76292D25588CC5689CC6C97D1486DA0486DA0486DA0486DA0486DA0486DA0486DA0486DA0486DA04B74AC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+    "84A1C76292D25588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC"
+|]
+
+let private motifActiveMinButtonRows = [|
+    "5368855368855368855368855368855368855368855368855368855368855368855368855368855368855368855368854E627E"
+    "97BCEC85ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE3779CCD"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CCA2C4F19EC1EF9EC1EF9EC1EF6983A5486DA05588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC9EC1EF5588CC5588CC5588CC456694486DA05588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC9EC1EF5588CC5588CC5588CC456694486DA05588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC9EC1EF5588CC5588CC5588CC456694486DA05588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC9DBFEC4567944567944567943D5678486DA05588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC719DD7486DA0486DA0486DA0486DA0507DBA5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+|]
+
+let private motifActiveMaxButtonRows = [|
+    "5368855368855368855368855368855368855368855368855368855368855368855368855368855368855368855368854E627E"
+    "97BCEC85ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE385ADE3779CCD"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC8AB1E695BAEB95BAEB95BAEB95BAEB95BAEB95BAEB95BAEB95BAEB4A62845384C65588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB5E8FD0598BCE598BCE598BCE598BCE598BCE598BCE598BCE3B516F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB598BCE5588CC5588CC5588CC5588CC5588CC5588CC5588CC3A506F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC95BAEB4157773A506F3A506F3A506F3A506F3A506F3A506F3A506F35465F5383C55588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC598BCD5384C55383C55383C55383C55383C55383C55383C55383C55383C55487CB5588CC4F7DB9"
+    "85ADE35588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC5588CC4F7DB9"
+|]
+
+let private motifInactiveTopLeftRows = [|
+    "9C9C9C9898989C9C9C9F9F9F9D9D9D9D9D9D9B9B9B9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D9D7676766A6A6A9C9C9C"
+    "9D9D9DA2A2A29595959393939494949595959696969595959595959595959595959595959595959595959595959595959595959595959595959595959595957070706868689E9E9E"
+    "9C9C9C9595957070706E6E6E6F6F6F6F6F6F7070706F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F5959596A6A6A7D7D7D"
+    "9C9C9C9090906F6F6F6A6A6A5B5B5B5959595858585A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A4C4C4C595959666666"
+    "9C9C9C9393937070705B5B5B4F4F4F6868686A6A6A6969696969696969696969696969696969696969696969696969696969696969696969696969696969695757574F4F4F666666"
+    "9D9D9D9696966E6E6E5B5B5B6868688E8E8E8282828181818181818181818181818181818181818181818181818181818181818181818181818181818181816464646969698F8F8F"
+    "9D9D9D9A9A9A6D6D6D5959596969698181817070706F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F6F595959686868828282"
+    "9D9D9D9696966F6F6F5A5A5A6A6A6A8080807070707070707070707171717070706E6E6E7171717272726E6E6E6E6E6E6E6E6E7474746C6C6C7171717272725A5A5A696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707070707070706F6F6F7171716D6D6D6A6A6A6A6A6A7070707575757070706E6E6E7171716B6B6B6F6F6F5B5B5B696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706F6F6F7272726A6A6A7272727272727171717676766E6E6E6C6C6C7070706D6D6D7575756A6A6A6D6D6D5D5D5D696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706D6D6D8080807373737777777676767272727474747979797979797575757474746A6A6A7676766F6F6F585858696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707171719A9A9A8C8C8C8F8F8F9292929393939292928F8F8F9191919494948888884343436868687070705B5B5B696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706C6C6C9797977575756E6E6E6E6E6E6F6F6F6F6F6F7070706E6E6E717171727272363636717171727272585858696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707171719B9B9B6F6F6F6D6D6D7070707070707070707171716E6E6E7272726E6E6E3E3E3E7070707070705A5A5A696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706F6F6F9D9D9D6868686E6E6E7373737272726F6F6F7070707070707171716B6B6B3C3C3C6F6F6F6F6F6F5D5D5D696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707171719090905151514646464444444545454343434747474444444747474B4B4B3B3B3B7070706F6F6F595959696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706B6B6B7F7F7F6464646464646969696A6A6A6969696C6C6C6565656868686060606060607474746E6E6E575757696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706F6F6F7171716F6F6F6C6C6C6F6F6F6D6D6D6A6A6A6B6B6B6C6C6C7676766E6E6E7070707171717171715E5E5E696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707373736C6C6C7171716D6D6D6E6E6E7171717272727272727171716F6F6F6E6E6E717171707070696969585858696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070706F6F6F6B6B6B7272727373737070707070706D6D6D6F6F6F7171716A6A6A7171717070707272726C6C6C5A5A5A696969818181"
+    "9D9D9D9595957070705A5A5A6A6A6A8181817070707070707272726E6E6E7171716D6D6D7171717171716E6E6E6F6F6F6D6D6D7272726E6E6E6E6E6E7070705B5B5B696969818181"
+    "7676767272725A5A5A4D4D4D6A6A6A7474745A5A5A5858585C5C5C5858585C5C5C5959595B5B5B5959595A5A5A5A5A5A5959595B5B5B5B5B5B5A5A5A5C5C5C4C4C4C696969747474"
+    "6969696969696868685757577F7F7FA9A9A8959594959594959594959594959594959594959594959594959594959594959594959594959594959594959594959594AEAEADAAA9A9"
+|]
+
+let private motifInactiveLeftStripRows = [|
+    "818181656565959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A959594"
+    "7070705A5A5A8A8989"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+    "7070705A5A5A8B8988"
+|]
+
+let private motifDaveDevuTitleRows = [|
+    "5688CD5688CD5688CD5688CD5588CE5F94DA9ECBEBB2BFDF7B97CD5588CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5587CD5587CD5688CD5688CD5689CB5688CB5688CD5688CD5688CD5688CD5688CD5588CD5588CD5688CD5688CE5F94D89FCCEBB2BFDF7C96CD5688CC5688CD5587CC5587CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5588CD5489CD5588CD5588CC5488CC5588CD5688CD5688CD5688CD5488CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5688CD5688CD5688CD5688CD5688CC679CE0CEF7FEEEE3EC95A0CE5588CC5688CE5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5587CD568BD078ACE0ADCEEDCADCF0CBD9ECB6C3E0869ED25B88CC5688CD5688CD5688CD5688CD5688CD5588CD659CE0CEF7FEEDE3EB94A1CD5688CC5588CD5488CC5587CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5488CD5588CD5688CE6197D68EBDE6B6D1EDC8DAEFC7D4EAACB8DA688CCD5688CD5688CE5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5688CD5688CD5688CD5688CD5689CB679DE1CEF7FEEDE3EC95A0CE5688CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5992D797C8EED9E3F0BFCBE5A2BAE099BAE4B5D4F2DAE3EFABB1D66089CC5688CD5688CB5688CC5688CD5588CD669BE2CEF7FEEEE4EC95A1CD5688CC5588CD5588CD5587CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5687CC5488CD5688CD5688D078AEE6D2F1FBF3F5FBEFF6FCF9FBFBF6F6F9D2C4D95E87CB5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5688CD5790D597CBEFE4F2FAE4E2ECABB7E4D0F7FEEEE4EC95A1CE5688CE77B3E5C4DFF5E5F1F8F1F4F8E0E1EDA7B1D56289CD6CAAE2C8E6F9EEDDE47895CE5688CC5B95DDCAF1FAE4E1EB929CCD5689D073ABE2BBDCF5E8F2FBECEBF3BEC0DA688BCC5688CD568CD38AC0EBD5DCEA93A2D25F8CCE5B8BCC598ACE5E94D384B9EBD2DFEC9CA6D05888CC5790D597CBEFE4F2FAE4E2ECABB6E4D0F7FEEDE3EC95A0CE5688CC568AD17EB6E7CCE5F8EDF4FBE6E4EFABB3D6638ACD6CA9E2C7E6F9EEDEE57895CE5688CC5B95DDCAF2FAE3E2EC909DD286BDEADDF4FAD2C5DA698FCD558BDABDF1FAEBEBF2A2A4CF6CA0DA8FB0DA6F94CF5E92D499D4F5F8FDFDF4F1EA7F8BCB5C97D6A4D6F6F1EDEFA3ACD55D88CC5688CD5688CD5688CD5688CC5688CB5587CC5587CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5489D18CCAF1EEFAFCFBFAFAE6EAF8EDF6FCF8FCFEEDE4EB94A1CD5588D08BC7EED8E3F2C9D7EEC8DEF4EEFAFEF6EFF2ABADD25997DAB1DBF6F8F9F3A7A4D15A88CC6BB7EFF6FCFBD9D4E0708BCF75B1E6D4F0FBF9F5F7D6DDF0D8EDFAFCFCFDD8CBDA6489CC67A3DEBAD8ECA3ACD46298DAB1DBF5F3F8F9E0D9EDD3ECF6B4B6D996C9EDC0C5DD6D8ED18CCAF1EEFAFCFBFAF9E6E9F6EDF4FBF8FCFEEDE3EC94A0CF5589D183C2F0EBF8FDF8F2F5CFD9EEDEF1FCF8F3F5BBBAD66298DAB1DBF6F8F9F3A6A3D05988CC6BB7EFF6FCFBD9D4E06F8BD289C0ECE6FBFDDAC8DA6A8FCD5389DBC4F8FEF5F2F5A8A5CD5688CD5688CD5688CD5688CD76BEF0F3FBFEF5EDE87C8ACB5E98D8A8D9F8F8F2F1A7ADD55E88CC5688CD5688CD5688CD5788CD5588CD5489CD578BCE5A8BCE5989CD5688CC5688CC5688CD5889CD5688CD"
+    "5799DDBFE4F8FBFDFAC8B7D55789CD77B7EEECFDFDEDE3EA94A0CD5688CC6093D16A9AD477A4D983A9DBAADBF8FBF9F8C8C5DB6589D18AC4EEE7F8FBD8C4D85F8CD19DDEFDFAF5F7BBB4D35992D69FCFF2F3FCFACCC4DF7E9ED573A9E7E2FDFEF1EEF0959AD17DB3E7BFD1E58098D390CBF2E9E6ED9AACD89BD1F5F1F3F7B2ADD57EB3E8BECFE481A6DDBFE4F8FAFDF8C9B6D45689CC77B7EEECFEFEEDE3EC94A0CE5898DCBEE3F8F9FDF8BFB2D7719CD685B8EDE9FDFCE0D9E78295D28AC4EEE7F8FBD8C4D85F8CD19CDEFDFAF5F7BBB4D35688D189C0EDE6FCFDD9C7DB6A8FCE548ADAC4F8FEF5F2F5A8A5CD5688CD5688CD5689CE639DDDBAE5F8F8F7F8C6BAD45988CC5B91D386B9E6B7C7E2869ED25A88CC5688CD5688CD5688CD5688CD578ACF699EDB99C2E8BCCFE8A8B7DC779BD26894D26E9EDA92AFD65D88CC"
+    "5BA3E2CFEAFAFEFCF29B96CD5588CD669DE1D2F9FEEDE3EC94A0CE568DD288BFEBDCF1FAF2F0F7E1E9F6E7F4FCFDFBF9CDC9DE6B89CD66A8E4D0ECFBF8E5E6789DE1D4F9FDEEE9ED8D96CC5B99DAADDAF8FCFEFDF3F3F9EAEFF8E9EFF8E9EFF8E1E4F09EA5D486BBE9BCCAE17494D8ACDCF4D6C7DA5E8BCB5E9FE5DAF2F7B3ADD47BB2E5BCCEE485B0E2CEE9FAFEFCF29B96CD5588CD669DE2D2F9FDEDE3EC94A0CE5DA3E2CFEAFBFDFEFDF0F1F8E9EFF8E9EFF8E9EFF7D7D5E6889ACD66A8E5D0ECFBF7E6E6789DE1D3F8FDEEEAEE8D96CC5589D289C0ECE6FCFDD9C7DB6A8FCD538BDAC6F8FEF5F2F5A8A5CD5587CC578CD06FA5E0BAE0F7F0F1F6C8C2DA6589CC5488CC5587CC5688CD5688CD5488CD5588CD5688CD5688CD5688CD5688CD5E97D7A0D0F2DBE4F2D3E1F3DDEBF7E6EBF4D4DFF2DAE9F5C7C0D85C88CC"
+    "5A9EDFC8E7F9FCFCF4A69ECE5588CD6AA4E5DAFAFEEEE3EC95A0CE5A9EDFC7E7F8FCFBF6BCB6DA7BA3D9A2D8F8FCFBF8CDCADE6B89CC5691D9ABDBF5F6F9F6BECFF3F7FDFDDACEDC6588CB5996D9A7D5F5F8FDFAD2CDE596B1DC8DAEDC8DB0DF98B8DE7996D183B9E7BDCCE07895D6A3D9F4DCD2DF6E92CE6EAEEBE2F2F7BAB8DB99C6EBBBC5DF74A4E0C8E7F9FCFCF4A69ECE5688CE6AA3E5DBF9FEEDE3EC95A1CE5B9EDFC7E7F9FBFDF9C5C0E08CAFDB8DAFDD91B4DF94AFD96F8FCD5691D9ABDAF5F6FAF4BED0F2F6FCFCDACEDC6588CB5589D187BFEBE4FBFDE0CCDD6C90CC5997E0D9FBFEF5F2F5A8A5CD598DD179AEE3C5E4F7E9EAF2B8B9D8648ACB5688CD5587CC578CCF6C9ED882A5D76B92CF5788CC5688CD5688CD5688CD5688CD5D92D27CAADC7896D15D8FD273A6DD9EC2E8B8CCE7A7B8DD7092CE5588CD"
+    "558FD6A4D6F4F4FCFCDDD1E291AEDFA7D1F4F3FDFEEEE3EC95A0CE5A9EDFC6E7F9FCFBF5B5B3DA83AEE2C3E9FBFDFBF8CDCADD6B88CB5588CF7CBFEDE9F7FDF7F9FDFAF9F7B1A8D05688CC568CD388BFECE3F7FCE4DDEBA2B7DE90B3DF9EBFE6B2CADF768CCE74AEE3BFD4E78C9ED27CB8E9DBE9F2C1CCE9BEDBF4ECF7FBDFDEEDC1CFE792A3D35C90D6A4D6F4F4FBFCDDD2E292AFDEA8D1F5F3FDFEEDE3EC95A1CE578FD59ED1F3F2FBFBDCD2E696B2DD91B5E1A4C5E6A6BADB6C8ACC5588CF7CBFEDE9F7FDF8FAFDFAF9F8B1A9D05688CC5588CF7BB5E7DAF4FDF3E7ECA7BBE0A7D1F3F6FEFEF5F2F5A8A5CE6DA5E1C2E7FAF9FDFCEBE5EEB4C4E5A6C0E4A3BCDD738CCC5D96D69CCEF2E2E3EC9CA8D45D88CC5688CD5688CD5688CD5588CD5588CC5688CC5587CD5688CE5588CD5588CD5688CD5587CD5588CD5688CD"
+    "5588CE6AA7E0BDE0F7F4F9FBE4E5F1CBD6F0E4FAFEEEE4EC95A1CE568FD38EC3ECE0F2FBEEEBF2CBD6ECC3E0F9FCFBF9CDCADD6B88CB5587CC5D9EE2CFEEFBFDFEFEF4E9E87B8ECC5688CD5688CE6198D99AC7EDD9ECF8EBF1F8E6EDF6E3E9F2C5CBDF718ACC5F99DAAAD1EEBEC2DC729AD585B3E1AAC4E49EB2DD9BC1E5A3BADF839FD35F8BCC5688CE6AA7E0BDE0F7F4F9FBE4E5F1CBD6F0E4FAFDEDE3EC94A0CE5588CD67A0DDAAD1F1E3F1F9ECF1F8E6EDF7DFE5EFB2BADA698ACD5688CD5D9EE2CFEEFBFCFEFFF5E8E97B8FCC5688CD5688CD619ADBA9D4F4EDF6FBECEBF3CBD0EDDDFAFEF5F2F5A8A6D17CB3E8DDFAFFFEFEFEFDFEFEFDFDFEFDFDFEF7F5EE9193CB5F98D8A9DBF9FBF4F2A9AED55E88CC5688CD5688CD5688CD5588CD5488CD5587CC5587CC5688CD5588CD5588CD5688CD5688CD5688CD5688CD"
+    "5688CD568ACF6A9CD780A8DA82A4D77398D479A7DA80A1D5678FCD5688CD5D92D378A3DA83A7D97C9ED46C9CD884A8D9779AD15C88CC5688CD568BD174A3D984A9DB81A0D35B88CC5688CD5687CC5688CD5F92D374A1D882A8DA83A7D97DA1D66E95D05A88CC568AD073ACE3C2DEF1C6CBE38AA3D66E97D26797D78BBBE6B2C8E37E93CC5587CC5688CD568ACF6A9CD780A8DA82A4D77398D479A7DA80A1D5678ECD5688CC5688CE6295D579A3D983A9DA82A6D97A9FD46992CF5988CD5688CD568BD174A3D984A9DB82A0D25B88CC5688CD5688CD5689CF6698D67DA6DA82A4D77195D376A7DB82A5D86D90CE6094D47CA8DB85A9DB85A9DB85A9DB85A9DB84A7D6668BCC588CD06D9FD984A6D76D92CF5888CC5688CD5688CD5688CD5588CD5588CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD588CCF6FA6DFB1D4F2E1ECF7E5ECF5E5EDF8E2E5EFB1B9D9688DCC5588CC5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+    "5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5689CD5B8CCF6598D57DA6D97FA0D3668FCF5B8ACE5688CE5588CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD5688CD"
+|]
+
+let private drawMotifPixelRows (ctx: DrawContext) x y (rows: string[]) =
+    let colorAt (row: string) col =
+        let i = col * 6
+        let r = Convert.ToByte(row.Substring(i, 2), 16)
+        let g = Convert.ToByte(row.Substring(i + 2, 2), 16)
+        let b = Convert.ToByte(row.Substring(i + 4, 2), 16)
+        Color.rgb r g b
+    let sameAt (row: string) a b =
+        String.CompareOrdinal(row, a * 6, row, b * 6, 6) = 0
+    for rowIndex in 0 .. rows.Length - 1 do
+        let row = rows.[rowIndex]
+        let mutable runStart = 0
+        for col in 1 .. row.Length / 6 do
+            if col = row.Length / 6 || not (sameAt row runStart col) then
+                ctx.Emit(FillRect(rendererRect (float (x + runStart)) (float (y + rowIndex)) (float (col - runStart)) 1.0, colorAt row runStart))
+                runStart <- col
+
 /// Draw BeOS-style beveled border frame
 /// Real BeOS: raised frame with highlight (bright) on top-left, shadow (dark) on bottom-right
 /// Each layer goes from outer (most contrast) to inner (least contrast)
-let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) =
-    let t = Composit.Ui.Theme.active
+let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
     let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
     let tbh = t.TitleBarHeight
     let baseColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
@@ -524,13 +886,11 @@ let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool
         ctx.Emit(Line(vec2 (float (bx+bw-1)) (float (by+1)), vec2 (float (bx+bw-1)) (float (by+bh-2)), sh, 1.0<px>))
 
 /// Draw BeOS-style tab with gradient and proper buttons
-let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) =
-    let t = Composit.Ui.Theme.active
+let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
     let font = getCompositorFont()
     let fontSize = 12.0
-    let titleTextWidth = int (Text.measureWidth font fontSize title)
     let bs = t.ButtonSize
-    let tabW = min (bs + 8 + titleTextWidth + 8 + bs + 8) geom.OuterWidth
+    let tabW = geom.TabWidth
     let tabX = geom.OuterX
     let tabY = geom.OuterY
     let tabH = t.TitleBarHeight
@@ -574,24 +934,21 @@ let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (i
     ctx.Emit(Line(vec2 (float (tabX+tabW-2)) (float (tabY+1)), vec2 (float (tabX+tabW-2)) (float (tabY+tabH-2)), tabMidSh, 1.0<px>))
 
     // Close button (left side of tab) — beveled square with dot pattern
-    let cbx = tabX + 4
-    let cby = tabY + (tabH - bs) / 2
+    let cbx = int geom.CloseButtonRect.Left
+    let cby = int geom.CloseButtonRect.Top
     let btnBg = adjustColor tabMid (-16)
-    ctx.Emit(FillRect(rendererRect (float cbx) (float cby) (float bs) (float bs), btnBg))
-    // Button bevel (2-layer raised)
-    ctx.Emit(Line(vec2 (float cbx) (float cby), vec2 (float (cbx+bs-1)) (float cby), tabHi, 1.0<px>))
-    ctx.Emit(Line(vec2 (float cbx) (float (cby+1)), vec2 (float cbx) (float (cby+bs-1)), tabHi, 1.0<px>))
-    ctx.Emit(Line(vec2 (float cbx) (float (cby+bs-1)), vec2 (float (cbx+bs-1)) (float (cby+bs-1)), tabSh, 1.0<px>))
-    ctx.Emit(Line(vec2 (float (cbx+bs-1)) (float cby), vec2 (float (cbx+bs-1)) (float (cby+bs-1)), tabSh, 1.0<px>))
+    drawBevelBox ctx cbx cby bs bs btnBg tabHi tabMidHi tabMidSh tabSh
+
+    // Minimize button
+    let mbx = int geom.MinimizeButtonRect.Left
+    let mby = int geom.MinimizeButtonRect.Top
+    drawBevelBox ctx mbx mby bs bs btnBg tabHi tabMidHi tabMidSh tabSh
+    ctx.Emit(Line(vec2 (float (mbx + 3)) (float (mby + bs - 4)), vec2 (float (mbx + bs - 4)) (float (mby + bs - 4)), tabSh, 1.0<px>))
 
     // Zoom button (right side of tab) — beveled with overlapping rectangles
-    let zbx = tabX + tabW - bs - 4
-    let zby = cby
-    ctx.Emit(FillRect(rendererRect (float zbx) (float zby) (float bs) (float bs), btnBg))
-    ctx.Emit(Line(vec2 (float zbx) (float zby), vec2 (float (zbx+bs-1)) (float zby), tabHi, 1.0<px>))
-    ctx.Emit(Line(vec2 (float zbx) (float (zby+1)), vec2 (float zbx) (float (zby+bs-1)), tabHi, 1.0<px>))
-    ctx.Emit(Line(vec2 (float zbx) (float (zby+bs-1)), vec2 (float (zbx+bs-1)) (float (zby+bs-1)), tabSh, 1.0<px>))
-    ctx.Emit(Line(vec2 (float (zbx+bs-1)) (float zby), vec2 (float (zbx+bs-1)) (float (zby+bs-1)), tabSh, 1.0<px>))
+    let zbx = int geom.MaximizeButtonRect.Left
+    let zby = int geom.MaximizeButtonRect.Top
+    drawBevelBox ctx zbx zby bs bs btnBg tabHi tabMidHi tabMidSh tabSh
     // Zoom glyph: small inner rectangle (BeOS zoom shows overlapping rects)
     let zix, ziy = zbx + 3, zby + 3
     let ziw, zih = bs - 6, bs - 6
@@ -605,14 +962,1423 @@ let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (i
     ctx.SetFont(font, fontSize)
     ctx.FillText(titleX, titleY, title)
 
-/// Draw window decorations to a DrawContext
-let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) =
-    let t = Composit.Ui.Theme.active
+/// Draw Amber-style decorations: polished modern tab with rounded corners, gradient, shadow, traffic-light buttons
+let drawAmberDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    let font = getCompositorFont()
+    let bw = t.BorderWidth
+    let tbh = t.TitleBarHeight
+    let cr = t.WindowCornerRadius
+
+    // Drop shadow on active windows
+    if isActive then
+        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        ctx.Emit(BoxShadow(shadowRect, 0.0, 3.0, 12, 0.0<px>, Color.rgba 0uy 0uy 0uy 90uy, false, Some (cr * 1.0<px>)))
+
+    // Thin border frame
+    let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
+    let outerFrame = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    ctx.Emit(FillRoundedRect(outerFrame, cr * 1.0<px>, borderColor))
+
+    // Client area fill (inside border)
+    let clientRect = rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
+    ctx.Emit(FillRect(clientRect, Color.rgb 230uy 230uy 225uy))
+
+    // Tab with rounded top corners (6px TL/TR, 0 BL/BR)
+    let tabRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let gradTop = if isActive then t.ActiveTabGradientTop else t.InactiveTabGradientTop
+    let gradMid = if isActive then t.ActiveTabColor else t.InactiveTabColor
+    let gradBot = if isActive then t.ActiveTabGradientBottom else t.InactiveTabGradientBottom
+
+    // Solid base with rounded top corners
+    ctx.Emit(FillRoundedRect4(tabRect, cr * 1.0<px>, cr * 1.0<px>, 0.0<px>, 0.0<px>, gradMid))
+
+    // 3-stop gradient overlay via path
+    let tabPath = [
+        PathSeg.MoveTo(vec2 (float geom.TitleBarX) (float geom.TitleBarY))
+        PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float geom.TitleBarY))
+        PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float (geom.TitleBarY + tbh)))
+        PathSeg.LineTo(vec2 (float geom.TitleBarX) (float (geom.TitleBarY + tbh)))
+        PathSeg.Close
+    ]
+    ctx.Emit(FillPath(tabPath,
+        LinearGradient(vec2 0.0 (float geom.TitleBarY), vec2 0.0 (float (geom.TitleBarY + tbh)),
+            [ { Offset = 0.0; StopColor = gradTop }; { Offset = 0.5; StopColor = gradMid }; { Offset = 1.0; StopColor = gradBot } ],
+            SpreadMode.Pad),
+        FillRule.NonZero))
+
+    // Traffic-light circular buttons: close=red, max=green, min=amber
+    let bs = float t.ButtonSize
+    let btnRadius = bs / 2.0
+    let closeCenter = vec2 (float (ButtonRect.midX geom.CloseButtonRect)) (float (ButtonRect.midY geom.CloseButtonRect))
+    let maxCenter = vec2 (float (ButtonRect.midX geom.MaximizeButtonRect)) (float (ButtonRect.midY geom.MaximizeButtonRect))
+    let minCenter = vec2 (float (ButtonRect.midX geom.MinimizeButtonRect)) (float (ButtonRect.midY geom.MinimizeButtonRect))
+    ctx.Emit(FillCircle(closeCenter, btnRadius * 1.0<px>, t.ErrorColor))
+    ctx.Emit(FillCircle(maxCenter, btnRadius * 1.0<px>, t.SuccessColor))
+    ctx.Emit(FillCircle(minCenter, btnRadius * 1.0<px>, t.WarningColor))
+
+    // Title text
+    let titleColor = if isActive then t.ActiveTitleText else t.InactiveTitleText
+    let titleX = float (geom.TitleBarX + 10)
+    let titleY = float (geom.TitleBarY + tbh / 2 + 4)
+    ctx.SetFill(Solid titleColor)
+    ctx.SetFont(font, 12.0)
+    ctx.FillText(titleX, titleY, title)
+
+/// Draw Slate-style decorations: clean Haiku-inspired with accent stripe, pill buttons
+let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    let font = getCompositorFont()
+    let bw = t.BorderWidth
+    let tbh = t.TitleBarHeight
+    let cr = t.WindowCornerRadius
+
+    // Soft drop shadow
+    if isActive then
+        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        ctx.Emit(BoxShadow(shadowRect, 0.0, 1.0, 6, 0.0<px>, Color.rgba 0uy 0uy 0uy 50uy, false, Some (cr * 1.0<px>)))
+
+    // Outer frame with subtle rounded corners
+    let outerRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
+    ctx.Emit(FillRoundedRect(outerRect, cr * 1.0<px>, borderColor))
+
+    // Title bar with 2-stop gradient
+    let titleRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let gradTop = if isActive then t.ActiveTabGradientTop else t.InactiveTabGradientTop
+    let gradBot = if isActive then t.ActiveTabGradientBottom else t.InactiveTabGradientBottom
+    let titleBarColor = if isActive then t.ActiveTabColor else t.InactiveTabColor
+    ctx.Emit(FillRoundedRect(titleRect, 2.0<px>, titleBarColor))
+    // Gradient overlay
+    let tbPath = [
+        PathSeg.MoveTo(vec2 (float geom.TitleBarX) (float geom.TitleBarY))
+        PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float geom.TitleBarY))
+        PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float (geom.TitleBarY + tbh)))
+        PathSeg.LineTo(vec2 (float geom.TitleBarX) (float (geom.TitleBarY + tbh)))
+        PathSeg.Close
+    ]
+    ctx.Emit(FillPath(tbPath,
+        LinearGradient(vec2 0.0 (float geom.TitleBarY), vec2 0.0 (float (geom.TitleBarY + tbh)),
+            [ { Offset = 0.0; StopColor = gradTop }; { Offset = 1.0; StopColor = gradBot } ],
+            SpreadMode.Pad),
+        FillRule.NonZero))
+
+    // Active: thin 2px accent stripe at top (steel blue)
+    if isActive then
+        let stripeRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) 2.0
+        ctx.Emit(FillRect(stripeRect, Color.rgb 70uy 130uy 180uy))
+
+    // Pill-shaped buttons (small rounded rects)
+    let btnRect (br: WindowDecorations.ButtonRect) =
+        rendererRect (float br.Left) (float br.Top) (float br.Width) (float br.Height)
+    ctx.Emit(FillRoundedRect(btnRect geom.CloseButtonRect, float t.ButtonRadius * 1.0<px>, t.ErrorColor))
+    ctx.Emit(FillRoundedRect(btnRect geom.MaximizeButtonRect, float t.ButtonRadius * 1.0<px>, t.SuccessColor))
+    ctx.Emit(FillRoundedRect(btnRect geom.MinimizeButtonRect, float t.ButtonRadius * 1.0<px>, t.WarningColor))
+
+    // Title text
+    let titleColor = if isActive then t.ActiveTitleText else t.InactiveTitleText
+    let titleX = float (geom.TitleBarX + 10)
+    let titleY = float (geom.TitleBarY + tbh / 2 + 4)
+    ctx.SetFill(Solid titleColor)
+    ctx.SetFont(font, 13.0)
+    ctx.FillText(titleX, titleY, title)
+
+/// Draw Neon-style decorations: dramatic warm glow, radial gradient, circular buttons
+let drawNeonDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    let font = getCompositorFont()
+    let bw = t.BorderWidth
+    let tbh = t.TitleBarHeight
+    let cr = t.WindowCornerRadius
+
+    // Warm glowing shadow on active windows
+    if isActive then
+        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        ctx.Emit(BoxShadow(shadowRect, 0.0, 0.0, 16, 0.0<px>, Color.rgba 255uy 180uy 0uy 100uy, false, Some (cr * 1.0<px>)))
+
+    // Dark border frame
+    let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
+    let outerFrame = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    ctx.Emit(FillRoundedRect(outerFrame, cr * 1.0<px>, borderColor))
+
+    // Client fill
+    let clientRect = rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
+    ctx.Emit(FillRect(clientRect, Color.rgb 42uy 42uy 47uy))
+
+    // Tab with rounded top corners (8px)
+    let tabRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let tabColor = if isActive then t.ActiveTabColor else t.InactiveTabColor
+    ctx.Emit(FillRoundedRect4(tabRect, cr * 1.0<px>, cr * 1.0<px>, 0.0<px>, 0.0<px>, tabColor))
+
+    if isActive then
+        // Radial gradient on active tab: bright gold center → deep amber edges
+        let centerX = float geom.TitleBarX + float geom.TitleBarWidth / 2.0
+        let centerY = float geom.TitleBarY + float tbh / 2.0
+        let radius = float geom.TitleBarWidth / 2.0
+        let tabPath = [
+            PathSeg.MoveTo(vec2 (float geom.TitleBarX) (float geom.TitleBarY))
+            PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float geom.TitleBarY))
+            PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float (geom.TitleBarY + tbh)))
+            PathSeg.LineTo(vec2 (float geom.TitleBarX) (float (geom.TitleBarY + tbh)))
+            PathSeg.Close
+        ]
+        ctx.Emit(FillPath(tabPath,
+            RadialGradient(vec2 centerX centerY, radius * 1.0<px>,
+                [ { Offset = 0.0; StopColor = Color.rgb 255uy 220uy 60uy }
+                  { Offset = 1.0; StopColor = Color.rgb 180uy 110uy 0uy } ],
+                SpreadMode.Pad),
+            FillRule.NonZero))
+    else
+        // Inactive: dim gray gradient
+        let tabPath = [
+            PathSeg.MoveTo(vec2 (float geom.TitleBarX) (float geom.TitleBarY))
+            PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float geom.TitleBarY))
+            PathSeg.LineTo(vec2 (float (geom.TitleBarX + geom.TitleBarWidth)) (float (geom.TitleBarY + tbh)))
+            PathSeg.LineTo(vec2 (float geom.TitleBarX) (float (geom.TitleBarY + tbh)))
+            PathSeg.Close
+        ]
+        ctx.Emit(FillPath(tabPath,
+            LinearGradient(vec2 0.0 (float geom.TitleBarY), vec2 0.0 (float (geom.TitleBarY + tbh)),
+                [ { Offset = 0.0; StopColor = t.InactiveTabGradientTop }; { Offset = 1.0; StopColor = t.InactiveTabGradientBottom } ],
+                SpreadMode.Pad),
+            FillRule.NonZero))
+
+    // Circular buttons with gradient fills
+    let bs = float t.ButtonSize
+    let btnRadius = bs / 2.0
+    let closeCenter = vec2 (float (ButtonRect.midX geom.CloseButtonRect)) (float (ButtonRect.midY geom.CloseButtonRect))
+    let maxCenter = vec2 (float (ButtonRect.midX geom.MaximizeButtonRect)) (float (ButtonRect.midY geom.MaximizeButtonRect))
+    let minCenter = vec2 (float (ButtonRect.midX geom.MinimizeButtonRect)) (float (ButtonRect.midY geom.MinimizeButtonRect))
+    ctx.Emit(FillCircle(closeCenter, btnRadius * 1.0<px>, t.ErrorColor))
+    ctx.Emit(FillCircle(maxCenter, btnRadius * 1.0<px>, t.SuccessColor))
+    ctx.Emit(FillCircle(minCenter, btnRadius * 1.0<px>, t.WarningColor))
+
+    // Title text
+    let titleColor = if isActive then t.ActiveTitleText else t.InactiveTitleText
+    let titleX = float (geom.TitleBarX + 10)
+    let titleY = float (geom.TitleBarY + tbh / 2 + 4)
+    ctx.SetFill(Solid titleColor)
+    ctx.SetFont(font, 13.0)
+    ctx.FillText(titleX, titleY, title)
+
+// ---------------------------------------------------------------------------
+// Motif metal lighting overlay. A single overhead key light is biased
+// upper-left, so:
+//   - top edge   → brightest at the left, fades toward the right
+//   - left frame → bright cool rim + vertical sheen (brighter at top)
+//   - right frame→ shadow tint, slightly deeper toward the bottom
+//   - bottom    → dark anti-light, deepest at the bottom-right corner
+//   - corners   → top-left pools brightly, top-right has a faint glow,
+//                 bottom-right gets an extra darkening pool
+// Three variants ramp intensity + vertical sheen + corner sparkle:
+//   Polish — subtle (intensity 0.6, no inner sheen, no sparkle)
+//   Chrome — medium (intensity 1.0, vertical sheen, faint sparkle)
+//   Mirror — strong (intensity 1.5, strong sheen, bright corner sparkle)
+// All output is premultiplied (GL uses ONE / 1-SRC_A blending), so alpha=0
+// leaves the underlying FVWM pixel art untouched.
+// ---------------------------------------------------------------------------
+
+type private MetalParams = {
+    Intensity: float32      // overall alpha multiplier
+    Sheen: float32          // 0..1 — strength of the vertical "wet metal" stripe
+    Sparkle: float32        // 0..1 — extra corner-pool brightness
+    AsymBias: float32       // 0..1 — how much top/bottom asymmetry to apply
+}
+
+let private metalParamsFor = function
+    | Composit.Ui.Theme.Polish  -> { Intensity = 0.60f; Sheen = 0.0f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | Composit.Ui.Theme.Brushed -> { Intensity = 0.55f; Sheen = 0.6f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | Composit.Ui.Theme.Ridged  -> { Intensity = 0.55f; Sheen = 1.0f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | _ -> { Intensity = 0.0f; Sheen = 0.0f; Sparkle = 0.0f; AsymBias = 0.0f }
+
+let private polishPalette (active: bool) =
+    // Dark color only — deep navy on active, cool dark grey on inactive
+    // (slight blue tint so the gradient reads against the FVWM inactive grey).
+    if active then
+        struct (0.04f, 0.08f, 0.16f)
+    else
+        struct (0.05f, 0.06f, 0.09f)
+
+/// Per-element dark vignette in the rect's own local space. Output is
+/// darkest at the rect's bottom-right corner, untouched at the top-left.
+/// Each Motif element (title, button, frame segment) emits its own
+/// vignette over its own rect — like individually-cast polished pieces
+/// each shaded by the same upper-left key light.
+let private polishElementShader (l: float32) (t: float32) (r: float32) (b: float32)
+                                (active: bool) (p: MetalParams)
+                                (strengthMul: float32) =
+    let struct (dR, dG, dB) = polishPalette active
+    // Inactive windows now get nearly the same strength as active so the
+    // metallic vignette is visible on unfocused windows too.
+    let strength     = (if active then 0.60f else 0.55f) * p.Intensity * strengthMul
+    let edgeStrength = (if active then 0.55f else 0.50f) * p.Intensity * strengthMul
+    let concentration = 1.5f + p.Sheen * 0.9f
+    let w = r - l
+    let h = b - t
+    <@ fun (vPos: Gpu.vec2) ->
+        let xRel = vPos.x - l
+        let yRel = vPos.y - t
+        let nx = Gpu.GpuMath.clamp (xRel / w) 0.0f 1.0f
+        let ny = Gpu.GpuMath.clamp (yRel / h) 0.0f 1.0f
+        // Diagonal gradient, slight x-bias.
+        let diag = nx * 0.55f + ny * 0.45f
+        let vignette = Gpu.GpuMath.pow' diag concentration
+        // Tight corner accent — extra darkening in the bottom-right corner.
+        let cdx = 1.0f - nx
+        let cdy = 1.0f - ny
+        let cornerAtten = Gpu.GpuMath.max' 0.0f (1.0f - (cdx * cdx + cdy * cdy) * 3.5f)
+        let cornerSharp = Gpu.GpuMath.pow' cornerAtten 2.0f
+        let a = Gpu.GpuMath.clamp (vignette * strength + cornerSharp * edgeStrength)
+                                  0.0f 0.90f
+        Gpu.mkVec4 (dR * a) (dG * a) (dB * a) a @>
+
+/// Brushed-metal horizontal bands. Modulation is Y-only (cosine in y),
+/// so every element — whether wide title bar or tall side frame — gets
+/// horizontal bands. Frequency is tuned per element so wide elements get
+/// fine grain across their height and tall elements get visible bands
+/// spread down their length.
+let private brushedElementShader (l: float32) (t: float32) (r: float32) (b: float32)
+                                 (active: bool) (p: MetalParams)
+                                 (strengthMul: float32)
+                                 (freqY: float32) (stripeAmp: float32) =
+    let struct (dR, dG, dB) = polishPalette active
+    let strength = (if active then 0.55f else 0.50f) * p.Intensity * strengthMul
+    let concentration = 1.4f
+    let w = r - l
+    let h = b - t
+    <@ fun (vPos: Gpu.vec2) ->
+        let xRel = vPos.x - l
+        let yRel = vPos.y - t
+        let nx = Gpu.GpuMath.clamp (xRel / w) 0.0f 1.0f
+        let ny = Gpu.GpuMath.clamp (yRel / h) 0.0f 1.0f
+        let diag = nx * 0.55f + ny * 0.45f
+        let vignette = Gpu.GpuMath.pow' diag concentration
+        // Pure horizontal banding — no X component, no vertical stripes.
+        let stripe = 0.5f + 0.5f * Gpu.GpuMath.cos' (yRel * freqY)
+        let a = Gpu.GpuMath.clamp
+                  (vignette * strength + stripe * stripeAmp)
+                  0.0f 0.90f
+        Gpu.mkVec4 (dR * a) (dG * a) (dB * a) a @>
+
+/// Periodic dark horizontal notch lines using `mod()` — knurled/industrial
+/// trim. Y-only, no vertical line artifacts. `phaseY` shifts the notch
+/// positions so they don't fall on the element's top/bottom edges (which
+/// are already dark FVWM outlines).
+let private ridgedElementShader (l: float32) (t: float32) (r: float32) (b: float32)
+                                (active: bool) (p: MetalParams)
+                                (strengthMul: float32)
+                                (notchSpacingY: float32) (notchPhaseY: float32)
+                                (notchWidth: float32) (notchAmp: float32) =
+    let struct (dR, dG, dB) = polishPalette active
+    let strength = (if active then 0.45f else 0.40f) * p.Intensity * strengthMul
+    let concentration = 1.4f
+    let w = r - l
+    let h = b - t
+    <@ fun (vPos: Gpu.vec2) ->
+        let xRel = vPos.x - l
+        let yRel = vPos.y - t
+        let nx = Gpu.GpuMath.clamp (xRel / w) 0.0f 1.0f
+        let ny = Gpu.GpuMath.clamp (yRel / h) 0.0f 1.0f
+        let diag = nx * 0.55f + ny * 0.45f
+        let vignette = Gpu.GpuMath.pow' diag concentration
+        // Folded modulo — triangle wave; distance from nearest notch line.
+        let modY = Gpu.GpuMath.mod' (yRel + notchPhaseY) notchSpacingY
+        let distY = Gpu.GpuMath.min' modY (notchSpacingY - modY)
+        let notch = Gpu.GpuMath.smoothstep notchWidth 0.0f distY
+        let a = Gpu.GpuMath.clamp
+                  (vignette * strength + notch * notchAmp)
+                  0.0f 0.90f
+        Gpu.mkVec4 (dR * a) (dG * a) (dB * a) a @>
+
+let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
+                        (active: bool) (p: MetalParams) (strengthMul: float32)
+                        (variant: Composit.Ui.Theme.MotifMetalVariant) =
+    if w <= 0 || h <= 0 then () else
+    let rect = rendererRect (float l) (float t) (float w) (float h)
+    let fl, ft, fr, fb = float32 l, float32 t, float32 (l + w), float32 (t + h)
+    // Decide which axis the procedural pattern runs along based on aspect
+    // ratio. Element is "wide" if width >> height (e.g. title bars); "tall"
+    // otherwise (side frames). Buttons are squarish — give both axes some.
+    let aspect = float32 w / float32 h
+    let isWide = aspect > 2.0f
+    let isTall = aspect < 0.5f
+    let expr =
+        match variant with
+        | Composit.Ui.Theme.Brushed ->
+            let amp = (if active then 0.20f else 0.16f) * p.Intensity * strengthMul
+            // Pure horizontal banding everywhere; frequency tuned to the
+            // element's vertical extent so we see roughly 2-7 bands.
+            let freqY =
+                if isWide then 0.72f       // title/bottom: ~2-3 bands in 23px
+                elif isTall then 0.13f     // side frame: ~6-7 bands down its length
+                else 0.36f                 // button: ~1 visible band across 17px
+            brushedElementShader fl ft fr fb active p strengthMul freqY amp
+        | Composit.Ui.Theme.Ridged ->
+            let amp = (if active then 0.55f else 0.45f) * p.Intensity * strengthMul
+            let notchW = 1.4f
+            // Horizontal notch lines. For wide elements we drop one notch
+            // mid-height; for tall elements we space them every 22 px down
+            // the length; for buttons, one notch through the middle.
+            let spacingY, phaseY =
+                if isWide then 28.0f, 14.0f - float32 h * 0.5f
+                elif isTall then 22.0f, 0.0f
+                else float32 h, float32 h * 0.5f
+            ridgedElementShader fl ft fr fb active p strengthMul
+                                spacingY phaseY notchW amp
+        | _ ->
+            polishElementShader fl ft fr fb active p strengthMul
+    ctx.Emit(ShaderFill(rect, expr))
+
+/// Title-band overlay — emitted BEFORE the buttons and title text are drawn,
+/// so they composite on top of the shader.
+let private emitMotifTitleArea (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+                               (geom: DecorationGeometry) (isActive: bool) =
+    if variant = Composit.Ui.Theme.Pixel then () else
+    let p = metalParamsFor variant
+    let titleH = geom.ClientY - geom.OuterY
+    emitElement ctx geom.OuterX geom.OuterY geom.OuterWidth titleH isActive p 0.9f variant
+
+/// Per-button overlay — emitted AFTER the button's pixel art so each button
+/// gets its own polished bezel gradient on top.
+let private emitMotifButton (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+                            (br: WindowDecorations.ButtonRect) (isActive: bool) =
+    if variant = Composit.Ui.Theme.Pixel then () else
+    let p = metalParamsFor variant
+    emitElement ctx (int br.Left) (int br.Top) (int br.Width) (int br.Height) isActive p 1.15f variant
+
+/// Frame-segment overlays — emitted AFTER the side and bottom pixel art so
+/// the shader is visible on top of the FVWM bevel scanlines. Each side is
+/// split at the FVWM mid-notch so the upper and lower halves get their own
+/// independent gradients (rather than one window-tall strip that smears the
+/// gradient out invisibly).
+let private emitMotifFrames (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+                            (geom: DecorationGeometry) (isActive: bool) =
+    if variant = Composit.Ui.Theme.Pixel then () else
+    let p = metalParamsFor variant
+    let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
+    let cy = geom.ClientY
+    let bw = geom.ClientX - ox
+    let bottomY = oy + oh - 1
+    let notchTop = bottomY - 23
+    let notchBot = bottomY - 21
+    let bottomStripTop = bottomY - bw + 1
+    let sideBot = bottomStripTop
+    let upperH = notchTop - cy
+    let lowerH = sideBot - notchBot
+    emitElement ctx ox cy bw upperH isActive p 1.1f variant
+    emitElement ctx ox notchBot bw lowerH isActive p 1.1f variant
+    let rx = ox + ow - bw
+    emitElement ctx rx cy bw upperH isActive p 1.5f variant
+    emitElement ctx rx notchBot bw lowerH isActive p 1.5f variant
+    emitElement ctx ox bottomStripTop ow bw isActive p 1.3f variant
+
+/// Draw the Motif/CDE crop literally: segmented 5px frame, 18px title band, three raised title buttons.
+let drawMotifDecorations (ctx: DrawContext) (geom: DecorationGeometry) (titleText: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    let font = getMotifTitleFont()
+    let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
+    let cx, cy, cw, ch = geom.ClientX, geom.ClientY, geom.ClientWidth, geom.ClientHeight
+    let controlX = cx
+    let controlY = oy + 4
+    let controlW = t.ButtonSize
+    let sepX = controlX + controlW
+    let titleX = sepX + 1
+    let minButtonX = int geom.MinimizeButtonRect.Left
+    let maxButtonX = int geom.MaximizeButtonRect.Left
+    let minButtonRightX = minButtonX + controlW - 1
+    let preButtonShadeX = minButtonX - 2
+    let preButtonSepX = minButtonX - 1
+    let buttonSepX = maxButtonX - 1
+    let postButtonSepX = maxButtonX + controlW
+    let rightFrameX = postButtonSepX + 1
+    let titleTextLeft = titleX + 4
+    let titleTextRight = minButtonX - 4
+    let rightX = ox + ow - 1
+    let bottomY = oy + oh - 1
+
+    let cOuter = if isActive then Color.rgb 40uy 45uy 53uy else Color.rgb 157uy 157uy 157uy
+    let cOuterRight = if isActive then Color.rgb 22uy 25uy 29uy else Color.rgb 90uy 90uy 90uy
+    let cHiTop = if isActive then Color.rgb 137uy 165uy 203uy else Color.rgb 157uy 157uy 157uy
+    let cHi0 = if isActive then Color.rgb 163uy 197uy 242uy else Color.rgb 149uy 149uy 149uy
+    let cHi1 = if isActive then Color.rgb 133uy 173uy 227uy else Color.rgb 112uy 112uy 112uy
+    let cHi2 = if isActive then Color.rgb 133uy 173uy 227uy else Color.rgb 112uy 112uy 112uy
+    let cTitleHi2 = if isActive then Color.rgb 98uy 146uy 210uy else Color.rgb 109uy 109uy 109uy
+    let cBase = if isActive then Color.rgb 85uy 136uy 204uy else Color.rgb 111uy 111uy 111uy
+    let cDark = if isActive then Color.rgb 79uy 125uy 185uy else Color.rgb 90uy 90uy 90uy
+    let cDark2 = if isActive then Color.rgb 75uy 115uy 170uy else Color.rgb 88uy 88uy 88uy
+    let cSep = if isActive then Color.rgb 65uy 95uy 135uy else Color.rgb 89uy 89uy 89uy
+    let cSepDark = if isActive then Color.rgb 63uy 90uy 128uy else Color.rgb 76uy 76uy 76uy
+    let cDeep = if isActive then Color.rgb 53uy 69uy 92uy else Color.rgb 76uy 76uy 76uy
+    let cMid = if isActive then Color.rgb 83uy 104uy 133uy else Color.rgb 105uy 105uy 105uy
+    let cMidEdge = if isActive then Color.rgb 78uy 98uy 126uy else Color.rgb 100uy 100uy 100uy
+    let cMidSep = if isActive then Color.rgb 61uy 78uy 103uy else Color.rgb 79uy 79uy 79uy
+    let cLead = if isActive then Color.rgb 132uy 161uy 199uy else Color.rgb 130uy 130uy 130uy
+    let cBtnTop = if isActive then Color.rgb 133uy 173uy 227uy else Color.rgb 129uy 129uy 129uy
+    let cBtnTopBright = if isActive then Color.rgb 151uy 188uy 236uy else Color.rgb 143uy 143uy 143uy
+    let cBtnRightHi = if isActive then Color.rgb 119uy 156uy 205uy else Color.rgb 100uy 100uy 100uy
+    let cBottomHi = if isActive then Color.rgb 155uy 174uy 200uy else Color.rgb 174uy 174uy 173uy
+    let cBottom = if isActive then Color.rgb 105uy 117uy 133uy else Color.rgb 149uy 149uy 148uy
+    let cBottomBright = if isActive then Color.rgb 141uy 180uy 231uy else Color.rgb 149uy 149uy 148uy
+    let cBottomDark = if isActive then Color.rgb 69uy 102uy 148uy else Color.rgb 112uy 112uy 112uy
+    let cBottomDeep = if isActive then Color.rgb 26uy 30uy 37uy else Color.rgb 90uy 90uy 90uy
+    let cTopSep = if isActive then Color.rgb 82uy 101uy 127uy else Color.rgb 106uy 106uy 106uy
+    let cTopLead = if isActive then Color.rgb 112uy 136uy 168uy else Color.rgb 156uy 156uy 156uy
+    let cTopButtonRight = if isActive then Color.rgb 122uy 148uy 182uy else Color.rgb 118uy 118uy 118uy
+    let cTopButtonSep = if isActive then Color.rgb 71uy 88uy 112uy else Color.rgb 106uy 106uy 106uy
+    let cTopRight0 = if isActive then Color.rgb 36uy 41uy 48uy else Color.rgb 157uy 157uy 157uy
+    let cTopRight1 = if isActive then Color.rgb 23uy 26uy 30uy else Color.rgb 149uy 149uy 149uy
+    let cLeadDark = if isActive then Color.rgb 119uy 145uy 182uy else Color.rgb 102uy 102uy 102uy
+    let cGlyphHi = if isActive then Color.rgb 158uy 193uy 239uy else Color.rgb 142uy 142uy 142uy
+    let cGlyphMid = if isActive then Color.rgb 89uy 139uy 206uy else Color.rgb 110uy 110uy 110uy
+    let cGlyphDark = if isActive then Color.rgb 69uy 103uy 148uy else Color.rgb 88uy 88uy 88uy
+    let cGlyphDeep = if isActive then Color.rgb 58uy 80uy 111uy else Color.rgb 76uy 76uy 76uy
+    let cClientHi = if isActive then Color.rgb 246uy 245uy 244uy else Color.rgb 246uy 245uy 244uy
+    let cClientLo = if isActive then Color.rgb 223uy 222uy 220uy else Color.rgb 223uy 222uy 220uy
+
+    let fill x y w h color =
+        if w > 0 && h > 0 then
+            ctx.Emit(FillRect(rendererRect (float x) (float y) (float w) (float h), color))
+    let hline x1 x2 y color =
+        if x2 >= x1 then fill x1 y (x2 - x1 + 1) 1 color
+    let vline x y1 y2 color =
+        if y2 >= y1 then fill x y1 1 (y2 - y1 + 1) color
+
+    let outerRect = rendererRect (float ox) (float oy) (float ow) (float oh)
+    if isActive then
+        // Modern: layered elevation — ambient halo + tight drop + accent glow.
+        ctx.Emit(BoxShadow(outerRect, 0.0, 20.0, 56, 0.0<px>, Color.rgba 0uy 0uy 0uy 90uy, false, Some 0.0<px>))
+        ctx.Emit(BoxShadow(outerRect, 0.0, 5.0, 14, 0.0<px>, Color.rgba 0uy 0uy 0uy 130uy, false, Some 0.0<px>))
+        ctx.Emit(BoxShadow(outerRect, 0.0, 0.0, 26, 3.0<px>, Color.rgba 92uy 149uy 219uy 70uy, false, Some 0.0<px>))
+    else
+        ctx.Emit(BoxShadow(outerRect, 0.0, 9.0, 22, 0.0<px>, Color.rgba 0uy 0uy 0uy 70uy, false, Some 0.0<px>))
+
+    fill ox oy ow oh cSep
+    fill (ox + 1) (oy + 1) (ow - 2) (oh - 2) cBase
+
+    // Top/title band copied from the fvwm reference pixel runs.
+    hline ox ox oy (if isActive then Color.rgb 35uy 40uy 46uy else Color.rgb 156uy 156uy 156uy)
+    hline (ox + 1) (sepX - 1) oy cHiTop
+    hline sepX sepX oy cTopSep
+    hline titleX titleX oy cTopLead
+    hline (titleX + 1) (minButtonRightX - 1) oy cHiTop
+    hline minButtonRightX minButtonRightX oy cTopButtonRight
+    hline buttonSepX buttonSepX oy cTopButtonSep
+    hline maxButtonX (rightX - 1) oy cHiTop
+    hline rightX rightX oy cTopRight0
+
+    hline ox ox (oy + 1) cOuter
+    hline (ox + 1) (ox + 1) (oy + 1) cHi0
+    hline (ox + 2) (ox + 2) (oy + 1) cHi0
+    hline (ox + 3) (sepX - 1) (oy + 1) cHi0
+    hline sepX sepX (oy + 1) (if isActive then Color.rgb 95uy 119uy 150uy else Color.rgb 104uy 104uy 104uy)
+    hline titleX titleX (oy + 1) cLead
+    hline (titleX + 1) (minButtonRightX - 1) (oy + 1) cHi0
+    hline minButtonRightX minButtonRightX (oy + 1) (if isActive then Color.rgb 144uy 176uy 217uy else Color.rgb 112uy 112uy 112uy)
+    hline buttonSepX buttonSepX (oy + 1) cMid
+    hline maxButtonX (rightX - 2) (oy + 1) cHi0
+    hline (rightX - 1) (rightX - 1) (oy + 1) (if isActive then Color.rgb 88uy 110uy 140uy else Color.rgb 149uy 149uy 149uy)
+    hline rightX rightX (oy + 1) cTopRight1
+
+    hline ox ox (oy + 2) cOuter
+    hline (ox + 1) (ox + 1) (oy + 2) cHi0
+    hline (ox + 2) (ox + 2) (oy + 2) cHi2
+    hline (ox + 3) (sepX - 1) (oy + 2) cBase
+    hline sepX sepX (oy + 2) cSep
+    hline titleX titleX (oy + 2) cLead
+    hline (titleX + 1) (titleX + 1) (oy + 2) cTitleHi2
+    hline (titleX + 2) (minButtonRightX - 1) (oy + 2) cBase
+    hline minButtonRightX minButtonRightX (oy + 2) cDark
+    hline buttonSepX buttonSepX (oy + 2) cMid
+    hline maxButtonX maxButtonX (oy + 2) cHi2
+    hline (maxButtonX + 1) rightX (oy + 2) cBase
+
+    hline ox ox (oy + 3) cOuter
+    hline (ox + 1) (ox + 1) (oy + 3) cHi0
+    hline (ox + 2) (ox + 2) (oy + 3) cHi2
+    hline (ox + 3) (ox + 3) (oy + 3) cBase
+    hline (ox + 4) (sepX - 1) (oy + 3) cDark
+    hline sepX sepX (oy + 3) cSepDark
+    hline titleX titleX (oy + 3) cLeadDark
+    hline (titleX + 1) (titleX + 1) (oy + 3) (if isActive then Color.rgb 90uy 133uy 191uy else Color.rgb 94uy 94uy 94uy)
+    hline (titleX + 2) (minButtonRightX - 1) (oy + 3) cDark
+    hline minButtonRightX minButtonRightX (oy + 3) cDark2
+    hline buttonSepX buttonSepX (oy + 3) cMidEdge
+    hline maxButtonX maxButtonX (oy + 3) cBtnRightHi
+    hline (maxButtonX + 1) rightX (oy + 3) cDark
+
+    hline ox ox (oy + 4) cOuter
+    hline (ox + 1) (ox + 1) (oy + 4) cHi0
+    hline (ox + 2) (ox + 2) (oy + 4) cHi2
+    hline (ox + 3) (ox + 3) (oy + 4) cBase
+    hline (ox + 4) (ox + 4) (oy + 4) cSep
+    hline controlX (sepX - 1) (oy + 4) cMid
+    hline sepX sepX (oy + 4) cDeep
+    hline titleX (preButtonShadeX - 1) (oy + 4) cMid
+    hline preButtonShadeX preButtonShadeX (oy + 4) cMidEdge
+    hline preButtonSepX preButtonSepX (oy + 4) cMidSep
+    hline minButtonX (minButtonRightX - 1) (oy + 4) cMid
+    hline minButtonRightX minButtonRightX (oy + 4) cMidEdge
+    hline buttonSepX buttonSepX (oy + 4) cMidSep
+    hline maxButtonX (postButtonSepX - 2) (oy + 4) cMid
+    hline (postButtonSepX - 1) (postButtonSepX - 1) (oy + 4) cMidEdge
+    hline postButtonSepX postButtonSepX (oy + 4) cMidSep
+    hline rightFrameX rightFrameX (oy + 4) cDark2
+    hline (rightFrameX + 1) rightX (oy + 4) cMid
+
+    hline ox ox (oy + 5) cOuter
+    hline (ox + 1) (ox + 1) (oy + 5) cHi0
+    hline (ox + 2) (ox + 2) (oy + 5) cHi2
+    hline (ox + 3) (ox + 3) (oy + 5) cBase
+    hline (ox + 4) (ox + 4) (oy + 5) cSep
+    hline controlX controlX (oy + 5) cHi1
+    hline (controlX + 1) (sepX - 1) (oy + 5) cBtnTop
+    hline sepX sepX (oy + 5) cSep
+    hline titleX titleX (oy + 5) cLead
+    hline (titleX + 1) (preButtonShadeX - 1) (oy + 5) cBtnTop
+    hline preButtonShadeX preButtonShadeX (oy + 5) cBtnRightHi
+    hline preButtonSepX preButtonSepX (oy + 5) cMid
+    hline minButtonX minButtonX (oy + 5) cBtnTopBright
+    hline (minButtonX + 1) (minButtonRightX - 1) (oy + 5) cBtnTop
+    hline minButtonRightX minButtonRightX (oy + 5) cBtnRightHi
+    hline buttonSepX buttonSepX (oy + 5) cMid
+    hline maxButtonX maxButtonX (oy + 5) cBtnTopBright
+    hline (maxButtonX + 1) (postButtonSepX - 2) (oy + 5) cBtnTop
+    hline (postButtonSepX - 1) (postButtonSepX - 1) (oy + 5) cBtnRightHi
+    hline postButtonSepX postButtonSepX (oy + 5) cMid
+    hline rightFrameX rightFrameX (oy + 5) cBtnTop
+    hline (rightFrameX + 1) rightX (oy + 5) cBtnTop
+
+    for y in (oy + 6) .. (oy + 20) do
+        hline ox ox y cOuter
+        hline (ox + 1) (ox + 1) y cHi0
+        hline (ox + 2) (ox + 2) y cHi2
+        hline (ox + 3) (ox + 3) y cBase
+        hline (ox + 4) (ox + 4) y cSep
+        hline controlX controlX y cHi1
+        hline (controlX + 1) (sepX - 1) y cBase
+        hline sepX sepX y cSep
+        hline titleX titleX y cLead
+        hline (titleX + 1) (preButtonShadeX - 1) y cBase
+        hline preButtonShadeX preButtonShadeX y cDark
+        hline preButtonSepX preButtonSepX y cMid
+        hline minButtonX minButtonX y cHi1
+        hline (minButtonX + 1) (minButtonRightX - 1) y cBase
+        hline minButtonRightX minButtonRightX y cDark
+        hline buttonSepX buttonSepX y cMid
+        hline maxButtonX maxButtonX y cHi1
+        hline (maxButtonX + 1) (postButtonSepX - 2) y cBase
+        hline (postButtonSepX - 1) (postButtonSepX - 1) y cDark
+        hline postButtonSepX postButtonSepX y cMid
+        hline rightFrameX rightFrameX y cHi1
+        hline (rightFrameX + 1) rightX y cBase
+
+    hline ox ox (cy - 2) cDark
+    hline (ox + 1) (ox + 3) (cy - 2) cMid
+    hline (ox + 4) (ox + 4) (cy - 2) cSep
+    hline controlX controlX (cy - 2) cHi1
+    hline (controlX + 1) (sepX - 1) (cy - 2) cDark
+    hline sepX sepX (cy - 2) cSep
+    hline titleX titleX (cy - 2) cLead
+    hline (titleX + 1) (preButtonShadeX - 1) (cy - 2) cDark
+    hline preButtonShadeX preButtonShadeX (cy - 2) cDark2
+    hline preButtonSepX preButtonSepX (cy - 2) cMid
+    hline minButtonX minButtonX (cy - 2) cDark2
+    hline (minButtonX + 1) (minButtonRightX - 1) (cy - 2) cDark
+    hline minButtonRightX minButtonRightX (cy - 2) cDark2
+    hline buttonSepX buttonSepX (cy - 2) cMid
+    hline maxButtonX maxButtonX (cy - 2) cDark2
+    hline (maxButtonX + 1) (postButtonSepX - 2) (cy - 2) cDark
+    hline (postButtonSepX - 1) (postButtonSepX - 1) (cy - 2) cDark2
+    hline postButtonSepX postButtonSepX (cy - 2) cMid
+    hline rightFrameX rightFrameX (cy - 2) cDark2
+    hline (rightFrameX + 1) rightX (cy - 2) cDark
+
+    hline ox ox (cy - 1) cDark
+    hline (ox + 1) (ox + 3) (cy - 1) cMid
+    hline (ox + 4) (ox + 4) (cy - 1) cSep
+    hline controlX controlX (cy - 1) cBottomHi
+    hline (controlX + 1) (sepX - 1) (cy - 1) cBottom
+    hline sepX sepX (cy - 1) cBottom
+    hline titleX titleX (cy - 1) cBottomHi
+    hline (titleX + 1) (preButtonShadeX - 1) (cy - 1) cBottom
+    hline preButtonShadeX preButtonShadeX (cy - 1) (if isActive then Color.rgb 127uy 142uy 163uy else Color.rgb 116uy 116uy 116uy)
+    hline preButtonSepX preButtonSepX (cy - 1) cBottomHi
+    hline minButtonX (minButtonRightX - 1) (cy - 1) cBottom
+    hline minButtonRightX minButtonRightX (cy - 1) (if isActive then Color.rgb 127uy 142uy 163uy else Color.rgb 116uy 116uy 116uy)
+    hline buttonSepX buttonSepX (cy - 1) cBottomHi
+    hline maxButtonX (postButtonSepX - 2) (cy - 1) cBottom
+    hline (postButtonSepX - 1) (postButtonSepX - 1) (cy - 1) (if isActive then Color.rgb 121uy 138uy 163uy else Color.rgb 116uy 116uy 116uy)
+    hline postButtonSepX postButtonSepX (cy - 1) (if isActive then Color.rgb 132uy 161uy 200uy else Color.rgb 116uy 116uy 116uy)
+    hline rightFrameX rightX (cy - 1) cMid
+
+    let drawRaisedButton x y glyph =
+        fill x y controlW controlW cBase
+        hline x (x + controlW - 2) y cMid
+        vline (x + controlW - 1) y (y + controlW - 1) cMidEdge
+        vline x (y + 1) (y + controlW - 1) cLead
+        hline (x + 1) (x + controlW - 2) (y + 1) cBtnTop
+        hline x x (y + 1) cBtnTopBright
+        hline (x + controlW - 1) (x + controlW - 1) (y + 1) cBtnRightHi
+        for by in (y + 2) .. (y + controlW - 1) do
+            hline x x by cHi1
+            hline (x + 1) (x + controlW - 2) by cBase
+            hline (x + controlW - 1) (x + controlW - 1) by cDark
+        match glyph with
+        | "menu" ->
+            let gx = x + 3
+            let gy = y + 7
+            hline gx (gx + 11) gy cGlyphHi
+            vline gx (gy + 1) (gy + 5) cGlyphHi
+            hline (gx + 1) (gx + 10) (gy + 1) cGlyphMid
+            vline (gx + 1) (gy + 2) (gy + 4) cGlyphMid
+            fill (gx + 2) (gy + 2) 8 3 cBase
+            hline (gx + 1) (gx + 11) (gy + 5) cGlyphDark
+            vline (gx + 11) (gy + 1) (gy + 5) cGlyphDark
+            hline (gx + 3) (gx + 9) (gy + 3) cGlyphDeep
+        | "min" ->
+            let gx = x + 6
+            let gy = y + 7
+            hline gx (gx + 5) gy cGlyphHi
+            vline gx (gy + 1) (gy + 4) cGlyphHi
+            fill (gx + 1) (gy + 1) 3 3 cBase
+            vline (gx + 4) (gy + 1) (gy + 4) cGlyphDark
+            vline (gx + 5) (gy + 1) (gy + 5) cGlyphDeep
+            hline gx (gx + 5) (gy + 5) cGlyphDark
+        | _ ->
+            let gx = x + 4
+            let gy = y + 5
+            hline gx (gx + 10) gy cGlyphHi
+            hline gx (gx + 10) (gy + 1) cGlyphHi
+            vline gx (gy + 2) (gy + 9) cGlyphHi
+            vline (gx + 1) (gy + 2) (gy + 9) cGlyphMid
+            fill (gx + 2) (gy + 2) 7 8 cBase
+            vline (gx + 9) (gy + 2) (gy + 9) cGlyphDark
+            vline (gx + 10) (gy + 2) (gy + 10) cGlyphDeep
+            hline gx (gx + 10) (gy + 10) cGlyphDeep
+
+    // Modern: per-element metallic vignettes layered over the FVWM pixel art.
+    // For Pixel variant, keep the original soft white sheen overlay; for the
+    // other variants, emit per-segment dark vignettes at the right points so
+    // they composite ON TOP of each element's pixel art rather than under it.
+    let metalVariant = Composit.Ui.Theme.currentMotifMetal()
+    if metalVariant = Composit.Ui.Theme.Pixel then
+        if isActive then
+            let sheenTop = float (oy + 1)
+            let sheenH = 9.0
+            let sheenL = float (ox + 2)
+            let sheenR = float (ox + ow - 2)
+            let sheenPath = [
+                PathSeg.MoveTo(vec2 sheenL sheenTop)
+                PathSeg.LineTo(vec2 sheenR sheenTop)
+                PathSeg.LineTo(vec2 sheenR (sheenTop + sheenH))
+                PathSeg.LineTo(vec2 sheenL (sheenTop + sheenH))
+                PathSeg.Close
+            ]
+            let sheenStops = [
+                { Offset = 0.0; StopColor = Color.rgba 255uy 255uy 255uy 75uy }
+                { Offset = 0.6; StopColor = Color.rgba 255uy 255uy 255uy 20uy }
+                { Offset = 1.0; StopColor = Color.rgba 255uy 255uy 255uy 0uy }
+            ]
+            ctx.Emit(FillPath(sheenPath,
+                LinearGradient(vec2 0.0 sheenTop, vec2 0.0 (sheenTop + sheenH), sheenStops, SpreadMode.Pad),
+                FillRule.NonZero))
+    else
+        emitMotifTitleArea ctx metalVariant geom isActive
+
+    if isActive then
+        drawMotifPixelRows ctx controlX controlY motifActiveMenuButtonRows
+    else
+        drawMotifPixelRows ctx ox oy motifInactiveTopLeftRows
+    emitMotifButton ctx metalVariant geom.CloseButtonRect isActive
+    hline preButtonShadeX preButtonShadeX controlY cMidEdge
+    hline preButtonShadeX preButtonShadeX (controlY + 1) cBtnRightHi
+    vline preButtonShadeX (controlY + 2) (controlY + controlW - 1) cDark
+    hline preButtonSepX preButtonSepX controlY cMidSep
+    vline preButtonSepX (controlY + 1) (controlY + controlW - 1) cMid
+    hline buttonSepX buttonSepX controlY cMidSep
+    vline buttonSepX (controlY + 1) (controlY + controlW - 1) cMid
+    if isActive then
+        drawMotifPixelRows ctx minButtonX controlY motifActiveMinButtonRows
+        drawMotifPixelRows ctx maxButtonX controlY motifActiveMaxButtonRows
+    else
+        drawRaisedButton minButtonX controlY "min"
+        drawRaisedButton maxButtonX controlY "max"
+    emitMotifButton ctx metalVariant geom.MinimizeButtonRect isActive
+    emitMotifButton ctx metalVariant geom.MaximizeButtonRect isActive
+    hline postButtonSepX postButtonSepX controlY cMidSep
+    vline postButtonSepX (controlY + 1) (controlY + controlW - 1) cMid
+
+    let titleAreaW = max 0 (titleTextRight - titleTextLeft)
+    if titleAreaW > 12 && not (String.IsNullOrWhiteSpace titleText) then
+        if isActive && titleText = "dave@devu2: ~" then
+            let bitmapW = motifDaveDevuTitleRows.[0].Length / 6
+            let textX = titleTextLeft + (titleAreaW - bitmapW) / 2
+            drawMotifPixelRows ctx textX (oy + 7) motifDaveDevuTitleRows
+        else
+            let fontSize = motifEnvFloat "COMPOSIT_MOTIF_TITLE_SIZE" 12.0
+            let textWidth = Text.measureWidth font fontSize titleText
+            let textX = float titleTextLeft + (float titleAreaW - textWidth) / 2.0
+            let textY = float oy + motifEnvFloat "COMPOSIT_MOTIF_TITLE_Y" 17.0
+            ctx.SetFill(Solid (if isActive then Color.white else Color.rgb 40uy 40uy 40uy))
+            ctx.SetFont(font, fontSize)
+            ctx.FillText(textX, textY, titleText)
+
+    fill cx cy cw ch t.DocumentBg
+
+    // Side and bottom frame segments.
+    vline ox cy bottomY cOuter
+    vline (ox + 1) cy (bottomY - 1) cHi0
+    vline (ox + 2) cy (bottomY - 2) cHi2
+    vline (ox + 3) cy (bottomY - 3) cBase
+    vline (ox + 4) cy (bottomY - 4) cSep
+    vline (ox + ow - 1) (oy + 2) bottomY cOuterRight
+    vline (ox + ow - 2) (oy + 2) bottomY cDeep
+    vline (ox + ow - 3) (oy + 2) (bottomY - 1) cSep
+    vline (ox + ow - 4) (oy + 3) (bottomY - 2) cBase
+    vline (ox + ow - 5) cy (bottomY - 3) cHi1
+
+    hline ox rightX bottomY cBottomDeep
+    hline (ox + 1) (rightX - 1) (bottomY - 1) cDeep
+    hline (ox + 2) (rightX - 2) (bottomY - 2) cBottomDark
+    hline (ox + 3) (rightX - 3) (bottomY - 3) cBase
+    hline (ox + 4) (rightX - 4) (bottomY - 4) cBottomBright
+
+    hline cx (cx + cw - 1) cy cClientHi
+
+    if not isActive then
+        drawMotifPixelRows ctx (ox + 2) cy motifInactiveLeftStripRows
+
+    // Per-segment frame overlays — emitted AFTER the side/bottom pixel art
+    // so they're actually visible on top of the FVWM bevel scanlines.
+    emitMotifFrames ctx metalVariant geom isActive
+
+    if isActive then
+        let p dx dy color = fill (ox + dx) (oy + dy) 1 1 color
+        let ph dx1 dx2 dy color = hline (ox + dx1) (ox + dx2) (oy + dy) color
+        let pY dx y color = fill (ox + dx) y 1 1 color
+        let minDx = minButtonX - ox
+        let minRightDx = minButtonRightX - ox
+        let buttonSepDx = buttonSepX - ox
+        let maxDx = maxButtonX - ox
+        let postButtonSepDx = postButtonSepX - ox
+        let rightFrameDx = rightFrameX - ox
+        let rightDx = rightX - ox
+        let controlDx = controlX - ox
+        let sepDx = sepX - ox
+        let titleDx = titleX - ox
+        let bottomDy = bottomY - oy
+        let sideNotchY0 = bottomY - 23
+        let sideNotchY1 = bottomY - 22
+
+        // Exact FVWM corner and frame joins that don't fit a simple bevel formula.
+        p sepDx 4 (Color.rgb 64uy 82uy 108uy)
+        p titleDx 4 (Color.rgb 74uy 94uy 121uy)
+        p sepDx 5 (Color.rgb 84uy 109uy 144uy)
+        for dy in 6 .. 20 do
+            p (titleDx + 1) dy cTitleHi2
+
+        // Titlebar bottom bevel row.
+        p 0 21 (Color.rgb 37uy 42uy 49uy)
+        p 1 21 (Color.rgb 144uy 176uy 217uy)
+        p 2 21 (Color.rgb 119uy 156uy 205uy)
+        p 3 21 cDark
+        p 4 21 cSepDark
+        p controlDx 21 cLead
+        p (controlDx + 1) 21 (Color.rgb 94uy 137uy 195uy)
+        ph (controlDx + 2) (sepDx - 1) 21 cDark
+        p sepDx 21 cSepDark
+        p titleDx 21 cLead
+        p (titleDx + 1) 21 (Color.rgb 94uy 137uy 195uy)
+        p minDx 21 (Color.rgb 131uy 169uy 220uy)
+        p maxDx 21 (Color.rgb 131uy 169uy 220uy)
+        p rightFrameDx 21 (Color.rgb 131uy 169uy 220uy)
+        p (rightFrameDx + 1) 21 cDark
+
+        p 0 22 (Color.rgb 27uy 30uy 35uy)
+        p 4 22 (Color.rgb 64uy 82uy 107uy)
+        p (controlDx + 1) 22 (Color.rgb 119uy 133uy 152uy)
+        p titleDx 22 (Color.rgb 163uy 183uy 212uy)
+        p (titleDx + 1) 22 (Color.rgb 119uy 133uy 152uy)
+        p (minDx - 2) 22 cBottom
+        p (minDx - 1) 22 (Color.rgb 127uy 142uy 163uy)
+        p minDx 22 cBottomHi
+        p minRightDx 22 cBottom
+        p buttonSepDx 22 (Color.rgb 127uy 142uy 163uy)
+        p maxDx 22 cBottomHi
+        p (postButtonSepDx - 1) 22 cBottom
+        p postButtonSepDx 22 (Color.rgb 121uy 138uy 163uy)
+        p rightFrameDx 22 (Color.rgb 132uy 161uy 200uy)
+        p (rightFrameDx + 1) 22 cMid
+        p (rightFrameDx + 2) 22 cMid
+        p (rightFrameDx + 3) 22 cMid
+
+        p 2 23 cBtnTopBright
+        p 3 23 cBtnTop
+        p 4 23 (Color.rgb 84uy 110uy 144uy)
+        p rightFrameDx 23 cBtnTopBright
+        p (rightFrameDx + 1) 23 cBtnTop
+        p (rightFrameDx + 2) 23 (Color.rgb 125uy 158uy 201uy)
+        p (rightFrameDx + 3) 23 (Color.rgb 120uy 148uy 184uy)
+        p rightDx 23 (Color.rgb 34uy 38uy 44uy)
+
+        // Mid-side segmented notches.
+        pY 0 sideNotchY0 (Color.rgb 25uy 28uy 32uy)
+        pY 1 sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+        pY 2 sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+        pY 3 sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+        pY 4 sideNotchY0 (Color.rgb 60uy 77uy 101uy)
+        pY rightFrameDx sideNotchY0 (Color.rgb 127uy 156uy 193uy)
+        pY (rightFrameDx + 1) sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+        pY (rightFrameDx + 2) sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+        pY (rightFrameDx + 3) sideNotchY0 (Color.rgb 71uy 90uy 116uy)
+
+        pY 2 sideNotchY1 (Color.rgb 154uy 190uy 238uy)
+        pY 3 sideNotchY1 cBottomBright
+        pY 4 sideNotchY1 (Color.rgb 87uy 112uy 146uy)
+        pY rightFrameDx sideNotchY1 (Color.rgb 154uy 190uy 238uy)
+        pY (rightFrameDx + 1) sideNotchY1 cBottomBright
+        pY (rightFrameDx + 2) sideNotchY1 (Color.rgb 136uy 169uy 212uy)
+        pY (rightFrameDx + 3) sideNotchY1 (Color.rgb 132uy 162uy 200uy)
+        pY rightDx sideNotchY1 (Color.rgb 36uy 41uy 47uy)
+
+        // Bottom frame joins around button-width segment breaks.
+        p 4 (bottomDy - 5) (Color.rgb 76uy 107uy 150uy)
+        p 4 (bottomDy - 4) (Color.rgb 119uy 163uy 220uy)
+        p sepDx (bottomDy - 4) (Color.rgb 136uy 169uy 212uy)
+        p titleDx (bottomDy - 4) (Color.rgb 154uy 187uy 230uy)
+        p buttonSepDx (bottomDy - 4) (Color.rgb 141uy 171uy 212uy)
+        p maxDx (bottomDy - 4) (Color.rgb 154uy 190uy 238uy)
+        p rightFrameDx (bottomDy - 4) (Color.rgb 119uy 163uy 221uy)
+        p sepDx (bottomDy - 3) cSep
+        p titleDx (bottomDy - 3) cLead
+        p (titleDx + 1) (bottomDy - 3) cTitleHi2
+        p minRightDx (bottomDy - 3) cDark
+        p buttonSepDx (bottomDy - 3) cMid
+        p maxDx (bottomDy - 3) cHi2
+        p 1 (bottomDy - 2) (Color.rgb 147uy 179uy 221uy)
+        p 2 (bottomDy - 2) (Color.rgb 93uy 121uy 159uy)
+        p sepDx (bottomDy - 2) (Color.rgb 59uy 82uy 113uy)
+        p titleDx (bottomDy - 2) cLead
+        p (titleDx + 1) (bottomDy - 2) (Color.rgb 85uy 118uy 164uy)
+        p buttonSepDx (bottomDy - 2) cMid
+        p maxDx (bottomDy - 2) (Color.rgb 127uy 160uy 206uy)
+        p (rightX - ox - 2) (bottomDy - 2) (Color.rgb 59uy 82uy 113uy)
+        p 0 (bottomDy - 1) (Color.rgb 29uy 32uy 38uy)
+        p 1 (bottomDy - 1) (Color.rgb 84uy 105uy 134uy)
+        p titleDx (bottomDy - 1) cLead
+        p (titleDx + 1) (bottomDy - 1) (Color.rgb 71uy 91uy 117uy)
+        p buttonSepDx (bottomDy - 1) cMid
+        p maxDx (bottomDy - 1) (Color.rgb 120uy 148uy 184uy)
+        p 0 bottomDy (Color.rgb 17uy 18uy 19uy)
+        p titleDx bottomDy (Color.rgb 48uy 56uy 67uy)
+        p buttonSepDx bottomDy (Color.rgb 34uy 40uy 48uy)
+        p maxDx bottomDy (Color.rgb 45uy 53uy 63uy)
+        p rightDx bottomDy (Color.rgb 17uy 18uy 19uy)
+
+type private DecorationRect = {
+    X: int
+    Y: int
+    W: int
+    H: int
+}
+
+type private DecorationRegion = DecorationRect list
+
+/// Local decoration layer. Coordinates, shape, clip, commands, and children are
+/// all local to this layer, matching wm2's parent/tab/button/resize X windows.
+type private DecorationSceneNode = {
+    Name: string
+    X: int
+    Y: int
+    Shape: DecorationRegion
+    Clip: DecorationRegion option
+    Border: Color option
+    Background: Color option
+    Commands: Cmd list
+    Children: DecorationSceneNode list
+}
+
+let private decorationRect x y w h =
+    { X = x; Y = y; W = w; H = h }
+
+let private decorationRegionPath (region: DecorationRegion) =
+    [ for r in region do
+        if r.W > 0 && r.H > 0 then
+            yield PathSeg.MoveTo(vec2 (float r.X) (float r.Y))
+            yield PathSeg.LineTo(vec2 (float (r.X + r.W)) (float r.Y))
+            yield PathSeg.LineTo(vec2 (float (r.X + r.W)) (float (r.Y + r.H)))
+            yield PathSeg.LineTo(vec2 (float r.X) (float (r.Y + r.H)))
+            yield PathSeg.Close ]
+
+let private decorationFillRegion (region: DecorationRegion) color =
+    let path = decorationRegionPath region
+    if path.IsEmpty then []
+    else [ FillPath(path, Solid color, FillRule.NonZero) ]
+
+type private Wm2FixedGlyph = {
+    Ascent: int
+    RBearing: int
+    BitWidth: int
+    Rows: uint16 array
+}
+
+// wm2 falls back to the X11 "fixed" 6x13 bitmap font here. These are the
+// 90-degree stipple glyphs produced by wm2-4/Rotated.C for printable ASCII.
+let private wm2FixedGlyphs : Wm2FixedGlyph array = [|
+    { Ascent = 1; RBearing = 1; BitWidth = 1; Rows = [| 0x0us |] } // 32
+    { Ascent = 9; RBearing = 3; BitWidth = 9; Rows = [| 0x1fdus |] }
+    { Ascent = 9; RBearing = 4; BitWidth = 3; Rows = [| 0x7us; 0x0us; 0x7us |] }
+    { Ascent = 8; RBearing = 5; BitWidth = 7; Rows = [| 0x14us; 0x7fus; 0x14us; 0x7fus; 0x14us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x08cus; 0x092us; 0x1ffus; 0x092us; 0x062us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x182us; 0x065us; 0x092us; 0x14cus; 0x083us |] }
+    { Ascent = 8; RBearing = 5; BitWidth = 8; Rows = [| 0x05us; 0x06us; 0x69us; 0x91us; 0x6eus |] }
+    { Ascent = 9; RBearing = 3; BitWidth = 3; Rows = [| 0x7us |] }
+    { Ascent = 10; RBearing = 4; BitWidth = 11; Rows = [| 0x401us; 0x306us; 0x0f8us |] }
+    { Ascent = 10; RBearing = 4; BitWidth = 11; Rows = [| 0x0f8us; 0x306us; 0x401us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 5; Rows = [| 0x0aus; 0x04us; 0x1fus; 0x04us; 0x0aus |] }
+    { Ascent = 7; RBearing = 5; BitWidth = 5; Rows = [| 0x04us; 0x04us; 0x1fus; 0x04us; 0x04us |] }
+    { Ascent = 2; RBearing = 4; BitWidth = 3; Rows = [| 0x4us; 0x6us; 0x1us |] }
+    { Ascent = 5; RBearing = 5; BitWidth = 1; Rows = [| 0x1us; 0x1us; 0x1us; 0x1us; 0x1us |] }
+    { Ascent = 2; RBearing = 4; BitWidth = 3; Rows = [| 0x2us; 0x7us; 0x2us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x180us; 0x060us; 0x010us; 0x00cus; 0x003us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x07cus; 0x082us; 0x101us; 0x082us; 0x07cus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x001us; 0x001us; 0x1ffus; 0x081us; 0x041us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0e1us; 0x111us; 0x109us; 0x105us; 0x0c3us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x18eus; 0x151us; 0x131us; 0x111us; 0x102us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x004us; 0x1ffus; 0x044us; 0x034us; 0x00cus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x11eus; 0x121us; 0x121us; 0x111us; 0x1f2us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x08eus; 0x111us; 0x111us; 0x111us; 0x0feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x180us; 0x160us; 0x118us; 0x107us; 0x100us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0eeus; 0x111us; 0x111us; 0x111us; 0x0eeus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0feus; 0x111us; 0x111us; 0x111us; 0x0e2us |] }
+    { Ascent = 7; RBearing = 4; BitWidth = 8; Rows = [| 0x42us; 0xe7us; 0x42us |] }
+    { Ascent = 7; RBearing = 4; BitWidth = 8; Rows = [| 0x44us; 0xe6us; 0x41us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x101us; 0x082us; 0x044us; 0x028us; 0x010us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 4; Rows = [| 0x9us; 0x9us; 0x9us; 0x9us; 0x9us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x010us; 0x028us; 0x044us; 0x082us; 0x101us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0e0us; 0x110us; 0x10dus; 0x100us; 0x0c0us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0f9us; 0x125us; 0x11dus; 0x101us; 0x0feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x07fus; 0x088us; 0x108us; 0x088us; 0x07fus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0eeus; 0x111us; 0x111us; 0x1ffus; 0x101us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x082us; 0x101us; 0x101us; 0x101us; 0x0feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0feus; 0x101us; 0x101us; 0x1ffus; 0x101us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x101us; 0x111us; 0x111us; 0x111us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x100us; 0x110us; 0x110us; 0x110us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x08eus; 0x109us; 0x101us; 0x101us; 0x0feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1ffus; 0x010us; 0x010us; 0x010us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 4; BitWidth = 9; Rows = [| 0x101us; 0x1ffus; 0x101us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x100us; 0x1feus; 0x101us; 0x001us; 0x002us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x183us; 0x044us; 0x028us; 0x010us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x001us; 0x001us; 0x001us; 0x001us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1ffus; 0x040us; 0x030us; 0x040us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1ffus; 0x00cus; 0x030us; 0x0c0us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0feus; 0x101us; 0x101us; 0x101us; 0x0feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0e0us; 0x110us; 0x110us; 0x110us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 10; Rows = [| 0x1fdus; 0x202us; 0x206us; 0x202us; 0x1fcus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x0e3us; 0x114us; 0x118us; 0x110us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x08eus; 0x111us; 0x111us; 0x111us; 0x0e2us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x100us; 0x100us; 0x1ffus; 0x100us; 0x100us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1feus; 0x001us; 0x001us; 0x001us; 0x1feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1e0us; 0x01cus; 0x003us; 0x01cus; 0x1e0us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1feus; 0x001us; 0x01eus; 0x001us; 0x1feus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x183us; 0x06cus; 0x010us; 0x06cus; 0x183us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x180us; 0x060us; 0x01fus; 0x060us; 0x180us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x181us; 0x161us; 0x111us; 0x10dus; 0x103us |] }
+    { Ascent = 10; RBearing = 4; BitWidth = 11; Rows = [| 0x401us; 0x401us; 0x7ffus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x003us; 0x00cus; 0x010us; 0x060us; 0x180us |] }
+    { Ascent = 10; RBearing = 4; BitWidth = 11; Rows = [| 0x7ffus; 0x401us; 0x401us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 3; Rows = [| 0x1us; 0x2us; 0x4us; 0x2us; 0x1us |] }
+    { Ascent = 0; RBearing = 5; BitWidth = 1; Rows = [| 0x1us; 0x1us; 0x1us; 0x1us; 0x1us |] }
+    { Ascent = 10; RBearing = 4; BitWidth = 2; Rows = [| 0x1us; 0x2us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x1fus; 0x2aus; 0x29us; 0x29us; 0x06us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x01eus; 0x021us; 0x021us; 0x021us; 0x1ffus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x12us; 0x21us; 0x21us; 0x21us; 0x1eus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x1ffus; 0x021us; 0x021us; 0x021us; 0x01eus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x1aus; 0x29us; 0x29us; 0x29us; 0x1eus |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x080us; 0x110us; 0x110us; 0x0ffus; 0x010us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 8; Rows = [| 0x7eus; 0x89us; 0x89us; 0x89us; 0x72us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x01fus; 0x020us; 0x020us; 0x010us; 0x1ffus |] }
+    { Ascent = 8; RBearing = 4; BitWidth = 8; Rows = [| 0x01us; 0xbfus; 0x21us |] }
+    { Ascent = 8; RBearing = 4; BitWidth = 10; Rows = [| 0x2feus; 0x081us; 0x001us; 0x006us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 9; Rows = [| 0x001us; 0x022us; 0x014us; 0x008us; 0x1ffus |] }
+    { Ascent = 9; RBearing = 4; BitWidth = 9; Rows = [| 0x001us; 0x1ffus; 0x101us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x1fus; 0x20us; 0x1eus; 0x20us; 0x3fus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x1fus; 0x20us; 0x20us; 0x10us; 0x3fus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x1eus; 0x21us; 0x21us; 0x21us; 0x1eus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 8; Rows = [| 0x70us; 0x88us; 0x88us; 0x88us; 0xffus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 8; Rows = [| 0xffus; 0x88us; 0x88us; 0x88us; 0x70us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x10us; 0x20us; 0x20us; 0x10us; 0x3fus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x12us; 0x25us; 0x29us; 0x29us; 0x12us |] }
+    { Ascent = 8; RBearing = 5; BitWidth = 8; Rows = [| 0x02us; 0x21us; 0x21us; 0xfeus; 0x20us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x3fus; 0x02us; 0x01us; 0x01us; 0x3eus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x38us; 0x06us; 0x01us; 0x06us; 0x38us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x3eus; 0x01us; 0x0eus; 0x01us; 0x3eus |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x21us; 0x12us; 0x0cus; 0x12us; 0x21us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 8; Rows = [| 0xfeus; 0x11us; 0x09us; 0x09us; 0xf2us |] }
+    { Ascent = 6; RBearing = 5; BitWidth = 6; Rows = [| 0x21us; 0x31us; 0x29us; 0x25us; 0x23us |] }
+    { Ascent = 10; RBearing = 5; BitWidth = 11; Rows = [| 0x401us; 0x401us; 0x3deus; 0x020us; 0x020us |] }
+    { Ascent = 9; RBearing = 3; BitWidth = 9; Rows = [| 0x1ffus |] }
+    { Ascent = 10; RBearing = 5; BitWidth = 11; Rows = [| 0x020us; 0x020us; 0x3deus; 0x401us; 0x401us |] }
+    { Ascent = 9; RBearing = 5; BitWidth = 3; Rows = [| 0x6us; 0x1us; 0x2us; 0x4us; 0x3us |] }
+|]
+let private wm2FixedTextWidth (text: string) =
+    if String.IsNullOrEmpty text then 0
+    else
+        text
+        |> Seq.sumBy (fun ch -> if ch >= ' ' && ch <= '~' then 6 else 0)
+
+type private Wm2RendererTitleFont = {
+    Fonts: Text.FontData list
+    FontSize: float
+}
+
+let mutable private wm2RendererTitleFontCache : (string * Wm2RendererTitleFont option) option = None
+
+let private splitFontPathList (value: string) =
+    if String.IsNullOrWhiteSpace value then
+        []
+    else
+        value.Split([| IO.Path.PathSeparator; ';' |], StringSplitOptions.RemoveEmptyEntries)
+        |> Array.toList
+
+let private tryLoadFontPath (path: string) =
+    if String.IsNullOrWhiteSpace path || not (IO.File.Exists path) then
+        None
+    else
+        try Some (Text.loadFontFile path)
+        with ex ->
+            eprintfn "[wm2] failed to load title font %s: %s" path ex.Message
+            None
+
+let private wm2RendererTitleFont () =
+    let primary = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT")
+    let fallbacks = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FALLBACK_FONTS")
+    let sizeValue = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT_SIZE")
+    let key = sprintf "%s|%s|%s" (defaultArg (Option.ofObj primary) "") (defaultArg (Option.ofObj fallbacks) "") (defaultArg (Option.ofObj sizeValue) "")
+    match wm2RendererTitleFontCache with
+    | Some (cachedKey, cached) when cachedKey = key -> cached
+    | _ ->
+        let loaded =
+            match tryLoadFontPath primary with
+            | None -> None
+            | Some primaryFont ->
+                let fallbackFonts =
+                    splitFontPathList fallbacks
+                    |> List.choose tryLoadFontPath
+                let fontSize =
+                    if String.IsNullOrWhiteSpace sizeValue then
+                        Text.unitsPerEm primaryFont
+                    else
+                        match Double.TryParse(sizeValue, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                        | true, parsed when parsed > 0.0 -> parsed
+                        | _ -> Text.unitsPerEm primaryFont
+                Some { Fonts = primaryFont :: fallbackFonts; FontSize = fontSize }
+        wm2RendererTitleFontCache <- Some (key, loaded)
+        loaded
+
+let private wm2TitleTextWidth (text: string) =
+    match wm2RendererTitleFont () with
+    | Some titleFont -> int (Math.Ceiling(Text.measureWidthWithFallback titleFont.Fonts titleFont.FontSize text))
+    | None -> wm2FixedTextWidth text
+
+let private wm2TitleMetricMax (titleFont: Wm2RendererTitleFont) metric fallback =
+    match titleFont.Fonts |> List.map (fun font -> metric font titleFont.FontSize) with
+    | [] -> fallback
+    | values -> values |> List.max
+
+let rec private renderDecorationNode (node: DecorationSceneNode) =
+    let childCommands =
+        [ for child in node.Children do
+              let commands: Cmd list = renderDecorationNode child
+              if not (List.isEmpty commands) then
+                  yield Group(Matrix3x2.translate (float child.X) (float child.Y), 1.0, commands) ]
+
+    let clippedRegion =
+        node.Clip |> Option.defaultValue node.Shape
+
+    let border =
+        [ match node.Border with
+          | Some color -> yield! decorationFillRegion node.Shape color
+          | None -> () ]
+
+    let clipped =
+        [ match node.Background with
+          | Some color -> yield! decorationFillRegion clippedRegion color
+          | None -> ()
+          yield! node.Commands
+          yield! childCommands ]
+
+    let body =
+        match node.Clip with
+        | Some region ->
+            let path = decorationRegionPath region
+            if path.IsEmpty then [] else [ Clip(path, FillRule.NonZero, clipped) ]
+        | None -> clipped
+
+    border @ body
+
+let private emitDecorationNode (ctx: DrawContext) (node: DecorationSceneNode) =
+    let commands = renderDecorationNode node
+    if not commands.IsEmpty then
+        ctx.Emit(Group(Matrix3x2.translate (float node.X) (float node.Y), 1.0, commands))
+
+let private translateButtonRect dx dy (r: WindowDecorations.ButtonRect) =
+    { r with
+        Left = r.Left - float32 dx
+        Top = r.Top - float32 dy }
+
+let private translateDecorationGeometry dx dy (geom: DecorationGeometry) =
+    { geom with
+        OuterX = geom.OuterX - dx
+        OuterY = geom.OuterY - dy
+        TitleBarX = geom.TitleBarX - dx
+        TitleBarY = geom.TitleBarY - dy
+        ClientX = geom.ClientX - dx
+        ClientY = geom.ClientY - dy
+        CloseButtonRect = translateButtonRect dx dy geom.CloseButtonRect
+        MaximizeButtonRect = translateButtonRect dx dy geom.MaximizeButtonRect
+        MinimizeButtonRect = translateButtonRect dx dy geom.MinimizeButtonRect }
+
+let private emitSceneSubtree (ctx: DrawContext) x y (commands: Cmd list) =
+    if not commands.IsEmpty then
+        // Flatten the whole window subtree before compositing it into the
+        // scene. wm2's frame, title text, resize child, and client must behave
+        // like one X window stack item when another window overlaps it.
+        ctx.Emit(SaveRestore [ Group(Matrix3x2.translate (float x) (float y), 1.0, commands) ])
+
+let private wm2TabBoundingRegion cw tabW tabTopH tabHeight =
+    [ decorationRect 0 0 (cw + tabW + 1) (tabTopH + 2)
+      decorationRect 0 (tabTopH + 1) (tabTopH + 2) (tabW - tabTopH * 2 - 1)
+      decorationRect (tabW - tabTopH) (tabTopH + 1) (tabTopH + 2) (tabW - tabTopH * 2 - 1)
+      decorationRect 0 (tabW - tabTopH) (tabW + 2) (tabHeight - tabW + tabTopH)
+      for i in 1 .. tabW - 2 do
+          decorationRect i (tabHeight + i - 1) (tabW - i + 2) 1 ]
+
+let private wm2TabClipRegion cw tabW tabTopH tabHeight =
+    [ decorationRect 1 1 (cw + tabW - 1) tabTopH
+      decorationRect 1 (tabTopH + 1) tabTopH (tabW + tabTopH * 2 - 1)
+      decorationRect (tabW - tabTopH + 1) (tabTopH + 1) tabTopH (tabW + tabTopH * 2 - 1)
+      decorationRect 1 (tabW - tabTopH + 1) tabW (tabHeight - tabW + tabTopH - 1)
+      for i in 1 .. tabW - 3 do
+          decorationRect (i + 1) (tabHeight + i - 1) (tabW - i) 1 ]
+
+let private wm2ParentShapeRegion cw ch tabW tabTopH frameW tabHeight =
+    let xIndent = tabW + frameW + 1
+    let yIndent = frameW + 1
+    (wm2TabBoundingRegion cw tabW tabTopH tabHeight) @
+    [ decorationRect (xIndent - 1) (yIndent - 1) (cw + 2) (ch + 2) ]
+
+let private wm2ParentClipRegion cw ch tabW tabTopH frameW tabHeight =
+    let xIndent = tabW + frameW + 1
+    let yIndent = frameW + 1
+    (wm2TabBoundingRegion cw tabW tabTopH tabHeight) @
+    [ decorationRect xIndent yIndent cw ch ]
+
+let private wm2ButtonBoundingRegion tabW tabTopH =
+    let ww = tabW - tabTopH * 2 - 4
+    let xy = (tabW + 2 - ww) / 2
+    [ decorationRect xy xy ww ww ]
+
+let private wm2ButtonClipRegion tabW tabTopH =
+    let ww = tabW - tabTopH * 2 - 6
+    let xy = (tabW + 2 - ww) / 2
+    [ decorationRect xy xy ww ww ]
+
+let private wm2ActiveFrameBoundingRegion cw ch tabW tabTopH frameW tabHeight =
+    let sideH = tabHeight + tabW - frameW - 2
+    [ decorationRect (tabW + cw + 1) 0 (frameW + 1) frameW
+      decorationRect (tabW + 2) (tabTopH + 2) cw (frameW - tabTopH - 2)
+      yield! wm2ButtonBoundingRegion tabW tabTopH
+      decorationRect (tabW + 2) frameW (frameW - 2) sideH
+      decorationRect (tabW + 1) (frameW + sideH) (frameW - 1) (ch - sideH + 2) ]
+
+let private wm2ActiveFrameClipRegion cw ch tabW tabTopH frameW =
+    let topFrameH = frameW - tabTopH - 2
+    [ decorationRect (tabW + cw + 1) 1 frameW (frameW - 1)
+      decorationRect (tabW + 2) (tabTopH + 2) cw topFrameH
+      yield! wm2ButtonClipRegion tabW tabTopH
+      decorationRect (tabW + 2) frameW (frameW - 2) (ch - frameW)
+      decorationRect (tabW + 2) ch (frameW - 2) (frameW + 1) ]
+
+let private wm2TitleCommandsAt tabW tabHeight fittedTitle =
+    if String.IsNullOrEmpty fittedTitle then []
+    else
+        match wm2RendererTitleFont () with
+        | Some titleFont ->
+            let runs = Text.layoutWithFallback titleFont.Fonts titleFont.FontSize fittedTitle
+            let rotation = Matrix3x2.rotate (-Math.PI / 2.0)
+            let baselineX =
+                wm2TitleMetricMax titleFont Text.winAscent (float (tabW - 3))
+                |> Math.Ceiling
+                |> int
+                |> min (tabW - 1)
+                |> max 1
+            let transform = { rotation with DX = float baselineX; DY = float (tabHeight - 1) }
+            [ Group(transform, 1.0, [ DrawGlyphs(vec2 0.0 0.0, runs, Solid Color.black) ]) ]
+        | None ->
+            let baselineX = 13
+            let mutable baselineY = tabHeight - 1
+            [ for ch in fittedTitle do
+                if ch >= ' ' && ch <= '~' then
+                    let glyph = wm2FixedGlyphs.[int ch - 32]
+                    let x = baselineX - glyph.Ascent
+                    let y = baselineY - glyph.RBearing
+                    for rowIndex in 0 .. glyph.Rows.Length - 1 do
+                        let mask = int glyph.Rows.[rowIndex]
+                        let mutable col = 0
+                        while col < glyph.BitWidth do
+                            let bit = 1 <<< (glyph.BitWidth - col - 1)
+                            if (mask &&& bit) = 0 then
+                                col <- col + 1
+                            else
+                                let start = col
+                                while col < glyph.BitWidth && (mask &&& (1 <<< (glyph.BitWidth - col - 1))) <> 0 do
+                                    col <- col + 1
+                                yield FillRect(rendererRect (float (x + start)) (float (y + rowIndex)) (float (col - start)) 1.0, Color.black)
+                    baselineY <- baselineY - 6 ]
+
+let private wm2ResizeRegion frameW =
+    let size = frameW * 2
+    [ for i in 0 .. size - 1 do
+          decorationRect (size - i - 1) i 1 1
+      for i in 0 .. size - 4 do
+          decorationRect (size - i - 1) (i + 3) 1 1 ]
+
+/// Build wm2 from source-like shaped child-window nodes: parent frame, tab,
+/// hide button, and resize child. This keeps ShapeBounding/ShapeClip separate
+/// so invisible shape holes are not accidentally painted as pixels.
+let private buildWm2DecorationScene (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    let frameW = t.BorderWidth
+    let tabTopH = 2
+    let tabW =
+        let themeTabW = max (tabTopH * 2 + 8) (t.TitleBarHeight - frameW - 1)
+        match wm2RendererTitleFont () with
+        | Some titleFont ->
+            titleFont.Fonts
+            |> List.map (fun font -> Text.winLineHeight font titleFont.FontSize)
+            |> function
+                | [] -> themeTabW
+                | values -> values |> List.max |> Math.Ceiling |> int
+            |> max themeTabW
+        | None -> themeTabW
+    let xIndent = tabW + frameW + 1
+    let yIndent = frameW + 1
+
+    let ox = geom.ClientX - xIndent
+    let oy = geom.ClientY - yIndent
+    let cw, ch = geom.ClientWidth, geom.ClientHeight
+    let gray95 = Color.rgb 242uy 242uy 242uy
+    let gray80 = Color.rgb 204uy 204uy 204uy
+
+    let sourceTitle = if isNull title then "" else title
+    let maxTitleWidth = max 0 (ch - tabW * 2 - 6)
+    let fittedTitle =
+        if String.IsNullOrEmpty sourceTitle || maxTitleWidth <= 0 then ""
+        elif wm2TitleTextWidth sourceTitle <= maxTitleWidth then sourceTitle
+        else
+            let ellipsis = "..."
+            let mutable len = sourceTitle.Length
+            while len > 0 && wm2TitleTextWidth (sourceTitle.Substring(0, len) + ellipsis) > maxTitleWidth do
+                len <- len - 1
+            if len <= 0 then
+                if wm2TitleTextWidth ellipsis <= maxTitleWidth then ellipsis else ""
+            else
+                sourceTitle.Substring(0, len) + ellipsis
+
+    let titleW =
+        if String.IsNullOrEmpty fittedTitle then 0
+        else wm2TitleTextWidth fittedTitle
+
+    let tabHeight =
+        let wanted = if titleW = 0 then tabW + 10 else titleW + 6 + tabW
+        min wanted (max (tabW + 1) (ch - tabW))
+
+    let parentShape =
+        let baseShape = wm2ParentShapeRegion cw ch tabW tabTopH frameW tabHeight
+        if isActive then baseShape @ wm2ActiveFrameBoundingRegion cw ch tabW tabTopH frameW tabHeight
+        else baseShape
+    let parentClip =
+        let baseClip = wm2ParentClipRegion cw ch tabW tabTopH frameW tabHeight
+        if isActive then baseClip @ wm2ActiveFrameClipRegion cw ch tabW tabTopH frameW
+        else baseClip
+    let tabShape = wm2TabBoundingRegion cw tabW tabTopH tabHeight
+    let tabClip = wm2TabClipRegion cw tabW tabTopH tabHeight
+
+    let activeButton =
+        if isActive then
+            [ { Name = "wm2-hide-button"
+                X = 0; Y = 0
+                Shape = wm2ButtonBoundingRegion tabW tabTopH
+                Clip = Some (wm2ButtonClipRegion tabW tabTopH)
+                Border = None
+                Background = Some gray95
+                Commands = []
+                Children = [] } ]
+        else []
+
+    let titleNode =
+        { Name = "wm2-tab-title"
+          X = 0; Y = 0
+          Shape = []
+          Clip = None
+          Border = None
+          Background = None
+          Commands = wm2TitleCommandsAt tabW tabHeight fittedTitle
+          Children = [] }
+
+    let tabNode =
+        { Name = "wm2-tab-window"
+          X = 0; Y = 0
+          Shape = tabShape
+          Clip = Some tabClip
+          Border = Some Color.black
+          Background = Some gray80
+          Commands = []
+          Children = [ titleNode ] }
+
+    let parentNode =
+        { Name = "wm2-parent-window"
+          X = ox; Y = oy
+          Shape = parentShape
+          Clip = Some parentClip
+          Border = Some Color.black
+          Background = Some gray95
+          Commands = []
+          Children = activeButton @ [ tabNode ] }
+
+    { Name = "wm2-window-decoration"
+      X = 0; Y = 0
+      Shape = []
+      Clip = None
+      Border = None
+      Background = None
+      Commands = []
+      Children = [ parentNode ] }
+
+/// Draw wm2-style decorations from the wm2-4 source constants: gray80 tab,
+/// gray95 frame, TAB_TOP_HEIGHT=2, FRAME_WIDTH=7, and a single hide button.
+let drawWm2Decorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    buildWm2DecorationScene geom title isActive t
+    |> emitDecorationNode ctx
+
+let drawWm2ResizeHandle (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+    if isActive && t.TabStyle = Composit.Ui.Theme.Wm2 then
+        let size = t.BorderWidth * 2
+        { Name = "wm2-resize-child"
+          X = geom.ClientX + geom.ClientWidth - size
+          Y = geom.ClientY + geom.ClientHeight - size
+          Shape = wm2ResizeRegion t.BorderWidth
+          Clip = None
+          Border = None
+          Background = Some Color.black
+          Commands = []
+          Children = [] }
+        |> emitDecorationNode ctx
+
+/// Draw window decorations to a DrawContext, with optional per-window theme override
+let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (themeOverride: Composit.Ui.Theme.Theme option) =
+    let t = themeOverride |> Option.defaultValue (Composit.Ui.Theme.currentUiTheme())
     match t.TabStyle with
     | Composit.Ui.Theme.Tab ->
         // BeOS style: beveled border frame + gradient tab
-        drawBeosBorder ctx geom isActive
-        drawBeosTab ctx geom title isActive
+        drawBeosBorder ctx geom isActive t
+        drawBeosTab ctx geom title isActive t
     | Composit.Ui.Theme.FullWidth ->
         // Modern style: rounded border + full-width title bar
         let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
@@ -628,17 +2394,17 @@ let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (titl
 
         // Title bar
         let titleRect = rendererRect
-                            (float (geom.OuterX + bw))
-                            (float (geom.OuterY + bw))
-                            (float (geom.OuterWidth - bw * 2))
+                            (float geom.TitleBarX)
+                            (float geom.TitleBarY)
+                            (float geom.TitleBarWidth)
                             (float tbh)
         ctx.Emit(FillRoundedRect(titleRect, 2.0<px>, titleBarColor))
 
         // Title text
         let font = getCompositorFont()
         let fontSize = 13.0
-        let titleX = float (geom.OuterX + bw + 10)
-        let titleY = float (geom.OuterY + bw + tbh / 2 + 4)
+        let titleX = float (geom.TitleBarX + 10)
+        let titleY = float (geom.TitleBarY + tbh / 2 + 4)
         ctx.SetFill(Solid titleColor)
         ctx.SetFont(font, fontSize)
         ctx.FillText(titleX, titleY, title)
@@ -649,14 +2415,147 @@ let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (titl
         ctx.Emit(FillRoundedRect(btnRect geom.CloseButtonRect, float t.ButtonRadius * 1.0<px>, t.ErrorColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MaximizeButtonRect, float t.ButtonRadius * 1.0<px>, t.SuccessColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MinimizeButtonRect, float t.ButtonRadius * 1.0<px>, t.WarningColor))
+    | Composit.Ui.Theme.Amber -> drawAmberDecorations ctx geom title isActive t
+    | Composit.Ui.Theme.Slate -> drawSlateDecorations ctx geom title isActive t
+    | Composit.Ui.Theme.Neon -> drawNeonDecorations ctx geom title isActive t
+    | Composit.Ui.Theme.Motif -> drawMotifDecorations ctx geom title isActive t
+    | Composit.Ui.Theme.Wm2 -> drawWm2Decorations ctx geom title isActive t
+
+let private argValue (argv: string[]) name =
+    argv
+    |> Array.tryFindIndex ((=) name)
+    |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+
+let private argInt (argv: string[]) name fallback =
+    argValue argv name
+    |> Option.bind (fun value ->
+        match Int32.TryParse(value) with
+        | true, parsed -> Some parsed
+        | _ -> None)
+    |> Option.defaultValue fallback
+
+let private argFlag (argv: string[]) name =
+    argv |> Array.exists ((=) name)
+
+let private argColor (argv: string[]) name fallback =
+    let parseByte (text: string) =
+        match Int32.TryParse(text.Trim()) with
+        | true, value -> Some (byte (max 0 (min 255 value)))
+        | _ -> None
+
+    argValue argv name
+    |> Option.bind (fun value ->
+        let parts = value.Split(',', StringSplitOptions.TrimEntries)
+        if parts.Length = 3 then
+            match parseByte parts.[0], parseByte parts.[1], parseByte parts.[2] with
+            | Some r, Some g, Some b -> Some (Color.rgb r g b)
+            | _ -> None
+        else
+            None)
+    |> Option.defaultValue fallback
+
+let private renderDecorationFixture (argv: string[]) =
+    let outputPath =
+        argValue argv "--render-decoration-fixture"
+        |> Option.defaultValue "test-results/motif/actual.ppm"
+    let width = argInt argv "--fixture-width" 460
+    let height = argInt argv "--fixture-height" 273
+    let marginX = argInt argv "--fixture-margin-x" 52
+    let marginY = argInt argv "--fixture-margin-y" 40
+    let clientWidth = argInt argv "--fixture-client-width" 339
+    let clientHeight = argInt argv "--fixture-client-height" 170
+    let title = argValue argv "--fixture-title" |> Option.defaultValue "dave@devu2: ~"
+    let clearColor = argColor argv "--fixture-clear-color" (Color.rgb 16uy 16uy 16uy)
+    let clientColor = argColor argv "--fixture-client-color" Color.white
+    let fillClient = argFlag argv "--fixture-fill-client"
+    let isActive =
+        match argValue argv "--fixture-state" with
+        | Some state when String.Equals(state, "inactive", StringComparison.OrdinalIgnoreCase) -> false
+        | _ -> true
+
+    let themeName = argValue argv "--fixture-theme" |> Option.defaultValue "Motif"
+    let theme =
+        Composit.Ui.Theme.themeByName themeName
+        |> Option.defaultValue Composit.Ui.Theme.motifTheme
+    let leftPad, topPad = WindowDecorations.clientOffsetForTheme theme
+    let contentX = marginX + leftPad
+    let contentY = marginY + topPad
+    let geom = WindowDecorations.calculateGeometryForTheme theme contentX contentY clientWidth clientHeight
+    let ctx = DrawContext()
+    ctx.Clear(clearColor)
+    drawDecorationsToContext ctx geom title isActive (Some theme)
+    if fillClient then
+        ctx.Emit(FillRect(rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight), clientColor))
+        drawWm2ResizeHandle ctx geom isActive theme
+
+    let backend = Renderer.Raster.create()
+    let fb = ctx.Render(backend, width, height)
+    let dir = System.IO.Path.GetDirectoryName(outputPath)
+    if not (String.IsNullOrEmpty dir) then
+        System.IO.Directory.CreateDirectory(dir) |> ignore
+    saveRendererFramebufferAsPpm outputPath fb
 
 /// Track last cursor shape sent to web clients (avoids redundant messages)
 let mutable private lastSentCursorShape = 255uy
 
+let private wm2MenuHeight (menu: Wm2MenuState) =
+    menu.EntryHeight * menu.Items.Length + 13
+
+let private wm2MenuSelectedIndex (menu: Wm2MenuState) (px: int) (py: int) =
+    let localX = px - menu.X
+    let localY = py - menu.Y - 9
+    if localX < 4 || localX > menu.Width - 4 || localY < 0 then
+        None
+    else
+        let index = localY / menu.EntryHeight
+        if index >= 0 && index < menu.Items.Length then Some index else None
+
+let private drawWm2MenuOverlay (ctx: DrawContext) (server: Server) =
+    match server.Wm2Menu with
+    | None -> ()
+    | Some menu when menu.Items.IsEmpty -> ()
+    | Some menu ->
+        let height = wm2MenuHeight menu
+        let x = menu.X
+        let y = menu.Y
+        let gray80 = Color.rgb 204uy 204uy 204uy
+        let selected = wm2MenuSelectedIndex menu (int server.PointerX) (int server.PointerY)
+        let font = getCompositorFont()
+        let fontSize = 12.0
+        let ascent = Text.winAscent font fontSize
+
+        ctx.Emit(FillRect(rendererRect (float x) (float y) (float menu.Width) (float height), Color.black))
+        ctx.Emit(FillRect(rendererRect (float (x + 1)) (float (y + 1)) (float (menu.Width - 2)) (float (height - 2)), gray80))
+        ctx.Emit(Line(vec2 (float (x + 2)) (float (y + 7)), vec2 (float (x + menu.Width - 3)) (float (y + 7)), Color.black, 1.0<px>))
+        ctx.Emit(Line(vec2 (float (x + 2)) (float (y + height - 3)), vec2 (float (x + menu.Width - 3)) (float (y + height - 3)), Color.black, 1.0<px>))
+        ctx.Emit(Line(vec2 (float (x + 2)) (float (y + 7)), vec2 (float (x + 2)) (float (y + height - 3)), Color.black, 1.0<px>))
+        ctx.Emit(Line(vec2 (float (x + menu.Width - 3)) (float (y + 7)), vec2 (float (x + menu.Width - 3)) (float (y + height - 3)), Color.black, 1.0<px>))
+
+        for i, item in menu.Items |> List.indexed do
+            let rowY = y + 9 + i * menu.EntryHeight
+            let textWidth = Text.measureWidth font fontSize item.Label |> Math.Ceiling |> int
+            let textX = if item.AlignRight then x + menu.Width - 8 - textWidth else x + 8
+            let textY = float rowY + ascent + 1.0
+            let paint =
+                if selected = Some i then
+                    ctx.Emit(FillRect(rendererRect (float (x + 4)) (float rowY) (float (menu.Width - 8)) (float menu.EntryHeight), Color.black))
+                    Solid gray80
+                else
+                    Solid Color.black
+            ctx.Emit(DrawGlyphs(vec2 (float textX) textY, Text.layout font fontSize item.Label, paint))
+
+let private drawWm2ButtonGrabOverlay (ctx: DrawContext) (geom: DecorationGeometry) (server: Server) (sw: SceneWindow) =
+    match server.Grab with
+    | Wm2ButtonGrab(grabbed, _, _) when SceneWindow.id grabbed = SceneWindow.id sw ->
+        let r = geom.MinimizeButtonRect
+        if r.Width > 0.0f && r.Height > 0.0f then
+            ctx.Emit(FillRect(rendererRect (float r.Left) (float r.Top) (float r.Width) (float r.Height), Color.black))
+    | _ -> ()
+
 /// Render entire scene to a DrawContext
 let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
     // Clear to desktop background color from theme
-    ctx.Clear(Composit.Ui.Theme.active.DesktopColor)
+    ctx.Clear((Composit.Ui.Theme.currentUiTheme()).DesktopColor)
 
     // Layer shell: background
     for ls in server.CompositorState.LayerSurfaces do
@@ -683,50 +2582,75 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
             if surface.Mapped then
                 let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
                 let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+                let winTheme = toplevelDecorationTheme toplevel
                 let geomX = toplevel.XdgSurface.GeometryX
                 let geomY = toplevel.XdgSurface.GeometryY
-                let surfaceX, surfaceY =
-                    if useSSD then
-                        toplevel.X + WindowDecorations.BorderWidth - geomX,
-                        toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth - geomY
-                    elif isFullscreen then
-                        toplevel.X - geomX, toplevel.Y - geomY
-                    else
-                        toplevel.X - geomX, toplevel.Y - geomY
 
                 if useSSD then
                     match surface.Current.Buffer with
                     | Some buffer ->
                         let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else buffer.Width
                         let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else buffer.Height
-                        let contentX = toplevel.X + WindowDecorations.BorderWidth
-                        let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-                        let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
+                        let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+                        let contentX = toplevel.X + leftPad
+                        let contentY = toplevel.Y + topPad
+                        let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
                         let isActive = focusedId = Some (SceneWindow.id sw)
-                        drawDecorationsToContext ctx geom toplevel.Title isActive
+                        let outerX, outerY = geom.OuterX, geom.OuterY
+                        let localGeom = translateDecorationGeometry outerX outerY geom
+                        let localCtx = DrawContext()
+                        drawDecorationsToContext localCtx localGeom toplevel.Title isActive (Some winTheme)
+                        drawWm2ButtonGrabOverlay localCtx localGeom server sw
+
+                        let surfaceX = toplevel.X + leftPad - geomX
+                        let surfaceY = toplevel.Y + topPad - geomY
+                        drawSurfaceToContext localCtx buffer (float32 (surfaceX - outerX)) (float32 (surfaceY - outerY))
+
+                        for subsurface in server.CompositorState.Subsurfaces do
+                            if subsurface.Parent.Id = surface.Id then
+                                match subsurface.Surface.Current.Buffer with
+                                | Some subBuffer ->
+                                    let subX = surfaceX + subsurface.X
+                                    let subY = surfaceY + subsurface.Y
+                                    drawSurfaceToContext localCtx subBuffer (float32 (subX - outerX)) (float32 (subY - outerY))
+                                | None -> ()
+
+                        drawWm2ResizeHandle localCtx localGeom isActive winTheme
+                        emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
+                    | None -> ()
+                else
+                    let surfaceX = toplevel.X - geomX
+                    let surfaceY = toplevel.Y - geomY
+                    match surface.Current.Buffer with
+                    | Some buffer -> drawSurfaceToContext ctx buffer (float32 surfaceX) (float32 surfaceY)
                     | None -> ()
 
-                match surface.Current.Buffer with
-                | Some buffer -> drawSurfaceToContext ctx buffer (float32 surfaceX) (float32 surfaceY)
-                | None -> ()
+                    for subsurface in server.CompositorState.Subsurfaces do
+                        if subsurface.Parent.Id = surface.Id then
+                            match subsurface.Surface.Current.Buffer with
+                            | Some buffer ->
+                                let subX = surfaceX + subsurface.X
+                                let subY = surfaceY + subsurface.Y
+                                drawSurfaceToContext ctx buffer (float32 subX) (float32 subY)
+                            | None -> ()
 
-                for subsurface in server.CompositorState.Subsurfaces do
-                    if subsurface.Parent.Id = surface.Id then
-                        match subsurface.Surface.Current.Buffer with
-                        | Some buffer ->
-                            let subX = surfaceX + subsurface.X
-                            let subY = surfaceY + subsurface.Y
-                            drawSurfaceToContext ctx buffer (float32 subX) (float32 subY)
-                        | None -> ()
-
-        | BuiltinWindow window ->
+        | BuiltinWindow window when window.Visible ->
             let appFb = renderAppWindowToFramebuffer window
-            let contentX = window.X + WindowDecorations.BorderWidth
-            let contentY = window.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-            let geom = WindowDecorations.calculateGeometry contentX contentY window.Width window.Height
+            let winTheme = builtinDecorationTheme window
+            let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+            let contentX = window.X + leftPad
+            let contentY = window.Y + topPad
+            let geom = calculateDecorationGeometry winTheme window.Title contentX contentY window.Width window.Height
             let isActive = focusedId = Some (SceneWindow.id sw)
-            drawDecorationsToContext ctx geom window.Title isActive
-            ctx.Emit(Blit(appFb, vec2 (float contentX) (float contentY), 1.0))
+            let outerX, outerY = geom.OuterX, geom.OuterY
+            let localGeom = translateDecorationGeometry outerX outerY geom
+            let localCtx = DrawContext()
+            drawDecorationsToContext localCtx localGeom window.Title isActive (Some winTheme)
+            drawWm2ButtonGrabOverlay localCtx localGeom server sw
+            localCtx.Emit(Blit(appFb, vec2 (float localGeom.ClientX) (float localGeom.ClientY), 1.0))
+            drawWm2ResizeHandle localCtx localGeom isActive winTheme
+            emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
+        | BuiltinWindow _ -> ()
 
     // Popups
     for popup in List.rev server.CompositorState.Popups do
@@ -766,22 +2690,30 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
             | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
             | None -> ()
 
-    // Drag icon
-    match server.Drag with
-    | Dragging(_, _, Some iconSurface, _, _) when iconSurface.Current.Buffer.IsSome ->
-        let buffer = iconSurface.Current.Buffer.Value
-        drawSurfaceToContext ctx buffer (float32 (int server.PointerX)) (float32 (int server.PointerY))
+    drawWm2MenuOverlay ctx server
+
+    // Drag icon — follows the pointer while a drag is in progress (before drop)
+    match server.CompositorState.ActiveDrag with
+    | Some drag when not drag.Dropped ->
+        match drag.Icon with
+        | Some iconSurface when iconSurface.Current.Buffer.IsSome ->
+            let buffer = iconSurface.Current.Buffer.Value
+            drawSurfaceToContext ctx buffer (float32 (int server.PointerX)) (float32 (int server.PointerY))
+        | _ -> ()
     | _ -> ()
 
     // Cursor — remoting mode sends shape to web client instead of rendering
     match server.WsServer with
     | Some ws ->
         let cursorByte =
-            if server.CompositorState.CursorHidden then 0uy
-            else
-                match server.CompositorState.CurrentCursorShape with
-                | Some shape -> byte shape
-                | None -> 1uy  // default arrow
+            match server.Wm2CursorOverride with
+            | Some shape -> shape
+            | None ->
+                if server.CompositorState.CursorHidden then 0uy
+                else
+                    match server.CompositorState.CurrentCursorShape with
+                    | Some shape -> byte shape
+                    | None -> 1uy  // default arrow
         if cursorByte <> lastSentCursorShape then
             ws.SendCursorShape(cursorByte)
             lastSentCursorShape <- cursorByte
@@ -914,6 +2846,26 @@ let compositeSurfacesRenderer (server: Server) (fb: nativeint) (_fbStride: int) 
         backend.Submit cmds
         backend.Finish() |> ignore
 
+/// Render the current scene to a CPU framebuffer via the software raster backend
+/// (independent of the GPU compositing / NVENC encode path) and write it as a PNG.
+/// This is the headless e2e screenshot path: no video encoder is involved, so it
+/// works in any mode including GL-direct NVENC where the headless framebuffer is
+/// otherwise never read back.
+let screenshotToPng (server: Server) (path: string) =
+    let width = server.ScreenWidth
+    let height = server.ScreenHeight
+    let fb = Array.zeroCreate<byte> (width * height * 4)
+    let ctx = DrawContext()
+    renderScene ctx server width height
+    let cmds = ctx.ToCmds()
+    let backend = getRasterBackend()
+    use fbHandle = fixed fb
+    let targetFb = Framebuffer.fromNative (NativePtr.toNativeInt fbHandle) width height
+    backend.InitInto targetFb
+    backend.Submit cmds
+    backend.Finish() |> ignore
+    saveFramebufferAsPng path fb width height
+
 /// Result of hit testing a point against toplevels with decorations
 type TopLevelHitResult =
     | NoToplevelHit
@@ -940,13 +2892,15 @@ let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLe
 
             if useSSD then
                 // SSD: hit test against decoration geometry
-                let contentX = toplevel.X + WindowDecorations.BorderWidth
-                let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-                let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
+                let winTheme = toplevelDecorationTheme toplevel
+                let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+                let contentX = toplevel.X + leftPad
+                let contentY = toplevel.Y + topPad
+                let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
 
                 if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
                    py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                    let hit = WindowDecorations.hitTest geom x y
+                    let hit = WindowDecorations.hitTestWithBorderWidth winTheme.BorderWidth geom x y
                     match hit with
                     | WindowDecorations.NoHit ->
                         let relX = px - contentX + geomX
@@ -981,7 +2935,7 @@ let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLe
 /// Send xdg_toplevel configure with Activated state added or removed
 let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool) =
     let surface = toplevel.XdgSurface.Surface
-    match findClientForSurface server.CompositorState.Clients surface.Id with
+    match findClientForSurface server.CompositorState.Clients surface with
     | Some client ->
         if activated then
             toplevel.States <- toplevel.States.Add(XdgToplevelState.Activated)
@@ -1008,6 +2962,57 @@ type SceneHitResult =
     | SceneDecorationHit of SceneWindow * DecorationHit
     | SceneBuiltinClientHit of AppWindow
 
+/// Extract the SceneWindow under the pointer from a hit result, if any.
+let sceneWindowFromHit (hit: SceneHitResult) : SceneWindow option =
+    match hit with
+    | NoSceneHit -> None
+    | SceneToplevelClientHit(toplevel, _, _) -> Some (WaylandWindow toplevel)
+    | SceneBuiltinClientHit appWin -> Some (BuiltinWindow appWin)
+    | SceneDecorationHit(sw, _) -> Some sw
+
+let private wm2ResizeHandleHit (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
+    if theme.TabStyle <> Composit.Ui.Theme.Wm2 then
+        false
+    else
+        let size = max 1 (theme.BorderWidth * 2)
+        px >= geom.ClientX + geom.ClientWidth - size &&
+        px < geom.ClientX + geom.ClientWidth &&
+        py >= geom.ClientY + geom.ClientHeight - size &&
+        py < geom.ClientY + geom.ClientHeight
+
+let private wm2DecorationHit (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
+    let fx = px - geom.OuterX
+    let fy = py - geom.OuterY
+    let xIndent = geom.ClientX - geom.OuterX
+    let yIndent = geom.ClientY - geom.OuterY
+
+    if WindowDecorations.ButtonRect.contains geom.MinimizeButtonRect (float32 px) (float32 py) then
+        WindowDecorations.MinimizeButton
+    elif wm2ResizeHandleHit theme geom px py then
+        WindowDecorations.Border WindowDecorations.BottomRight
+    elif px >= geom.ClientX && px < geom.ClientX + geom.ClientWidth &&
+         py >= geom.ClientY && py < geom.ClientY + geom.ClientHeight then
+        WindowDecorations.NoHit
+    elif px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
+         py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
+        // wm2's parent frame is mostly a move target. The source only routes
+        // the lower-left frame strip to vertical resize and the upper-right
+        // frame strip to horizontal resize; the triangular child resizes both.
+        if fx < xIndent && fy > geom.ClientHeight then
+            WindowDecorations.Border WindowDecorations.Bottom
+        elif fy < yIndent && fx > geom.ClientWidth + xIndent - yIndent then
+            WindowDecorations.Border WindowDecorations.Right
+        else
+            WindowDecorations.TitleBar
+    else
+        WindowDecorations.NoHit
+
+let private decorationHitForTheme (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) (x: float) (y: float) =
+    if theme.TabStyle = Composit.Ui.Theme.Wm2 then
+        wm2DecorationHit theme geom px py
+    else
+        WindowDecorations.hitTestWithBorderWidth theme.BorderWidth geom x y
+
 /// Hit test the unified scene stack (front-to-back order)
 let hitTestScene (sceneStack: SceneWindow list) (x: float) (y: float) : SceneHitResult =
     let px = int x
@@ -1022,18 +3027,20 @@ let hitTestScene (sceneStack: SceneWindow list) (x: float) (y: float) : SceneHit
             else
                 let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
                 let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+                let winTheme = toplevelDecorationTheme toplevel
                 let geomX = toplevel.XdgSurface.GeometryX
                 let geomY = toplevel.XdgSurface.GeometryY
                 let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
                 let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
 
                 if useSSD then
-                    let contentX = toplevel.X + WindowDecorations.BorderWidth
-                    let contentY = toplevel.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-                    let geom = WindowDecorations.calculateGeometry contentX contentY gw gh
+                    let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+                    let contentX = toplevel.X + leftPad
+                    let contentY = toplevel.Y + topPad
+                    let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
                     if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
                        py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                        let hit = WindowDecorations.hitTest geom x y
+                        let hit = decorationHitForTheme winTheme geom px py x y
                         match hit with
                         | WindowDecorations.NoHit ->
                             let relX = px - contentX + geomX
@@ -1052,20 +3059,23 @@ let hitTestScene (sceneStack: SceneWindow list) (x: float) (y: float) : SceneHit
                         Some (SceneToplevelClientHit(toplevel, relX, relY))
                     else None
 
-        | BuiltinWindow w ->
-            let contentX = w.X + WindowDecorations.BorderWidth
-            let contentY = w.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
-            let geom = WindowDecorations.calculateGeometry contentX contentY w.Width w.Height
+        | BuiltinWindow w when w.Visible ->
+            let winTheme = builtinDecorationTheme w
+            let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+            let contentX = w.X + leftPad
+            let contentY = w.Y + topPad
+            let geom = calculateDecorationGeometry winTheme w.Title contentX contentY w.Width w.Height
             if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
                py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                let hit = WindowDecorations.hitTest geom x y
+                let hit = decorationHitForTheme winTheme geom px py x y
                 match hit with
                 | WindowDecorations.NoHit ->
                     if px >= contentX && px < contentX + w.Width && py >= contentY && py < contentY + w.Height then
                         Some (SceneBuiltinClientHit w)
                     else None
                 | _ -> Some (SceneDecorationHit(sw, hit))
-            else None)
+            else None
+        | BuiltinWindow _ -> None)
     |> Option.defaultValue NoSceneHit
 
 /// Set focus to a new SceneWindow (or None to unfocus all).
@@ -1084,7 +3094,7 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
     match oldFocus with
     | Some (WaylandWindow oldTl) ->
         let oldSurface = oldTl.XdgSurface.Surface
-        match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+        match findClientForSurface server.CompositorState.Clients oldSurface with
         | Some oldClient ->
             sendKeyboardLeave oldClient server.CompositorState oldSurface
             flushClient oldClient
@@ -1097,16 +3107,16 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
     | Some (WaylandWindow newTl) ->
         let newSurface = newTl.XdgSurface.Surface
         server.CompositorState.FocusedSurface <- Some newSurface
-        match findClientForSurface server.CompositorState.Clients newSurface.Id with
+        match findClientForSurface server.CompositorState.Clients newSurface with
         | Some newClient ->
             sendKeyboardEnter newClient server.CompositorState newSurface
             flushClient newClient
             // Send current modifier state after enter (required by many clients)
             sendKeyboardModifiers newClient server.CompositorState server.ModifiersDepressed 0u 0u 0u
             flushClient newClient
-            sendSelectionOffer newClient server.CompositorState
+            DataExchange.sendSelectionOffer newClient server.CompositorState
             flushClient newClient
-            sendPrimarySelectionOffer newClient server.CompositorState
+            DataExchange.sendPrimarySelectionOffer newClient server.CompositorState
             flushClient newClient
         | None -> ()
         sendActivatedState server newTl true
@@ -1124,18 +3134,25 @@ let raiseSceneWindow (server: Server) (sw: SceneWindow) =
     server.SceneStack <- sw :: (server.SceneStack |> List.filter (fun s -> SceneWindow.id s <> swId))
     match sw with
     | WaylandWindow tl ->
+        // Reference equality, not t.Id: object ids collide across clients, so
+        // filtering by Id would drop another client's same-id toplevel.
         server.CompositorState.Toplevels <-
-            tl :: (server.CompositorState.Toplevels |> List.filter (fun t -> t.Id <> tl.Id))
+            tl :: (server.CompositorState.Toplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, tl))))
     | BuiltinWindow _ -> ()
 
 /// Sync SceneStack with newly-mapped / unmapped Wayland toplevels.
 /// Call once per frame before rendering.
 let syncSceneStack (server: Server) =
-    // Add newly-mapped toplevels not yet in SceneStack
+    // Add newly-mapped toplevels not yet in SceneStack.
+    // Key on Uid (process-unique); tl.Id collides across clients, which would
+    // make a second client's window look "already present" and never render it.
     let existingTlIds =
-        server.SceneStack |> List.choose (function WaylandWindow tl -> Some tl.Id | _ -> None) |> Set.ofList
+        server.SceneStack |> List.choose (function WaylandWindow tl -> Some tl.Uid | _ -> None) |> Set.ofList
+    let hiddenTlIds =
+        server.HiddenWindows |> List.choose (function WaylandWindow tl -> Some tl.Uid | _ -> None) |> Set.ofList
+    let mutable newlyMapped : SceneWindow option = None
     for tl in server.CompositorState.Toplevels do
-        if tl.XdgSurface.Surface.Mapped && not (existingTlIds.Contains tl.Id) then
+        if tl.XdgSurface.Surface.Mapped && not (existingTlIds.Contains tl.Uid) && not (hiddenTlIds.Contains tl.Uid) then
             // Auto-place new windows if still at default position (0,0)
             if tl.X = 0 && tl.Y = 0 then
                 tl.X <- server.NextPlacementX
@@ -1148,20 +3165,34 @@ let syncSceneStack (server: Server) =
                 if server.NextPlacementY > server.ScreenHeight - 200 then
                     server.NextPlacementY <- 100
             server.SceneStack <- WaylandWindow tl :: server.SceneStack
+            newlyMapped <- Some (WaylandWindow tl)
 
-    // Remove unmapped/gone toplevels from SceneStack
+    // Focus-on-map: give keyboard focus to a freshly-mapped toplevel. Without this a
+    // newly-launched window never receives keyboard input until clicked, and clients
+    // that need an input-event serial to function (e.g. wl_data_device.set_selection
+    // for clipboard owners) hang waiting for a wl_keyboard.enter that never comes.
+    match newlyMapped with
+    | Some sw -> setFocus server (Some sw); raiseSceneWindow server sw
+    | None -> ()
+
+    // Remove unmapped/gone toplevels from SceneStack (key on Uid)
     let activeTlIds =
         server.CompositorState.Toplevels
         |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped)
-        |> List.map (fun tl -> tl.Id) |> Set.ofList
+        |> List.map (fun tl -> tl.Uid) |> Set.ofList
     server.SceneStack <-
         server.SceneStack |> List.filter (function
-            | WaylandWindow tl -> activeTlIds.Contains tl.Id
+            | WaylandWindow tl -> activeTlIds.Contains tl.Uid
+            | BuiltinWindow w -> w.Visible)
+
+    server.HiddenWindows <-
+        server.HiddenWindows |> List.filter (function
+            | WaylandWindow tl -> server.CompositorState.Toplevels |> List.exists (fun existing -> existing.Uid = tl.Uid)
             | BuiltinWindow _ -> true)
 
     // If focused window was removed, pick next visible window or None
     match server.FocusedWindow with
-    | Some (WaylandWindow tl) when not (activeTlIds.Contains tl.Id) ->
+    | Some (WaylandWindow tl) when not (activeTlIds.Contains tl.Uid) ->
         let next = server.SceneStack |> List.tryFind SceneWindow.isVisible
         setFocus server next
     | _ -> ()
@@ -1177,6 +3208,302 @@ let updateFocus (server: Server) =
             raiseSceneWindow server sw
         | None -> ()
 
+/// Honour an xdg-activation request: focus+raise the surface the activation handler
+/// queued (it can't call setFocus itself — it's compiled before this file).
+let consumePendingActivation (server: Server) =
+    match server.CompositorState.PendingActivation with
+    | None -> ()
+    | Some surf ->
+        server.CompositorState.PendingActivation <- None
+        let sw =
+            server.SceneStack |> List.tryPick (function
+                | WaylandWindow tl when obj.ReferenceEquals(tl.XdgSurface.Surface, surf) -> Some (WaylandWindow tl)
+                | _ -> None)
+        match sw with
+        | Some w -> setFocus server (Some w); raiseSceneWindow server w
+        | None -> ()
+
+let private isWm2Theme () =
+    (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+
+let private sceneWindowSame a b =
+    SceneWindow.id a = SceneWindow.id b
+
+let private clampPointer (server: Server) x y =
+    server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) x)
+    server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) y)
+
+let private warpPointer (server: Server) x y =
+    clampPointer server x y
+    match server.WsServer with
+    | Some ws -> ws.SendPointerWarp(int server.PointerX, int server.PointerY)
+    | None -> ()
+
+let private sceneWindowGeometry (sw: SceneWindow) =
+    match sw with
+    | WaylandWindow toplevel ->
+        let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+        if isFullscreen || toplevel.UseClientDecorations then
+            None
+        else
+            let winTheme = toplevelDecorationTheme toplevel
+            let geomX = toplevel.XdgSurface.GeometryX
+            let geomY = toplevel.XdgSurface.GeometryY
+            let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
+            let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
+            let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+            let contentX = toplevel.X + leftPad
+            let contentY = toplevel.Y + topPad
+            Some (winTheme, calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh)
+    | BuiltinWindow window ->
+        let winTheme = builtinDecorationTheme window
+        let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+        let contentX = window.X + leftPad
+        let contentY = window.Y + topPad
+        Some (winTheme, calculateDecorationGeometry winTheme window.Title contentX contentY window.Width window.Height)
+
+let private wm2WarpToWindow (server: Server) (sw: SceneWindow) =
+    match sceneWindowGeometry sw with
+    | Some (theme, geom) when theme.TabStyle = Composit.Ui.Theme.Wm2 ->
+        let x = float (geom.OuterX + max 1 (theme.TitleBarHeight / 2))
+        let y = float (geom.OuterY + theme.TitleBarHeight + 8)
+        warpPointer server x y
+    | Some (_, geom) ->
+        warpPointer server (float (geom.TitleBarX + 8)) (float (geom.TitleBarY + 8))
+    | None ->
+        match sw with
+        | WaylandWindow tl -> warpPointer server (float (tl.X + 8)) (float (tl.Y + 8))
+        | BuiltinWindow w -> warpPointer server (float (w.X + 8)) (float (w.Y + 8))
+
+let private wm2ActivateAndWarp (server: Server) (sw: SceneWindow) =
+    match sw with
+    | BuiltinWindow w -> w.Visible <- true; w.NeedsRedraw <- true
+    | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped <- true
+    if not (server.SceneStack |> List.exists (sceneWindowSame sw)) then
+        server.SceneStack <- sw :: server.SceneStack
+    setFocus server (Some sw)
+    raiseSceneWindow server sw
+    wm2WarpToWindow server sw
+
+let private wm2Circulate (server: Server) (activeFirst: bool) =
+    let visible =
+        server.SceneStack
+        |> List.filter SceneWindow.isVisible
+        |> List.rev
+    match visible with
+    | [] -> ()
+    | _ ->
+        let target =
+            if activeFirst then
+                match server.FocusedWindow with
+                | Some focused when visible |> List.exists (sceneWindowSame focused) -> focused
+                | _ -> visible.Head
+            else
+                let focusedIndex =
+                    server.FocusedWindow
+                    |> Option.bind (fun focused -> visible |> List.tryFindIndex (sceneWindowSame focused))
+                match focusedIndex with
+                | Some i -> visible.[(i + 1) % visible.Length]
+                | None -> visible.Head
+        wm2ActivateAndWarp server target
+
+let private addHiddenWindow (server: Server) (sw: SceneWindow) =
+    if not (server.HiddenWindows |> List.exists (sceneWindowSame sw)) then
+        server.HiddenWindows <- server.HiddenWindows @ [ sw ]
+
+let private hideSceneWindow (server: Server) (sw: SceneWindow) =
+    addHiddenWindow server sw
+    match sw with
+    | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped <- false
+    | BuiltinWindow w -> w.Visible <- false; w.NeedsRedraw <- true
+    server.SceneStack <- server.SceneStack |> List.filter (fun existing -> not (sceneWindowSame existing sw))
+    match server.FocusedWindow with
+    | Some focused when sceneWindowSame focused sw ->
+        setFocus server None
+        server.SceneStack |> List.tryFind SceneWindow.isVisible |> setFocus server
+    | _ -> ()
+
+let private restoreHiddenWindow (server: Server) id =
+    match server.HiddenWindows |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
+    | None -> ()
+    | Some sw ->
+        server.HiddenWindows <- server.HiddenWindows |> List.filter (fun existing -> SceneWindow.id existing <> id)
+        wm2ActivateAndWarp server sw
+
+let private launchAppCommand (cmd: string) =
+    try
+        let psi = System.Diagnostics.ProcessStartInfo("docker")
+        psi.ArgumentList.Add("exec")
+        psi.ArgumentList.Add("-d")
+        psi.ArgumentList.Add("wayland-client-apps-1")
+        psi.ArgumentList.Add(cmd)
+        psi.UseShellExecute <- false
+        System.Diagnostics.Process.Start(psi) |> ignore
+    with ex ->
+        printfn "[launch] Failed to launch %s through docker: %s" cmd ex.Message
+
+let private wm2OpenRootMenu (server: Server) x y =
+    let hiddenItems =
+        server.HiddenWindows
+        |> List.map (fun sw -> { Label = SceneWindow.title sw; Action = Wm2MenuRestoreWindow (SceneWindow.id sw); AlignRight = false })
+    let allowExit = x > server.ScreenWidth - 4 && y > server.ScreenHeight - 4
+    let items =
+        [ yield { Label = "New"; Action = Wm2MenuNew; AlignRight = false }
+          yield! hiddenItems
+          if allowExit then yield { Label = "[Exit wm2]"; Action = Wm2MenuExit; AlignRight = true } ]
+    let font = getCompositorFont()
+    let fontSize = 12.0
+    let maxLabelWidth =
+        items
+        |> List.map (fun item -> Text.measureWidth font fontSize item.Label |> Math.Ceiling |> int)
+        |> List.fold max 10
+    let entryHeight = max 16 (int (Math.Ceiling(Text.winLineHeight font fontSize)) + 4)
+    let width = maxLabelWidth + 32
+    let height = entryHeight * items.Length + 13
+    let maxX = server.ScreenWidth - 1
+    let maxY = server.ScreenHeight - 1
+    let mutable pointerX = x
+    let mutable pointerY = y
+    let rawX = x - width / 2
+    let rawY = y - 2
+    let menuX =
+        if rawX < 0 then
+            pointerX <- x - rawX
+            0
+        elif rawX + width >= maxX then
+            let delta = rawX + width - maxX
+            pointerX <- x - delta
+            maxX - width
+        else
+            rawX
+    let menuY =
+        if rawY < 0 then
+            pointerY <- y - rawY
+            0
+        elif rawY + height >= maxY then
+            let delta = rawY + height - maxY
+            pointerY <- y - delta
+            maxY - height
+        else
+            rawY
+    if pointerX <> x || pointerY <> y then
+        warpPointer server (float pointerX) (float pointerY)
+    server.Wm2Menu <- Some { X = menuX; Y = menuY; Width = width; EntryHeight = entryHeight; Items = items }
+
+let private wm2RunMenuAction (server: Server) action =
+    match action with
+    | Wm2MenuNew ->
+        let cmd = Environment.GetEnvironmentVariable("COMPOSIT_WM2_NEW_COMMAND")
+        launchAppCommand (if String.IsNullOrWhiteSpace cmd then "foot" else cmd)
+    | Wm2MenuRestoreWindow id ->
+        restoreHiddenWindow server id
+    | Wm2MenuExit ->
+        server.Running <- false
+
+let private wm2HandleOpenMenuButton (server: Server) evdevButton pressed =
+    match server.Wm2Menu with
+    | None -> false
+    | Some menu ->
+        if evdevButton = 0x110u && not pressed then
+            match wm2MenuSelectedIndex menu (int server.PointerX) (int server.PointerY) with
+            | Some index when index >= 0 && index < menu.Items.Length ->
+                wm2RunMenuAction server menu.Items.[index].Action
+            | _ -> ()
+            server.Wm2Menu <- None
+            true
+        else
+            if pressed && evdevButton <> 0x110u then
+                server.Wm2Menu <- None
+            true
+
+let private wm2HandleRightButton (server: Server) pressed =
+    if isWm2Theme() && pressed then
+        let activeFirst =
+            match hitTestScene server.SceneStack server.PointerX server.PointerY with
+            | NoSceneHit -> true
+            | _ -> false
+        wm2Circulate server activeFirst
+        true
+    else
+        false
+
+let private wm2DestroyWindowDelayMs = 1500L
+let private wm2ButtonGiveUpMs = 5000L
+let private wm2DeleteCursorShape = 8uy
+
+let private currentTimeMs () =
+    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+
+let private wm2PointerInsideButton (server: Server) (sw: SceneWindow) =
+    match sceneWindowGeometry sw with
+    | Some (theme, geom) when theme.TabStyle = Composit.Ui.Theme.Wm2 ->
+        WindowDecorations.ButtonRect.contains geom.MinimizeButtonRect (float32 server.PointerX) (float32 server.PointerY)
+    | _ -> false
+
+let private updateWm2ButtonGrab (server: Server) =
+    match server.Grab with
+    | Wm2ButtonGrab(sw, startMs, deleteArmed) ->
+        let elapsed = currentTimeMs() - startMs
+        let armed = elapsed > wm2DestroyWindowDelayMs && elapsed <= wm2ButtonGiveUpMs && wm2PointerInsideButton server sw
+        if armed <> deleteArmed then
+            server.Grab <- Wm2ButtonGrab(sw, startMs, armed)
+        server.Wm2CursorOverride <- if armed then Some wm2DeleteCursorShape else None
+    | _ ->
+        if server.Wm2CursorOverride.IsSome then
+            server.Wm2CursorOverride <- None
+
+let private requestCloseSceneWindow (server: Server) (sw: SceneWindow) =
+    server.HiddenWindows <- server.HiddenWindows |> List.filter (fun existing -> not (sceneWindowSame existing sw))
+    match sw with
+    | WaylandWindow toplevel ->
+        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
+        | Some client ->
+            sendToplevelClose client toplevel
+            if client.SendOffset > 0 then
+                flushClient client
+        | None -> ()
+    | BuiltinWindow _ ->
+        hideSceneWindow server sw
+
+let private startWm2ButtonGrab (server: Server) (sw: SceneWindow) =
+    server.Wm2CursorOverride <- None
+    server.Grab <- Wm2ButtonGrab(sw, currentTimeMs(), false)
+
+let private finishWm2ButtonGrab (server: Server) =
+    match server.Grab with
+    | Wm2ButtonGrab(sw, startMs, deleteArmed) ->
+        updateWm2ButtonGrab server
+        let elapsed = currentTimeMs() - startMs
+        let inside = wm2PointerInsideButton server sw
+        let shouldDelete = deleteArmed || (elapsed > wm2DestroyWindowDelayMs && elapsed <= wm2ButtonGiveUpMs && inside)
+        server.Wm2CursorOverride <- None
+        server.Grab <- NoGrab
+        if inside && elapsed <= wm2ButtonGiveUpMs then
+            if shouldDelete then requestCloseSceneWindow server sw
+            else hideSceneWindow server sw
+        true
+    | _ -> false
+
+let private wm2HandleButtonGrabButton (server: Server) evdevButton pressed =
+    match server.Grab with
+    | Wm2ButtonGrab _ ->
+        if evdevButton = 0x110u && not pressed then
+            finishWm2ButtonGrab server
+        else
+            true
+    | _ -> false
+
+let private resizeEdgeFlags edge =
+    match edge with
+    | WindowDecorations.Top -> 1u
+    | WindowDecorations.Bottom -> 2u
+    | WindowDecorations.Left -> 4u
+    | WindowDecorations.Right -> 8u
+    | WindowDecorations.TopLeft -> 5u
+    | WindowDecorations.TopRight -> 9u
+    | WindowDecorations.BottomLeft -> 6u
+    | WindowDecorations.BottomRight -> 10u
+
 /// Main render loop iteration
 let renderFrame (server: Server) =
     server.FrameCount <- server.FrameCount + 1UL
@@ -1184,11 +3511,17 @@ let renderFrame (server: Server) =
     // Tick built-in app windows (updates clock, system stats, etc.)
     server.AppWindows.Tick()
 
+    updateWm2ButtonGrab server
+
     // Sync scene stack with Wayland toplevel lifecycle
     syncSceneStack server
 
     // Check for surfaces that need focus
     updateFocus server
+    // Honour any pending xdg-activation focus request
+    consumePendingActivation server
+    // Push foreign-toplevel (taskbar) handle updates to any manager clients
+    ForeignToplevel.reconcile server.CompositorState |> List.iter flushClient
 
     match server.DrmBackend with
     | Some drm ->
@@ -1287,8 +3620,58 @@ let processClientData (server: Server) (client: Client) =
                         sendToClient client.Fd client.SendBuffer client.SendOffset
                     client.SendOffset <- 0
 
+                // A handler may have written events to *other* clients (clipboard
+                // and dnd forward wl_data_source events / fds to the source
+                // client, which is not the one being dispatched). Flush them now,
+                // before the per-frame sendFrameCallbacks resets their buffers.
+                for other in server.CompositorState.Clients do
+                    if not (obj.ReferenceEquals(other, client)) && other.SendOffset > 0 then
+                        if other.FdsToSend.Count > 0 then
+                            let sendFd = other.FdsToSend.Dequeue()
+                            sendToClientWithFd other.Fd other.SendBuffer other.SendOffset sendFd
+                        else
+                            sendToClient other.Fd other.SendBuffer other.SendOffset
+                        other.SendOffset <- 0
+
             off <- off + size
         true
+
+/// Resolve the (client, surface, relX, relY) under the current pointer position,
+/// used to route drag-and-drop enter/motion. Mirrors the normal pointer
+/// hit-testing (popups first, then the scene stack).
+let private dragTargetUnderPointer (server: Server) : (Client * WlSurface * int * int) option =
+    let px = int server.PointerX
+    let py = int server.PointerY
+    let popupHit =
+        server.CompositorState.Popups
+        |> List.tryPick (fun popup ->
+            let s = popup.XdgSurface.Surface
+            if s.Mapped then
+                let w, h =
+                    match s.Current.Buffer with
+                    | Some buf -> buf.Width, buf.Height
+                    | None -> popup.Positioner.Width, popup.Positioner.Height
+                if px >= popup.X && px < popup.X + w && py >= popup.Y && py < popup.Y + h then
+                    Some (s, px - popup.X, py - popup.Y)
+                else None
+            else None)
+    let surfaceHit =
+        match popupHit with
+        | Some hit -> Some hit
+        | None ->
+            match hitTestScene server.SceneStack server.PointerX server.PointerY with
+            | SceneToplevelClientHit(toplevel, rx, ry) -> Some (toplevel.XdgSurface.Surface, rx, ry)
+            | _ -> None
+    match surfaceHit with
+    | Some (surface, rx, ry) ->
+        match findClientForSurface server.CompositorState.Clients surface with
+        | Some client -> Some (client, surface, rx, ry)
+        | None -> None
+    | None -> None
+
+/// Flush every client a drag-and-drop step wrote events to.
+let private flushClients (clients: Client list) =
+    for c in clients do flushClient c
 
 /// Handle libinput events
 let handleInputEvent (server: Server) (evt: InputEvent) =
@@ -1317,7 +3700,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
                     tl.XdgSurface.Surface.Id = surface.Id) with
                 | Some toplevel ->
-                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
                         sendToplevelClose client toplevel
                         flushClient client
@@ -1345,12 +3728,47 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         if not consumedByCompositor then
             match server.CompositorState.FocusedSurface with
             | Some surface ->
-                match findClientForSurface server.CompositorState.Clients surface.Id with
+                match findClientForSurface server.CompositorState.Clients surface with
                 | Some client ->
                     sendKeyboardKey client server.CompositorState evt.TimeMs evt.Keycode pressed
                     flushClient client
                 | None -> ()
             | None -> ()
+
+    | PointerMotion evt when DataExchange.isDragGrabbing server.CompositorState ->
+        // During a drag the source holds an implicit pointer grab: move the
+        // pointer and route enter/leave/motion to the data device, not surfaces.
+        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        if not isLocked then
+            server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
+            server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
+        DataExchange.dragMotion server.CompositorState (dragTargetUnderPointer server) evt.TimeMs |> flushClients
+
+    | PointerMotion evt when server.CompositorState.PointerGrab.IsSome
+                             && (match server.Grab with NoGrab -> true | _ -> false) ->
+        // Implicit pointer grab (button held, no move/resize grab, not yet a DnD):
+        // lock motion to the grabbed surface. Do NOT send enter/leave — a client
+        // that receives leave treats it as a button release, which cancels the
+        // drag-threshold tracking that makes it call start_drag.
+        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        if not isLocked then
+            server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
+            server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
+        match server.CompositorState.PointerGrab with
+        | Some (surface, ox, oy) ->
+            match findClientForSurface server.CompositorState.Clients surface with
+            | Some client ->
+                sendPointerMotion client evt.TimeMs (int server.PointerX - ox) (int server.PointerY - oy)
+                sendPointerFrame client
+                flushClient client
+            | None -> ()
+        | None -> ()
+
+    | PointerMotion evt when server.Wm2Menu.IsSome ->
+        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        if not isLocked then
+            server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
+            server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
 
     | PointerMotion evt ->
         // Check for pointer lock
@@ -1405,7 +3823,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             if edges &&& 1u <> 0u then toplevel.Y <- newY
 
             // Send configure to notify client of new size
-            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
             | Some client ->
                 let serial = CompositorState.nextSerial server.CompositorState
                 toplevel.XdgSurface.ConfigureSerial <- serial
@@ -1419,6 +3837,14 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
             appWin.X <- origX + int (server.PointerX - startX)
             appWin.Y <- origY + int (server.PointerY - startY)
+        | AppWindowResizeGrab(appWin, startX, startY, origW, origH, edges) ->
+            let dx = int (server.PointerX - startX)
+            let dy = int (server.PointerY - startY)
+            if edges &&& 8u <> 0u then appWin.Width <- max 80 (origW + dx)
+            if edges &&& 2u <> 0u then appWin.Height <- max 60 (origH + dy)
+            appWin.NeedsRedraw <- true
+        | Wm2ButtonGrab _ ->
+            updateWm2ButtonGrab server
         | NoGrab -> ()
 
         // Send relative pointer motion to all registered relative pointers
@@ -1441,6 +3867,22 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         else
             let px = int server.PointerX
             let py = int server.PointerY
+
+            // Focus-follows-mouse — wm2 specifically depends on this for its
+            // hover-fill effect, but we enable it whenever the default UI
+            // theme is wm2 (other themes don't expect FFM semantics).
+            let ffmActive =
+                (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+                && (match server.Grab with NoGrab -> true | _ -> false)
+            if ffmActive then
+                let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                let hovered = sceneWindowFromHit sceneHit
+                let sameAsFocus =
+                    match hovered, server.FocusedWindow with
+                    | Some a, Some b -> SceneWindow.id a = SceneWindow.id b
+                    | None, None -> true
+                    | _ -> false
+                if not sameAsFocus then setFocus server hovered
 
             // Hit test popups first (they render on top)
             let popupHit =
@@ -1480,7 +3922,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 // Send leave event to old surface
                 match previousSurface with
                 | Some oldSurface ->
-                    match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                    match findClientForSurface server.CompositorState.Clients oldSurface with
                     | Some oldClient ->
                         sendPointerLeave oldClient server.CompositorState oldSurface
                         sendPointerFrame oldClient
@@ -1491,7 +3933,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 // Send enter event to new surface
                 match surfaceUnderCursor with
                 | Some newSurface ->
-                    match findClientForSurface server.CompositorState.Clients newSurface.Id with
+                    match findClientForSurface server.CompositorState.Clients newSurface with
                     | Some newClient ->
                         sendPointerEnter newClient server.CompositorState newSurface relX relY
                         sendPointerFrame newClient
@@ -1505,7 +3947,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             // Send motion event to current surface
             match surfaceUnderCursor with
             | Some surface ->
-                match findClientForSurface server.CompositorState.Clients surface.Id with
+                match findClientForSurface server.CompositorState.Clients surface with
                 | Some client ->
                     sendPointerMotion client evt.TimeMs relX relY
                     sendPointerFrame client
@@ -1513,9 +3955,34 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | None -> ()
             | None -> ()
 
+    | PointerButton evt when DataExchange.isDragGrabbing server.CompositorState
+                             && evt.State <> ButtonState.Pressed
+                             && evt.Button = 0x110u ->
+        // Left button released during a drag → perform the drop, end the grab.
+        DataExchange.dragDrop server.CompositorState evt.TimeMs |> flushClients
+        server.CompositorState.PointerButtonCount <- 0
+        server.CompositorState.PointerGrab <- None
+
+    | PointerButton evt when wm2HandleButtonGrabButton server evt.Button (evt.State = ButtonState.Pressed) ->
+        ()
+
+    | PointerButton evt when wm2HandleOpenMenuButton server evt.Button (evt.State = ButtonState.Pressed) ->
+        ()
+
+    | PointerButton evt when evt.Button = 0x111u && isWm2Theme() ->
+        wm2HandleRightButton server (evt.State = ButtonState.Pressed) |> ignore
+
     | PointerButton evt ->
         let pressed = (evt.State = ButtonState.Pressed)
         printfn "[input] Button %d %s at (%.0f, %.0f)" evt.Button (if pressed then "pressed" else "released") server.PointerX server.PointerY
+
+        // Track implicit-grab button count; release the grab when no buttons remain.
+        if pressed then
+            server.CompositorState.PointerButtonCount <- server.CompositorState.PointerButtonCount + 1
+        else
+            server.CompositorState.PointerButtonCount <- max 0 (server.CompositorState.PointerButtonCount - 1)
+            if server.CompositorState.PointerButtonCount = 0 then
+                server.CompositorState.PointerGrab <- None
 
         // Release grab on button release (left button = 0x110 = BTN_LEFT)
         if not pressed && evt.Button = 0x110u then
@@ -1528,6 +3995,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 server.Grab <- NoGrab
             | AppWindowMoveGrab _ ->
                 server.Grab <- NoGrab
+            | AppWindowResizeGrab _ ->
+                server.Grab <- NoGrab
+            | Wm2ButtonGrab _ ->
+                ()
             | NoGrab -> ()
 
         let px = int server.PointerX
@@ -1553,8 +4024,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             let surface = popup.XdgSurface.Surface
             let relX = px - popup.X
             let relY = py - popup.Y
+            if pressed && server.CompositorState.PointerGrab.IsNone then
+                server.CompositorState.PointerGrab <- Some (surface, px - relX, py - relY)
             ensurePointerFocus server.CompositorState surface relX relY
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
                 sendPointerFrame client
@@ -1565,7 +4038,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         // Click outside all popups — dismiss them
         if pressed && not server.CompositorState.Popups.IsEmpty then
             for popup in server.CompositorState.Popups do
-                match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface.Id with
+                match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface with
                 | Some client ->
                     client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
                     flushClient client
@@ -1579,13 +4052,18 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             let surface = toplevel.XdgSurface.Surface
             let sw = WaylandWindow toplevel
 
-            if pressed then
+            if pressed && not (isWm2Theme()) then
                 setFocus server (Some sw)
                 raiseSceneWindow server sw
 
+            // Establish the implicit pointer grab on the first button-down so that
+            // subsequent motion stays locked to this surface (see PointerGrab).
+            if pressed && server.CompositorState.PointerGrab.IsNone then
+                server.CompositorState.PointerGrab <- Some (surface, px - relX, py - relY)
+
             // Send button event to client
             ensurePointerFocus server.CompositorState surface relX relY
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 sendPointerButton client server.CompositorState evt.TimeMs evt.Button pressed
                 sendPointerFrame client
@@ -1595,11 +4073,14 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         | SceneBuiltinClientHit appWin ->
             if pressed then
                 let sw = BuiltinWindow appWin
-                setFocus server (Some sw)
-                raiseSceneWindow server sw
+                if not (isWm2Theme()) then
+                    setFocus server (Some sw)
+                    raiseSceneWindow server sw
                 // Dispatch click to widget tree
-                let contentX = appWin.X + WindowDecorations.BorderWidth
-                let contentY = appWin.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                let bwTheme = builtinDecorationTheme appWin
+                let leftPad, topPad = WindowDecorations.clientOffsetForTheme bwTheme
+                let contentX = appWin.X + leftPad
+                let contentY = appWin.Y + topPad
                 let localX = float32 (px - contentX)
                 let localY = float32 (py - contentY)
                 let widget = appWin.Builder()
@@ -1620,7 +4101,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     match sw with
                     | WaylandWindow toplevel ->
                         printfn "[decoration] Close button clicked for '%s'" toplevel.Title
-                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                         | Some client ->
                             sendToplevelClose client toplevel
                             if client.SendOffset > 0 then
@@ -1637,7 +4118,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                             toplevel.States <- toplevel.States.Remove(XdgToplevelState.Maximized)
                         else
                             toplevel.States <- toplevel.States.Add(XdgToplevelState.Maximized)
-                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                         | Some client ->
                             let serial = CompositorState.nextSerial server.CompositorState
                             toplevel.XdgSurface.ConfigureSerial <- serial
@@ -1652,11 +4133,11 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     | BuiltinWindow _ -> ()
 
                 | WindowDecorations.MinimizeButton ->
-                    match sw with
-                    | WaylandWindow toplevel ->
-                        printfn "[decoration] Minimize button clicked for '%s'" toplevel.Title
-                        toplevel.XdgSurface.Surface.Mapped <- false
-                    | BuiltinWindow _ -> ()
+                    printfn "[decoration] Hide button clicked for '%s'" (SceneWindow.title sw)
+                    if isWm2Theme() && evt.Button = 0x110u then
+                        startWm2ButtonGrab server sw
+                    else
+                        hideSceneWindow server sw
 
                 | WindowDecorations.TitleBar ->
                     if evt.Button = 0x110u then
@@ -1671,29 +4152,25 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     match sw with
                     | WaylandWindow toplevel ->
                         if evt.Button = 0x110u then
-                            let edges =
-                                match edge with
-                                | WindowDecorations.Top -> 1u
-                                | WindowDecorations.Bottom -> 2u
-                                | WindowDecorations.Left -> 4u
-                                | WindowDecorations.Right -> 8u
-                                | WindowDecorations.TopLeft -> 5u
-                                | WindowDecorations.TopRight -> 9u
-                                | WindowDecorations.BottomLeft -> 6u
-                                | WindowDecorations.BottomRight -> 10u
+                            let edges = resizeEdgeFlags edge
                             server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
                             printfn "[grab] Started resize grab for '%s' via border (edges=%d)" toplevel.Title edges
-                    | BuiltinWindow _ -> ()
+                    | BuiltinWindow appWin ->
+                        if evt.Button = 0x110u then
+                            let edges = resizeEdgeFlags edge
+                            server.Grab <- AppWindowResizeGrab(appWin, server.PointerX, server.PointerY, appWin.Width, appWin.Height, edges)
 
                 | WindowDecorations.NoHit -> ()
 
-        | NoSceneHit -> ()
+        | NoSceneHit ->
+            if pressed && isWm2Theme() && evt.Button = 0x110u then
+                wm2OpenRootMenu server px py
 
     | PointerScroll evt ->
         // Find surface under cursor for scroll events
         match server.CompositorState.PointerFocusedSurface with
         | Some surface ->
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 // Send axis events for each axis that has data
                 // Convert scroll value to fixed 24.8 format (multiply by 256)
@@ -1727,7 +4204,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         match sceneHit with
         | SceneToplevelClientHit(toplevel, relX, relY) ->
             let surface = toplevel.XdgSurface.Surface
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 sendTouchDown client server.CompositorState surface evt.TimeMs evt.Slot relX relY
                 sendTouchFrame client
@@ -1741,7 +4218,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         // Send touch up to focused surface
         match server.CompositorState.FocusedSurface with
         | Some surface ->
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 sendTouchUp client server.CompositorState evt.TimeMs evt.Slot
                 sendTouchFrame client
@@ -1759,7 +4236,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         match sceneHit with
         | SceneToplevelClientHit(toplevel, relX, relY) ->
             let surface = toplevel.XdgSurface.Surface
-            match findClientForSurface server.CompositorState.Clients surface.Id with
+            match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
                 sendTouchMotion client evt.TimeMs evt.Slot relX relY
                 sendTouchFrame client
@@ -1778,22 +4255,33 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             sendTouchCancel client
             flushClient client
 
-/// Process WebSocket input messages (remote desktop)
-let processWsInput (server: Server) =
-    match server.WsServer with
-    | None -> ()
-    | Some ws ->
-        let messages = ws.PollInput()
-        if messages.IsEmpty then ()
-        else
+/// Process remote input messages from web or native remote desktop clients.
+let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
+    if messages.IsEmpty then ()
+    else
         for msg in messages do
             let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
             match msg with
+            | Composit.Streaming.MouseMove(x, y) when DataExchange.isDragGrabbing server.CompositorState ->
+                // Drag in progress: move the pointer and route to the data device.
+                server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
+                server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
+                DataExchange.dragMotion server.CompositorState (dragTargetUnderPointer server) time |> flushClients
+
+            | Composit.Streaming.MouseButton(button, pressed) when DataExchange.isDragGrabbing server.CompositorState
+                                                                   && not pressed
+                                                                   && uint32 (0x10F + button) = 0x110u ->
+                // Left button released during a drag → perform the drop.
+                DataExchange.dragDrop server.CompositorState time |> flushClients
+
+            | Composit.Streaming.MouseMove(x, y) when server.Wm2Menu.IsSome ->
+                server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
+                server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
+
             | Composit.Streaming.MouseMove(x, y) ->
                 // Set absolute pointer position
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
-
                 let px = int server.PointerX
                 let py = int server.PointerY
 
@@ -1817,7 +4305,7 @@ let processWsInput (server: Server) =
                     if toplevel.MaxHeight > 0 then newH <- min toplevel.MaxHeight newH
                     toplevel.Width <- newW
                     toplevel.Height <- newH
-                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                     | Some client ->
                         let serial = CompositorState.nextSerial server.CompositorState
                         toplevel.XdgSurface.ConfigureSerial <- serial
@@ -1831,6 +4319,14 @@ let processWsInput (server: Server) =
                 | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
                     appWin.X <- origX + int (server.PointerX - startX)
                     appWin.Y <- origY + int (server.PointerY - startY)
+                | AppWindowResizeGrab(appWin, startX, startY, origW, origH, edges) ->
+                    let dx = int (server.PointerX - startX)
+                    let dy = int (server.PointerY - startY)
+                    if edges &&& 8u <> 0u then appWin.Width <- max 80 (origW + dx)
+                    if edges &&& 2u <> 0u then appWin.Height <- max 60 (origH + dy)
+                    appWin.NeedsRedraw <- true
+                | Wm2ButtonGrab _ ->
+                    updateWm2ButtonGrab server
                 | NoGrab -> ()
 
                 // Hit test popups first (they render on top)
@@ -1859,6 +4355,20 @@ let processWsInput (server: Server) =
                         | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
                         | _ -> None, 0, 0
 
+                // Focus-follows-mouse for wm2 (web-client motion path)
+                let ffmActive =
+                    (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+                    && (match server.Grab with NoGrab -> true | _ -> false)
+                if ffmActive then
+                    let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                    let hovered = sceneWindowFromHit sceneHit
+                    let sameAsFocus =
+                        match hovered, server.FocusedWindow with
+                        | Some a, Some b -> SceneWindow.id a = SceneWindow.id b
+                        | None, None -> true
+                        | _ -> false
+                    if not sameAsFocus then setFocus server hovered
+
                 // Handle pointer enter/leave events
                 let previousSurface = server.CompositorState.PointerFocusedSurface
                 let surfaceChanged =
@@ -1871,7 +4381,7 @@ let processWsInput (server: Server) =
                     // Send leave to old surface
                     match previousSurface with
                     | Some oldSurface ->
-                        match findClientForSurface server.CompositorState.Clients oldSurface.Id with
+                        match findClientForSurface server.CompositorState.Clients oldSurface with
                         | Some oldClient ->
                             sendPointerLeave oldClient server.CompositorState oldSurface
                             sendPointerFrame oldClient
@@ -1882,7 +4392,7 @@ let processWsInput (server: Server) =
                     // Send enter to new surface
                     match surfaceUnderCursor with
                     | Some newSurface ->
-                        match findClientForSurface server.CompositorState.Clients newSurface.Id with
+                        match findClientForSurface server.CompositorState.Clients newSurface with
                         | Some newClient ->
                             sendPointerEnter newClient server.CompositorState newSurface relX relY
                             sendPointerFrame newClient
@@ -1895,13 +4405,22 @@ let processWsInput (server: Server) =
                 // Send motion event
                 match surfaceUnderCursor with
                 | Some surface ->
-                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
                         sendPointerMotion client time relX relY
                         sendPointerFrame client
                         flushClient client
                     | None -> ()
                 | None -> ()
+
+            | Composit.Streaming.MouseButton(button, pressed) when wm2HandleButtonGrabButton server (uint32 (0x10F + button)) pressed ->
+                ()
+
+            | Composit.Streaming.MouseButton(button, pressed) when wm2HandleOpenMenuButton server (uint32 (0x10F + button)) pressed ->
+                ()
+
+            | Composit.Streaming.MouseButton(button, pressed) when uint32 (0x10F + button) = 0x111u && isWm2Theme() ->
+                wm2HandleRightButton server pressed |> ignore
 
             | Composit.Streaming.MouseButton(button, pressed) ->
                 // Map web client button codes to evdev: 1→BTN_LEFT(0x110), 2→BTN_RIGHT(0x111), 3→BTN_MIDDLE(0x112)
@@ -1910,7 +4429,8 @@ let processWsInput (server: Server) =
                 // Release grab on button release
                 if not pressed && evdevButton = 0x110u then
                     match server.Grab with
-                    | MoveGrab _ | ResizeGrab _ | AppWindowMoveGrab _ -> server.Grab <- NoGrab
+                    | MoveGrab _ | ResizeGrab _ | AppWindowMoveGrab _ | AppWindowResizeGrab _ -> server.Grab <- NoGrab
+                    | Wm2ButtonGrab _ -> ()
                     | NoGrab -> ()
 
                 let px = int server.PointerX
@@ -1936,7 +4456,7 @@ let processWsInput (server: Server) =
                     let relX = px - popup.X
                     let relY = py - popup.Y
                     ensurePointerFocus server.CompositorState surface relX relY
-                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
                         sendPointerButton client server.CompositorState time evdevButton pressed
                         sendPointerFrame client
@@ -1947,7 +4467,7 @@ let processWsInput (server: Server) =
                 // Dismiss popups on click outside
                 if pressed && not server.CompositorState.Popups.IsEmpty then
                     for popup in server.CompositorState.Popups do
-                        match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface.Id with
+                        match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface with
                         | Some client ->
                             client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
                             flushClient client
@@ -2013,12 +4533,12 @@ let processWsInput (server: Server) =
                         let surface = toplevel.XdgSurface.Surface
                         let sw = WaylandWindow toplevel
 
-                        if pressed then
+                        if pressed && not (isWm2Theme()) then
                             setFocus server (Some sw)
                             raiseSceneWindow server sw
 
                         ensurePointerFocus server.CompositorState surface relX relY
-                        match findClientForSurface server.CompositorState.Clients surface.Id with
+                        match findClientForSurface server.CompositorState.Clients surface with
                         | Some client ->
                             sendPointerButton client server.CompositorState time evdevButton pressed
                             sendPointerFrame client
@@ -2029,11 +4549,14 @@ let processWsInput (server: Server) =
                     | SceneBuiltinClientHit appWin ->
                         if pressed then
                             let sw = BuiltinWindow appWin
-                            setFocus server (Some sw)
-                            raiseSceneWindow server sw
+                            if not (isWm2Theme()) then
+                                setFocus server (Some sw)
+                                raiseSceneWindow server sw
                             // Dispatch click to widget tree
-                            let contentX = appWin.X + WindowDecorations.BorderWidth
-                            let contentY = appWin.Y + WindowDecorations.TitleBarHeight + WindowDecorations.BorderWidth
+                            let bwTheme = builtinDecorationTheme appWin
+                            let leftPad, topPad = WindowDecorations.clientOffsetForTheme bwTheme
+                            let contentX = appWin.X + leftPad
+                            let contentY = appWin.Y + topPad
                             let localX = float32 (px - contentX)
                             let localY = float32 (py - contentY)
                             let widget = appWin.Builder()
@@ -2053,13 +4576,18 @@ let processWsInput (server: Server) =
                             | WindowDecorations.CloseButton ->
                                 match sw with
                                 | WaylandWindow toplevel ->
-                                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                                     | Some client ->
                                         sendToplevelClose client toplevel
                                         if client.SendOffset > 0 then
                                             flushClient client
                                     | None -> ()
                                 | BuiltinWindow _ -> ()
+                            | WindowDecorations.MinimizeButton ->
+                                if isWm2Theme() && evdevButton = 0x110u then
+                                    startWm2ButtonGrab server sw
+                                else
+                                    hideSceneWindow server sw
                             | WindowDecorations.TitleBar ->
                                 if evdevButton = 0x110u then
                                     match sw with
@@ -2071,18 +4599,30 @@ let processWsInput (server: Server) =
                                 match sw with
                                 | WaylandWindow toplevel ->
                                     if evdevButton = 0x110u then
-                                        let edges =
-                                            match edge with
-                                            | WindowDecorations.Top -> 1u | WindowDecorations.Bottom -> 2u
-                                            | WindowDecorations.Left -> 4u | WindowDecorations.Right -> 8u
-                                            | WindowDecorations.TopLeft -> 5u | WindowDecorations.TopRight -> 9u
-                                            | WindowDecorations.BottomLeft -> 6u | WindowDecorations.BottomRight -> 10u
+                                        let edges = resizeEdgeFlags edge
                                         server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
-                                | BuiltinWindow _ -> ()
+                                | BuiltinWindow appWin ->
+                                    if evdevButton = 0x110u then
+                                        let edges = resizeEdgeFlags edge
+                                        server.Grab <- AppWindowResizeGrab(appWin, server.PointerX, server.PointerY, appWin.Width, appWin.Height, edges)
                             | _ -> ()
-                    | NoSceneHit -> ()
+                    | NoSceneHit ->
+                        if pressed && isWm2Theme() && evdevButton = 0x110u then
+                            wm2OpenRootMenu server px py
 
             | Composit.Streaming.KeyDown scancode ->
+                // Diagnostic: log keyboard events
+                let focusInfo =
+                    match server.CompositorState.FocusedSurface with
+                    | Some s -> sprintf "surface=%d" s.Id
+                    | None -> "NONE"
+                let winInfo =
+                    match server.FocusedWindow with
+                    | Some (WaylandWindow tl) -> sprintf "WaylandWindow(%s)" tl.AppId
+                    | Some (BuiltinWindow bw) -> sprintf "BuiltinWindow(%s)" bw.Title
+                    | None -> "NONE"
+                printfn "[keyboard] KeyDown scancode=%d focusedSurface=%s focusedWindow=%s mods=%d" scancode focusInfo winInfo server.ModifiersDepressed
+
                 // Track Super key (KEY_LEFTMETA=125, KEY_RIGHTMETA=126)
                 if scancode = 125u || scancode = 126u then
                     server.SuperPressed <- true
@@ -2104,7 +4644,7 @@ let processWsInput (server: Server) =
                     | Some surface ->
                         match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = surface.Id) with
                         | Some toplevel ->
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            match findClientForSurface server.CompositorState.Clients surface with
                             | Some client ->
                                 sendToplevelClose client toplevel
                                 if client.SendOffset > 0 then
@@ -2123,7 +4663,7 @@ let processWsInput (server: Server) =
 
                     match server.CompositorState.FocusedSurface with
                     | Some surface ->
-                        match findClientForSurface server.CompositorState.Clients surface.Id with
+                        match findClientForSurface server.CompositorState.Clients surface with
                         | Some client ->
                             sendKeyboardKey client server.CompositorState time scancode true
                             if client.SendOffset > 0 then
@@ -2156,7 +4696,7 @@ let processWsInput (server: Server) =
 
                 match server.CompositorState.FocusedSurface with
                 | Some surface ->
-                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
                         sendKeyboardKey client server.CompositorState time scancode false
                         flushClient client
@@ -2171,7 +4711,7 @@ let processWsInput (server: Server) =
             | Composit.Streaming.Scroll(dx, dy) ->
                 match server.CompositorState.PointerFocusedSurface with
                 | Some surface ->
-                    match findClientForSurface server.CompositorState.Clients surface.Id with
+                    match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
                         // dy: vertical axis (axis 0), dx: horizontal axis (axis 1)
                         // Convert to fixed 24.8 format, scale for reasonable scroll speed
@@ -2185,6 +4725,18 @@ let processWsInput (server: Server) =
                         flushClient client
                     | None -> ()
                 | None -> ()
+
+let processWsInput (server: Server) =
+    match server.WsServer with
+    | Some ws -> processRemoteInput server (ws.PollInput())
+    | None -> ()
+
+let processStreamInput (server: Server) =
+    match server.StreamServer with
+    | Some stream ->
+        processRemoteInput server (stream.PollInput())
+        stream.PruneClients()
+    | None -> ()
 
 /// Remove a client and clean up its event source and protocol objects
 let removeClient (server: Server) (fd: int) =
@@ -2240,6 +4792,18 @@ let removeClient (server: Server) (fd: int) =
         | Some s when isClientSurface s -> state.PointerFocusedSurface <- None
         | _ -> ()
 
+        // Tear down an active drag if this client was the source, the current
+        // target, or owned the origin surface. Don't flush the departing client.
+        match state.ActiveDrag with
+        | Some drag ->
+            let involvesClient =
+                drag.CurrentTargetFd = fd
+                || (match drag.Source with Some s -> s.OwnerClientFd = fd | None -> false)
+                || isClientSurface drag.Origin
+            if involvesClient then
+                DataExchange.cancelDrag state |> List.iter (fun c -> if c.Fd <> fd then flushClient c)
+        | None -> ()
+
         // Clean up shared memory pools (unmap + close fd)
         for (poolId, obj) in Map.toSeq client.Objects do
             match obj with
@@ -2284,6 +4848,10 @@ let main argv =
     printfn "==================================="
     printfn ""
 
+    if argv |> Array.contains "--render-decoration-fixture" then
+        renderDecorationFixture argv
+        System.Environment.Exit(0)
+
     // Check for QEMU test mode
     if argv |> Array.contains "--qemu-test" then
         printfn "Running QEMU EGL/GLES test..."
@@ -2323,6 +4891,19 @@ let main argv =
         argv |> Array.tryFindIndex ((=) "--test-control-port")
         |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
     let noPanel = argv |> Array.contains "--no-panel"
+    // --theme <name> picks the startup theme (BeOS, Modern, Amber, Slate, Neon,
+    // Motif, wm2). Falls through silently if the name doesn't match a registered
+    // theme.
+    argValue argv "--theme"
+    |> Option.iter (fun name ->
+        match Composit.Ui.Theme.themeByName name with
+        | Some theme ->
+            Composit.Ui.Theme.setTheme theme
+            WindowDecorations.syncFromTheme()
+            printfn "[init] Theme set to %s" theme.Name
+        | None ->
+            printfn "[init] Unknown theme '%s'; keeping default" name)
+    let softwareEncode = argv |> Array.contains "--software-encode"
     let wsPort =
         argv |> Array.tryFindIndex ((=) "--ws-port")
         |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
@@ -2395,6 +4976,10 @@ let main argv =
         let compState = CompositorState.create()
         compState.ScreenWidth <- screenW
         compState.ScreenHeight <- screenH
+        // Register desktop data-exchange (clipboard / selection / DnD) request handling.
+        DataExchange.register compState
+        Activation.register compState
+        ForeignToplevel.register compState
         let server = {
             Loop = loop
             WlDisplay = wlDisplay
@@ -2413,7 +4998,6 @@ let main argv =
             FbdevPtr = fbdevPtr
             FbdevFd = fbdevFd
             Grab = NoGrab
-            Drag = NoDrag
             RepeatKeycode = None
             RepeatNextTime = 0L
             RepeatInDelay = true
@@ -2421,6 +5005,9 @@ let main argv =
             ModifiersDepressed = 0u
             AppWindows = AppWindowManager()
             SceneStack = []
+            HiddenWindows = []
+            Wm2Menu = None
+            Wm2CursorOverride = None
             PanelWindow = None
             LauncherWindow = None
             FocusedWindow = None
@@ -2428,13 +5015,14 @@ let main argv =
             NextPlacementY = 100
             Encoder = None
             WsServer = None
+            StreamServer = None
         }
 
         // Apply the active theme to widget/menu colors
-        Composit.Ui.Widget.Colors.applyTheme Composit.Ui.Theme.active
-        Composit.Ui.Menu.MenuColors.applyTheme Composit.Ui.Theme.active
+        Composit.Ui.Widget.Colors.applyTheme (Composit.Ui.Theme.currentUiTheme())
+        Composit.Ui.Menu.MenuColors.applyTheme (Composit.Ui.Theme.currentUiTheme())
         WindowDecorations.syncFromTheme()
-        printfn "[init] Theme: %s" Composit.Ui.Theme.active.Name
+        printfn "[init] Theme: %s" ((Composit.Ui.Theme.currentUiTheme()).Name)
 
         // Try to initialize GPU compositing backend
         if headless then
@@ -2454,7 +5042,13 @@ let main argv =
         let sysMonWin = createSystemMonitorWindow 50 (panelH + 180)
         let aboutWin = createAboutWindow 300 (panelH + 10)
         let prefsWin = createPreferencesWindow 550 (panelH + 10)
-        let beosWin = createBeOSDemoWindow 900 (panelH + 10)
+        let beosWin =
+            let win = createBeOSDemoWindow 900 (panelH + 10)
+            let demoTitle = Environment.GetEnvironmentVariable("COMPOSIT_WM2_DEMO_TITLE")
+            if String.IsNullOrWhiteSpace demoTitle then
+                win
+            else
+                { win with Title = demoTitle }
         server.AppWindows.AddWindow(clockWin)
         server.AppWindows.AddWindow(sysMonWin)
         server.AppWindows.AddWindow(aboutWin)
@@ -2475,16 +5069,7 @@ let main argv =
         // Wire up panel callbacks
         Composit.Ui.Apps.DesktopPanel.onLaunchApp <- fun cmd ->
             printfn "[panel] Launching: %s" cmd
-            try
-                let psi = System.Diagnostics.ProcessStartInfo("docker")
-                psi.ArgumentList.Add("exec")
-                psi.ArgumentList.Add("-d")
-                psi.ArgumentList.Add("wayland-client-apps-1")
-                psi.ArgumentList.Add(cmd)
-                psi.UseShellExecute <- false
-                System.Diagnostics.Process.Start(psi) |> ignore
-            with ex ->
-                printfn "[panel] Failed to launch %s: %s" cmd ex.Message
+            launchAppCommand cmd
 
         Composit.Ui.Apps.DesktopPanel.onFocusWindow <- fun id ->
             printfn "[panel] Focus window %d" id
@@ -2498,7 +5083,7 @@ let main argv =
             printfn "[panel] Close window %d" id
             match server.SceneStack |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
             | Some (WaylandWindow toplevel) ->
-                match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                 | Some client ->
                     sendToplevelClose client toplevel
                     flushClient client
@@ -2524,41 +5109,59 @@ let main argv =
                 printfn "[init] Failed to start WebSocket server: %s" ex.Message
         | None -> ()
 
-        match wsPort with
-        | Some _ ->
-            // Try encoders in order: GL-direct NVENC (zero-copy) → CUDA NVENC → CPU FFmpeg
-            let mutable encoderSet = false
-            // 1. Try GL-direct NVENC (zero-copy, no CUDA)
-            match gpuBackend with
-            | Some gpu ->
+        match streamPort with
+        | Some port ->
+            try
+                let stream = Composit.Streaming.StreamingServer(port)
+                stream.Start()
+                server.StreamServer <- Some stream
+                printfn "[init] Direct UDP stream server on port %d" port
+            with ex ->
+                printfn "[init] Failed to start direct UDP stream server: %s" ex.Message
+        | None -> ()
+
+        if wsPort.IsSome || streamPort.IsSome then
+            if softwareEncode then
+                // Force CPU FFmpeg encoder (--software-encode flag)
                 try
-                    // Register the Y-flipped texture (GL FBO is bottom-up, NVENC reads top-down)
-                    let texId = gpu.GetFlippedTexture()
-                    let pipeline = Composit.NvencEncoder.createGlNvencPipeline screenW screenH 5_000_000 texId
-                    server.Encoder <- Some (GlNvenc pipeline)
-                    encoderSet <- true
-                    printfn "[init] GL-direct NVENC encoder initialized (zero-copy, %dx%d)" screenW screenH
-                with ex ->
-                    printfn "[init] GL-direct NVENC unavailable: %s, trying CUDA path..." ex.Message
-            | None -> ()
-            // 2. Fall back to CUDA NVENC
-            if not encoderSet then
-                try
-                    let pipeline = Composit.NvencEncoder.createGpuPipeline screenW screenH 5_000_000
-                    server.Encoder <- Some (GpuNvenc pipeline)
-                    encoderSet <- true
-                    printfn "[init] GPU encoder (NVENC/CUDA) initialized (%dx%d)" screenW screenH
-                with ex ->
-                    printfn "[init] NVENC unavailable: %s, trying FFmpeg..." ex.Message
-            // 3. Fall back to CPU FFmpeg
-            if not encoderSet then
-                try
-                    let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 5_000_000L)
+                    let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 10_000_000L, true)
                     server.Encoder <- Some (CpuFfmpeg encoder)
-                    printfn "[init] CPU encoder (FFmpeg) initialized (%dx%d)" screenW screenH
+                    printfn "[init] CPU encoder (FFmpeg, software-only) initialized (%dx%d)" screenW screenH
                 with ex ->
                     printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
-        | None -> ()
+            else
+                // Try encoders in order: GL-direct NVENC (zero-copy) → CUDA NVENC → CPU FFmpeg
+                let mutable encoderSet = false
+                // 1. Try GL-direct NVENC (zero-copy, no CUDA)
+                match gpuBackend with
+                | Some gpu ->
+                    try
+                        // Register the Y-flipped texture (GL FBO is bottom-up, NVENC reads top-down)
+                        let texId = gpu.GetFlippedTexture()
+                        let pipeline = Composit.NvencEncoder.createGlNvencPipeline screenW screenH 10_000_000 texId
+                        server.Encoder <- Some (GlNvenc pipeline)
+                        encoderSet <- true
+                        printfn "[init] GL-direct NVENC encoder initialized (zero-copy, %dx%d)" screenW screenH
+                    with ex ->
+                        printfn "[init] GL-direct NVENC unavailable: %s, trying CUDA path..." ex.Message
+                | None -> ()
+                // 2. Fall back to CUDA NVENC
+                if not encoderSet then
+                    try
+                        let pipeline = Composit.NvencEncoder.createGpuPipeline screenW screenH 10_000_000
+                        server.Encoder <- Some (GpuNvenc pipeline)
+                        encoderSet <- true
+                        printfn "[init] GPU encoder (NVENC/CUDA) initialized (%dx%d)" screenW screenH
+                    with ex ->
+                        printfn "[init] NVENC unavailable: %s, trying FFmpeg..." ex.Message
+                // 3. Fall back to CPU FFmpeg
+                if not encoderSet then
+                    try
+                        let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 10_000_000L, false)
+                        server.Encoder <- Some (CpuFfmpeg encoder)
+                        printfn "[init] CPU encoder (FFmpeg) initialized (%dx%d)" screenW screenH
+                    with ex ->
+                        printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
 
         // Start test control server if requested
         let testControlServer =
@@ -2566,12 +5169,17 @@ let main argv =
             | Some port ->
                 let handlers: Composit.TestControl.CommandHandlers = {
                     Screenshot = fun path ->
-                        readbackIfNeeded server
-                        match server.HeadlessFramebuffer with
-                        | Some fb ->
-                            saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
+                        // PNG path: pure software render, no GPU/NVENC dependency (e2e tests).
+                        if path.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then
+                            screenshotToPng server path
                             Ok { Path = path; Width = server.ScreenWidth; Height = server.ScreenHeight }
-                        | None -> Error "No headless framebuffer"
+                        else
+                            readbackIfNeeded server
+                            match server.HeadlessFramebuffer with
+                            | Some fb ->
+                                saveFramebufferAsPpm path fb server.ScreenWidth server.ScreenHeight
+                                Ok { Path = path; Width = server.ScreenWidth; Height = server.ScreenHeight }
+                            | None -> Error "No headless framebuffer"
 
                     Click = fun (x, y) ->
                         // Simulate pointer motion + button press + release
@@ -2582,8 +5190,10 @@ let main argv =
                         match sceneHit with
                         | SceneToplevelClientHit(toplevel, relX, relY) ->
                             let surface = toplevel.XdgSurface.Surface
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            printfn "[click] (%d,%d) -> toplevel uid=%d title=%s surfaceId=%d rel=(%d,%d)" x y toplevel.Uid toplevel.Title surface.Id relX relY
+                            match findClientForSurface server.CompositorState.Clients surface with
                             | Some client ->
+                                printfn "[click] delivering to clientFd=%d (focusedSurface=%A)" client.Fd (server.CompositorState.PointerFocusedSurface |> Option.map (fun s -> s.Id))
                                 // pointer enter + motion + button down + up + frame
                                 sendPointerEnter client server.CompositorState surface relX relY
                                 if client.SendOffset > 0 then
@@ -2602,86 +5212,35 @@ let main argv =
                         | _ -> Ok ()  // Click on empty area, no error
 
                     MoveMouse = fun (x, y) ->
-                        // Inject a synthetic MouseMove into the WS input path
-                        // This ensures proper pointer enter/leave/motion events
+                        // Drive a synthetic absolute motion through the real input
+                        // path so pointer enter/leave/motion AND drag routing apply.
                         server.PointerX <- float x
                         server.PointerY <- float y
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        let px = int server.PointerX
-                        let py = int server.PointerY
+                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
+                        Ok ()
 
-                        // Hit test popups first
-                        let popupHit =
-                            server.CompositorState.Popups
-                            |> List.tryPick (fun popup ->
-                                let s = popup.XdgSurface.Surface
-                                if s.Mapped then
-                                    let w, h =
-                                        match s.Current.Buffer with
-                                        | Some buf -> buf.Width, buf.Height
-                                        | None -> popup.Positioner.Width, popup.Positioner.Height
-                                    if px >= popup.X && px < popup.X + w &&
-                                       py >= popup.Y && py < popup.Y + h then
-                                        Some (popup, px - popup.X, py - popup.Y)
-                                    else None
-                                else None)
+                    MouseDown = fun (x, y) ->
+                        server.PointerX <- float x
+                        server.PointerY <- float y
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
+                        handleInputEvent server (PointerButton { TimeMs = time; Button = 0x110u; State = ButtonState.Pressed })
+                        Ok ()
 
-                        let surfaceUnderCursor, relX, relY =
-                            match popupHit with
-                            | Some (popup, rx, ry) -> Some popup.XdgSurface.Surface, rx, ry
-                            | None ->
-                                let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
-                                match sceneHit with
-                                | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
-                                | _ -> None, 0, 0
-
-                        // Handle pointer enter/leave
-                        let previousSurface = server.CompositorState.PointerFocusedSurface
-                        let surfaceChanged =
-                            match previousSurface, surfaceUnderCursor with
-                            | None, None -> false
-                            | Some prev, Some curr -> prev.Id <> curr.Id
-                            | _ -> true
-
-                        if surfaceChanged then
-                            match previousSurface with
-                            | Some oldSurface ->
-                                match findClientForSurface server.CompositorState.Clients oldSurface.Id with
-                                | Some oldClient ->
-                                    sendPointerLeave oldClient server.CompositorState oldSurface
-                                    sendPointerFrame oldClient
-                                    flushClient oldClient
-                                | None -> ()
-                            | None -> ()
-                            match surfaceUnderCursor with
-                            | Some newSurface ->
-                                match findClientForSurface server.CompositorState.Clients newSurface.Id with
-                                | Some newClient ->
-                                    sendPointerEnter newClient server.CompositorState newSurface relX relY
-                                    sendPointerFrame newClient
-                                    flushClient newClient
-                                | None -> ()
-                            | None -> ()
-                            server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
-
-                        // Send motion
-                        match surfaceUnderCursor with
-                        | Some surface ->
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
-                            | Some client ->
-                                sendPointerMotion client time relX relY
-                                sendPointerFrame client
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                            | None -> ()
-                        | None -> ()
+                    MouseUp = fun (x, y) ->
+                        server.PointerX <- float x
+                        server.PointerY <- float y
+                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
+                        handleInputEvent server (PointerButton { TimeMs = time; Button = 0x110u; State = ButtonState.Released })
                         Ok ()
 
                     KeyPress = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                         match server.CompositorState.FocusedSurface with
                         | Some surface ->
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            match findClientForSurface server.CompositorState.Clients surface with
                             | Some client ->
                                 sendKeyboardKey client server.CompositorState time keycode true
                                 if client.SendOffset > 0 then
@@ -2694,7 +5253,7 @@ let main argv =
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                         match server.CompositorState.FocusedSurface with
                         | Some surface ->
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            match findClientForSurface server.CompositorState.Clients surface with
                             | Some client ->
                                 sendKeyboardKey client server.CompositorState time keycode false
                                 if client.SendOffset > 0 then
@@ -2737,7 +5296,7 @@ let main argv =
                             toplevel.Width <- w
                             toplevel.Height <- h
                             // Send configure to client
-                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                             | Some client ->
                                 let serial = CompositorState.nextSerial server.CompositorState
                                 let mutable off = 0
@@ -2755,7 +5314,7 @@ let main argv =
                         let toplevels = server.CompositorState.Toplevels
                         if idx >= 0 && idx < toplevels.Length then
                             let toplevel = toplevels.[idx]
-                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface.Id with
+                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
                             | Some client ->
                                 sendToplevelClose client toplevel
                                 if client.SendOffset > 0 then
@@ -2771,7 +5330,7 @@ let main argv =
                             let toplevel = toplevels.[idx]
                             let surface = toplevel.XdgSurface.Surface
                             server.CompositorState.FocusedSurface <- Some surface
-                            match findClientForSurface server.CompositorState.Clients surface.Id with
+                            match findClientForSurface server.CompositorState.Clients surface with
                             | Some client ->
                                 sendKeyboardEnter client server.CompositorState surface
                                 if client.SendOffset > 0 then
@@ -2839,7 +5398,7 @@ let main argv =
             match server.Encoder with
             | Some (GlNvenc _) -> printfn "[compositor] Video encoder: NVENC (GL-direct, zero-copy)"
             | Some (GpuNvenc _) -> printfn "[compositor] Video encoder: NVENC (CUDA)"
-            | Some (CpuFfmpeg _) -> printfn "[compositor] Video encoder: FFmpeg (CPU)"
+            | Some (CpuFfmpeg enc) -> printfn "[compositor] Video encoder: %s (CPU)" enc.CodecName
             | None -> ()
         | None -> ()
         printfn "[compositor] Press Ctrl+C to exit"
@@ -2885,8 +5444,9 @@ let main argv =
             // Process display events (new clients)
             wlDisplay.FlushClients()
 
-            // Process WebSocket input (remote desktop)
+            // Process remote desktop input
             processWsInput server
+            processStreamInput server
 
             // Process keyboard repeat
             match server.RepeatKeycode with
@@ -2897,7 +5457,7 @@ let main argv =
                     let time = uint32 (now &&& 0xFFFFFFFFL)
                     match server.CompositorState.FocusedSurface with
                     | Some surface ->
-                        match findClientForSurface server.CompositorState.Clients surface.Id with
+                        match findClientForSurface server.CompositorState.Clients surface with
                         | Some client ->
                             sendKeyboardKey client server.CompositorState time keycode true
                             if client.SendOffset > 0 then
@@ -2971,13 +5531,25 @@ let main argv =
             | None -> ()
 
             // Encode and stream video frame
-            match server.Encoder, server.WsServer with
-            | Some encoderBackend, Some ws ->
+            match server.Encoder with
+            | Some encoderBackend ->
                 let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                let wsOpt = server.WsServer
+                let streamOpt = server.StreamServer
+                let sendVideo (nalData: byte[]) (isKey: bool) =
+                    match wsOpt with
+                    | Some ws -> ws.SendFrame(nalData, isKey, ts)
+                    | None -> ()
+                    match streamOpt with
+                    | Some stream when stream.ClientCount > 0 -> stream.SendFrame(nalData, isKey, ts)
+                    | _ -> ()
                 match encoderBackend with
                 | GlNvenc pipeline ->
-                    if ws.ConsumeKeyframeRequest() then
+                    let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
+                    let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
+                    if requestedKeyframe then
                         printfn "[encode] Keyframe requested for new client"
+                    if requestedKeyframe || allKeyframes then
                         pipeline.Encoder.RequestKeyframe()
                     // Blit main FBO → flipped texture (Y-flip for NVENC)
                     match gpuBackend with
@@ -2986,35 +5558,49 @@ let main argv =
                     let nalData = Composit.NvencEncoder.encodeGlDirect pipeline
                     if nalData.Length > 0 then
                         let isKey = pipeline.Encoder.LastFrameWasKeyframe
-                        if isKey then printfn "[encode] IDR frame sent (%d bytes)" nalData.Length
-                        ws.SendFrame(nalData, isKey, ts)
+                        if isKey && (requestedKeyframe || not allKeyframes) then
+                            printfn "[encode] IDR frame sent (%d bytes)" nalData.Length
+                        sendVideo nalData isKey
                 | GpuNvenc pipeline ->
-                    if ws.ConsumeKeyframeRequest() then
+                    let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
+                    let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
+                    if requestedKeyframe || allKeyframes then
                         pipeline.Encoder.RequestKeyframe()
                     match pipeline.GlResource with
                     | Some _ ->
                         // Zero-copy GL interop path: encode directly from FBO texture
                         let nalData = Composit.NvencEncoder.encodeFromGlTexture pipeline
                         if nalData.Length > 0 then
-                            ws.SendFrame(nalData, pipeline.Encoder.LastFrameWasKeyframe, ts)
+                            sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
                     | None ->
                         // Fallback: CPU readback → CUDA kernel → NVENC
                         match server.HeadlessFramebuffer with
                         | Some fb ->
                             let nalData = Composit.NvencEncoder.encodeWithCuda pipeline fb
                             if nalData.Length > 0 then
-                                ws.SendFrame(nalData, pipeline.Encoder.LastFrameWasKeyframe, ts)
+                                sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
                         | None -> ()
                 | CpuFfmpeg encoder ->
                     // CPU path: encode from headless framebuffer
                     match server.HeadlessFramebuffer with
                     | Some fb ->
-                        if ws.ConsumeKeyframeRequest() then
+                        let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
+                        let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
+                        if requestedKeyframe || allKeyframes then
                             encoder.RequestKeyframe()
                         let nalData = encoder.Encode(fb)
                         if nalData.Length > 0 then
-                            ws.SendFrame(nalData, encoder.LastFrameWasKeyframe, ts)
+                            sendVideo nalData encoder.LastFrameWasKeyframe
                     | None -> ()
+            | None -> ()
+
+            match server.WsServer with
+            | Some ws when ws.NeedsBitmapFallback && server.FrameCount % 6UL = 0UL ->
+                let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                readbackIfNeeded server
+                match server.HeadlessFramebuffer with
+                | Some fb -> ws.SendBitmapFrame(fb, server.ScreenWidth, server.ScreenHeight, ts)
+                | None -> ()
             | _ -> ()
 
             // Save screenshot if requested
@@ -3047,6 +5633,9 @@ let main argv =
         // Stop streaming
         match server.WsServer with
         | Some ws -> (ws :> IDisposable).Dispose()
+        | None -> ()
+        match server.StreamServer with
+        | Some stream -> (stream :> IDisposable).Dispose()
         | None -> ()
         match server.Encoder with
         | Some (GlNvenc pipeline) -> Composit.NvencEncoder.destroyGlNvencPipeline pipeline

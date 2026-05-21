@@ -1,6 +1,7 @@
 /// Layout calculation and rendering
 module Composit.Ui.Layout
 
+open System
 open Renderer
 open Composit.Ui.Widget
 
@@ -17,7 +18,16 @@ let ensureFont () =
     match uiFont with
     | Some f -> f
     | None ->
-        let f = Text.loadFontFile "./NotoSans-Regular.ttf"
+        let fontPath =
+            [ IO.Path.Combine(Environment.CurrentDirectory, "NotoSans-Regular.ttf")
+              IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
+              IO.Path.GetFullPath(IO.Path.Combine(Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf"))
+              "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf" ]
+            |> List.tryFind IO.File.Exists
+            |> Option.defaultValue "./NotoSans-Regular.ttf"
+        let f = Text.loadFontFile fontPath
         uiFont <- Some f
         f
 

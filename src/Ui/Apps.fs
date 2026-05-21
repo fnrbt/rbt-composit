@@ -180,8 +180,11 @@ type AppWindow = {
     mutable Y: int
     mutable Width: int
     mutable Height: int
+    mutable Visible: bool
     Builder: unit -> Widget
     mutable NeedsRedraw: bool
+    /// Per-window decoration theme override (None = use runtime decoration rules)
+    mutable DecorationTheme: Theme.Theme option
 }
 
 type SceneWindow =
@@ -190,14 +193,15 @@ type SceneWindow =
 
 module SceneWindow =
     let id = function
-        | WaylandWindow tl -> int tl.Id
+        // Uid is process-unique; tl.Id (the Wayland object id) collides across clients.
+        | WaylandWindow tl -> tl.Uid
         | BuiltinWindow w -> -(abs (w.Title.GetHashCode()) % 1000000 + 1)
     let title = function
         | WaylandWindow tl -> if tl.Title = "" then tl.AppId else tl.Title
         | BuiltinWindow w -> w.Title
     let isVisible = function
         | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped
-        | BuiltinWindow _ -> true
+        | BuiltinWindow w -> w.Visible
 
 /// Create a clock window
 let createClockWindow x y =
@@ -205,8 +209,10 @@ let createClockWindow x y =
         Title = "Clock"
         X = x; Y = y
         Width = 250; Height = 150
+        Visible = true
         Builder = fun () -> dynamic Clock.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
 
 /// Create a system monitor window
@@ -215,8 +221,10 @@ let createSystemMonitorWindow x y =
         Title = "System Monitor"
         X = x; Y = y
         Width = 280; Height = 200
+        Visible = true
         Builder = fun () -> dynamic SystemMonitor.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
 
 // =============================================================================
@@ -298,8 +306,10 @@ let createDesktopPanel screenWidth =
         Title = "Panel"
         X = 0; Y = 0
         Width = screenWidth; Height = 36
+        Visible = true
         Builder = fun () -> dynamic DesktopPanel.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
 
 /// Create the launcher popup window (positioned below panel, left-aligned)
@@ -308,8 +318,10 @@ let createLauncherPopup () =
         Title = "Launcher"
         X = 0; Y = 36
         Width = 160; Height = 0  // starts hidden (height=0)
+        Visible = true
         Builder = fun () -> dynamic DesktopPanel.launcherView
         NeedsRedraw = true
+        DecorationTheme = None
     }
     DesktopPanel.launcherWindow <- Some w
     w
@@ -320,7 +332,7 @@ let createLauncherPopup () =
 
 module AboutBox =
     let view () =
-        let t = Theme.active
+        let t = Theme.currentUiTheme()
         box t.PanelBg (
             pad 16.0f (
                 columnSpaced 12.0f [
@@ -346,8 +358,10 @@ let createAboutWindow x y =
         Title = "About Composit"
         X = x; Y = y
         Width = 280; Height = 240
+        Visible = true
         Builder = fun () -> dynamic AboutBox.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
 
 // =============================================================================
@@ -357,23 +371,74 @@ let createAboutWindow x y =
 module Preferences =
     open Renderer
 
-    let private selectedTheme = Reactive.signal Theme.active.Name
+    let private selectedTheme = Reactive.signal ((Theme.currentUiTheme()).Name)
 
     let private switchTheme (name: string) =
         let newTheme =
-            if name = "Modern" then Theme.modernTheme
-            else Theme.beosTheme
-        Theme.active <- newTheme
+            match name with
+            | "Modern" -> Theme.modernTheme
+            | "Amber" -> Theme.amberTheme
+            | "Slate" -> Theme.slateTheme
+            | "Neon" -> Theme.neonTheme
+            | "Motif" -> Theme.motifTheme
+            | "wm2" -> Theme.wm2Theme
+            | _ -> Theme.beosTheme
+        Theme.setTheme newTheme
         Colors.applyTheme newTheme
         Menu.MenuColors.applyTheme newTheme
         Composit.WindowDecorations.syncFromTheme()
         selectedTheme.Value <- newTheme.Name
 
+    let private themeDescription (name: string) =
+        match name with
+        | "BeOS" -> "Tabbed title bars, 3D bevels"
+        | "Modern" -> "Dark theme, rounded corners"
+        | "Amber" -> "Polished tab, warm gradients"
+        | "Slate" -> "Clean Haiku-inspired, accent stripe"
+        | "Neon" -> "Dramatic warm glow, radial gradient"
+        | "Motif" -> "MWM/CDE bevels, square frames"
+        | "wm2" -> "Cannam's wm2: vertical tab, monochrome"
+        | _ -> ""
+
+    let private selectedMetal = Reactive.signal (Theme.currentMotifMetal())
+
+    let private metalLabel = function
+        | Theme.Pixel -> "Pixel"
+        | Theme.Polish -> "Polish"
+        | Theme.Brushed -> "Brushed"
+        | Theme.Ridged -> "Ridged"
+
+    let private metalDescription = function
+        | Theme.Pixel -> "Original FVWM pixel art"
+        | Theme.Polish -> "subtle per-element dark vignette"
+        | Theme.Brushed -> "cosine-modulated brushed stripes"
+        | Theme.Ridged -> "periodic dark notch lines"
+
+    let private switchMetal (v: Theme.MotifMetalVariant) =
+        Theme.setMotifMetal v
+        selectedMetal.Value <- v
+
+    let private metalOption (v: Theme.MotifMetalVariant) =
+        let hovered = Reactive.signal false
+        dynamic (fun () ->
+            let isSelected = selectedMetal.Value = v
+            let t = Theme.currentUiTheme()
+            let bg =
+                if isSelected then t.PrimaryColor
+                elif hovered.Value then t.SurfaceLight
+                else t.ControlBg
+            let fg = if isSelected then Color.white else t.TextColor
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> switchMetal v)
+                    (box bg
+                        (padXY 8.0f 4.0f
+                            (textBoldStyled 11.0f fg (metalLabel v))))))
+
     let private themeOption (name: string) (theme: Theme.Theme) =
         let hovered = Reactive.signal false
         dynamic (fun () ->
             let isSelected = selectedTheme.Value = name
-            let t = Theme.active
+            let t = Theme.currentUiTheme()
             let bg =
                 if isSelected then t.PrimaryColor
                 elif hovered.Value then t.SurfaceLight
@@ -388,7 +453,7 @@ module Preferences =
                                 columnSpaced 2.0f [
                                     textBoldStyled 14.0f fg name
                                     textStyled 11.0f (if isSelected then Color.rgb 200uy 200uy 200uy else t.TextDimColor)
-                                        (if name = "BeOS" then "Tabbed title bars, 3D bevels" else "Dark theme, rounded corners")
+                                        (themeDescription name)
                                 ]
                                 // Color swatches
                                 rowSpaced 3.0f [
@@ -400,7 +465,7 @@ module Preferences =
                             ])))))
 
     let view () =
-        let t = Theme.active
+        let t = Theme.currentUiTheme()
         box t.PanelBg (
             pad 12.0f (
                 columnSpaced 10.0f [
@@ -410,6 +475,19 @@ module Preferences =
                     columnSpaced 4.0f [
                         themeOption "BeOS" Theme.beosTheme
                         themeOption "Modern" Theme.modernTheme
+                        themeOption "Amber" Theme.amberTheme
+                        themeOption "Slate" Theme.slateTheme
+                        themeOption "Neon" Theme.neonTheme
+                        themeOption "Motif" Theme.motifTheme
+                        themeOption "wm2" Theme.wm2Theme
+                    ]
+                    divider
+                    textStyled 12.0f t.TextDimColor "Motif metal (GPU shader)"
+                    rowSpaced 4.0f [
+                        metalOption Theme.Pixel
+                        metalOption Theme.Polish
+                        metalOption Theme.Brushed
+                        metalOption Theme.Ridged
                     ]
                     divider
                     textStyled 12.0f t.TextDimColor "Active Colors"
@@ -440,12 +518,15 @@ module Preferences =
         )
 
 let createPreferencesWindow x y =
+    // (Height bumped to fit the Motif metal shader picker row added below the Theme list.)
     {
         Title = "Preferences"
         X = x; Y = y
-        Width = 320; Height = 320
+        Width = 340; Height = 560
+        Visible = true
         Builder = fun () -> dynamic Preferences.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
 
 // =============================================================================
@@ -464,7 +545,7 @@ module BeOSDemo =
     let private beosCheck (label: string) (state: Reactive.Signal<bool>) =
         let hovered = Reactive.signal false
         dynamic (fun () ->
-            let t = Theme.active
+            let t = Theme.currentUiTheme()
             let checked = state.Value
             hoverable (fun h -> hovered.Value <- h)
                 (clickable (fun () -> state.Value <- not state.Value)
@@ -485,7 +566,7 @@ module BeOSDemo =
 
     /// BeOS-style progress bar with bevel inset
     let private beosProgressBar (progress: float32) =
-        let t = Theme.active
+        let t = Theme.currentUiTheme()
         let w = 180.0f
         let h = 16.0f
         sizedW w (
@@ -502,7 +583,7 @@ module BeOSDemo =
 
     /// BeOS-style text input (non-functional display)
     let private beosTextInput (text: string) =
-        let t = Theme.active
+        let t = Theme.currentUiTheme()
         box t.Shadow (
             Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
                 box t.Highlight (
@@ -512,12 +593,12 @@ module BeOSDemo =
                                 textStyled 12.0f t.TextColor text))))))
 
     let view () =
-        let t = Theme.active
+        let t = Theme.currentUiTheme()
         let clicks = clickCount.Value
         box t.PanelBg (
             pad 10.0f (
                 columnSpaced 8.0f [
-                    textBoldStyled 13.0f t.TextColor "BeOS Widget Demo"
+                    textBoldStyled 13.0f t.TextColor "Widget Demo"
                     sizedH 1.0f (box t.Shadow empty)
 
                     // Raised buttons
@@ -554,7 +635,7 @@ module BeOSDemo =
                     // Text inputs
                     textStyled 11.0f t.TextDimColor "Text Fields"
                     rowSpaced 8.0f [
-                        sizedW 120.0f (beosTextInput "Hello, BeOS!")
+                        sizedW 120.0f (beosTextInput "Hello, Motif!")
                         sizedW 80.0f (beosTextInput "/boot/home")
                     ]
 
@@ -574,7 +655,7 @@ module BeOSDemo =
                             ]
                             rowSpaced 8.0f [
                                 textStyled 11.0f t.TextColor "Tab:"
-                                textStyled 11.0f t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width")
+                                textStyled 11.0f t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width" | Theme.Amber -> "Amber" | Theme.Slate -> "Slate" | Theme.Neon -> "Neon" | Theme.Motif -> "Motif" | Theme.Wm2 -> "wm2 (left)")
                             ]
                             rowSpaced 4.0f [
                                 textStyled 11.0f t.TextColor "Colors:"
@@ -592,9 +673,11 @@ module BeOSDemo =
 
 let createBeOSDemoWindow x y =
     {
-        Title = "BeOS Widget Demo"
+        Title = "Widget Demo"
         X = x; Y = y
-        Width = 340; Height = 440
+        Width = 340; Height = 500
+        Visible = true
         Builder = fun () -> dynamic BeOSDemo.view
         NeedsRedraw = true
+        DecorationTheme = None
     }
