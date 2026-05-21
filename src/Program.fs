@@ -3238,6 +3238,57 @@ let routeKeyToIme (server: Server) (time: uint32) (keycode: uint32) (pressed: bo
         | None -> false
     | _ -> false
 
+/// THE keyboard routing chokepoint: send a key (and, if changed, modifiers) to the active
+/// target. Routing ladder lives here once — a global mode like a session lock slots in as
+/// one branch. (IME modifiers via the grab are a future refinement.)
+let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) (modsChanged: bool) =
+    let st = server.CompositorState
+    if routeKeyToIme server time keycode pressed then ()
+    // future: elif locked then -> lock surface
+    else
+        match st.FocusedSurface with
+        | Some surface ->
+            match findClientForSurface st.Clients surface with
+            | Some client ->
+                sendKeyboardKey client st time keycode pressed
+                if modsChanged then sendKeyboardModifiers client st server.ModifiersDepressed 0u 0u 0u
+                if client.SendOffset > 0 then flushClient client
+            | None -> ()
+        | None -> ()
+
+/// THE keyboard input chokepoint for raw key events from any source (libinput, remote,
+/// TestControl): tracks Super/modifier state, handles compositor keybinds + repeat, then
+/// routes via deliverKey. Replaces the per-source copies of this logic.
+let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) =
+    let st = server.CompositorState
+    if keycode = 125u || keycode = 126u then server.SuperPressed <- pressed
+    let modsBefore = server.ModifiersDepressed
+    let bit = match keycode with 42u | 54u -> 1u | 29u | 97u -> 4u | 56u | 100u -> 8u | 125u | 126u -> 64u | _ -> 0u
+    if bit <> 0u then
+        server.ModifiersDepressed <- (if pressed then server.ModifiersDepressed ||| bit else server.ModifiersDepressed &&& ~~~bit)
+    // compositor keybind: Super+Q closes the focused window
+    let mutable consumed = false
+    if pressed && server.SuperPressed && keycode = 16u then
+        match st.FocusedSurface with
+        | Some surface ->
+            match st.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = surface.Id) with
+            | Some tl ->
+                match findClientForSurface st.Clients surface with
+                | Some c -> sendToplevelClose c tl; (if c.SendOffset > 0 then flushClient c); consumed <- true
+                | None -> ()
+            | None -> ()
+        | None -> ()
+    // key repeat (repeat ticks call deliverKey directly so they don't reset this)
+    if not consumed && pressed then
+        let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        server.RepeatKeycode <- Some keycode
+        server.RepeatNextTime <- now + 600L
+        server.RepeatInDelay <- true
+    elif not pressed then
+        match server.RepeatKeycode with Some kc when kc = keycode -> server.RepeatKeycode <- None | _ -> ()
+    if not consumed then
+        deliverKey server time keycode pressed (modsBefore <> server.ModifiersDepressed)
+
 /// Deliver queued virtual-keyboard key/modifier events to the focused surface (delivered
 /// directly, bypassing the IME grab so an IME's pass-through keys reach the app).
 let drainVirtualInput (server: Server) =
@@ -3717,57 +3768,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         printfn "[input] Device removed: %s" name
 
     | KeyboardKey evt ->
-        let pressed = (evt.State = KeyState.Pressed)
-        printfn "[input] Key %d %s" evt.Keycode (if pressed then "pressed" else "released")
-
-        // Track Super key state (KEY_LEFTMETA = 125, KEY_RIGHTMETA = 126)
-        if evt.Keycode = 125u || evt.Keycode = 126u then
-            server.SuperPressed <- pressed
-
-        // Handle compositor keybindings (Super+Q = close window)
-        // KEY_Q = 16
-        let mutable consumedByCompositor = false
-        if pressed && server.SuperPressed && evt.Keycode = 16u then
-            // Close focused window
-            match server.CompositorState.FocusedSurface with
-            | Some surface ->
-                match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
-                    tl.XdgSurface.Surface.Id = surface.Id) with
-                | Some toplevel ->
-                    match findClientForSurface server.CompositorState.Clients surface with
-                    | Some client ->
-                        sendToplevelClose client toplevel
-                        flushClient client
-                        printfn "[keybind] Super+Q: Requesting close for '%s'" toplevel.Title
-                        consumedByCompositor <- true
-                    | None -> ()
-                | None -> ()
-            | None -> ()
-
-        // Handle keyboard repeat setup (only for non-consumed keys)
-        if not consumedByCompositor && pressed then
-            // Start repeat timer: delay=600ms, then rate=25Hz (40ms)
-            let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            server.RepeatKeycode <- Some evt.Keycode
-            server.RepeatNextTime <- now + 600L  // Initial delay
-            server.RepeatInDelay <- true
-        else
-            // On release, cancel repeat if it matches the key
-            match server.RepeatKeycode with
-            | Some keycode when keycode = evt.Keycode ->
-                server.RepeatKeycode <- None
-            | _ -> ()
-
-        // Send to focused surface's client (unless consumed by compositor)
-        if not consumedByCompositor then
-            match server.CompositorState.FocusedSurface with
-            | Some surface ->
-                match findClientForSurface server.CompositorState.Clients surface with
-                | Some client ->
-                    sendKeyboardKey client server.CompositorState evt.TimeMs evt.Keycode pressed
-                    flushClient client
-                | None -> ()
-            | None -> ()
+        dispatchKey server evt.TimeMs evt.Keycode (evt.State = KeyState.Pressed)
 
     | PointerMotion evt when DataExchange.isDragGrabbing server.CompositorState ->
         // During a drag the source holds an implicit pointer grab: move the
@@ -4645,104 +4646,10 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                             wm2OpenRootMenu server px py
 
             | Composit.Streaming.KeyDown scancode ->
-                // Diagnostic: log keyboard events
-                let focusInfo =
-                    match server.CompositorState.FocusedSurface with
-                    | Some s -> sprintf "surface=%d" s.Id
-                    | None -> "NONE"
-                let winInfo =
-                    match server.FocusedWindow with
-                    | Some (WaylandWindow tl) -> sprintf "WaylandWindow(%s)" tl.AppId
-                    | Some (BuiltinWindow bw) -> sprintf "BuiltinWindow(%s)" bw.Title
-                    | None -> "NONE"
-                printfn "[keyboard] KeyDown scancode=%d focusedSurface=%s focusedWindow=%s mods=%d" scancode focusInfo winInfo server.ModifiersDepressed
-
-                // Track Super key (KEY_LEFTMETA=125, KEY_RIGHTMETA=126)
-                if scancode = 125u || scancode = 126u then
-                    server.SuperPressed <- true
-
-                let modsBefore = server.ModifiersDepressed
-                // Update XKB modifier bitmask
-                // Shift=bit0(1), CapsLock=bit1(2), Ctrl=bit2(4), Alt=bit3(8), NumLock=bit4(16), Super=bit6(64)
-                match scancode with
-                | 42u | 54u  -> server.ModifiersDepressed <- server.ModifiersDepressed ||| 1u   // LShift/RShift
-                | 29u | 97u  -> server.ModifiersDepressed <- server.ModifiersDepressed ||| 4u   // LCtrl/RCtrl
-                | 56u | 100u -> server.ModifiersDepressed <- server.ModifiersDepressed ||| 8u   // LAlt/RAlt
-                | 125u| 126u -> server.ModifiersDepressed <- server.ModifiersDepressed ||| 64u  // LMeta/RMeta
-                | _ -> ()
-
-                // Compositor keybindings
-                let mutable consumed = false
-                if server.SuperPressed && scancode = 16u then
-                    match server.CompositorState.FocusedSurface with
-                    | Some surface ->
-                        match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = surface.Id) with
-                        | Some toplevel ->
-                            match findClientForSurface server.CompositorState.Clients surface with
-                            | Some client ->
-                                sendToplevelClose client toplevel
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                consumed <- true
-                            | None -> ()
-                        | None -> ()
-                    | None -> ()
-
-                if not consumed then
-                    // Keyboard repeat
-                    let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                    server.RepeatKeycode <- Some scancode
-                    server.RepeatNextTime <- now + 600L
-                    server.RepeatInDelay <- true
-
-                    if routeKeyToIme server time scancode true then () else
-                    match server.CompositorState.FocusedSurface with
-                    | Some surface ->
-                        match findClientForSurface server.CompositorState.Clients surface with
-                        | Some client ->
-                            sendKeyboardKey client server.CompositorState time scancode true
-                            if client.SendOffset > 0 then
-                                flushClient client
-                            // Send modifiers after key if modifier state changed
-                            if modsBefore <> server.ModifiersDepressed then
-                                sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                        | None -> ()
-                    | None -> ()
+                dispatchKey server time scancode true
 
             | Composit.Streaming.KeyUp scancode ->
-                if scancode = 125u || scancode = 126u then
-                    server.SuperPressed <- false
-
-                let modsBefore = server.ModifiersDepressed
-                // Update XKB modifier bitmask
-                match scancode with
-                | 42u | 54u  -> server.ModifiersDepressed <- server.ModifiersDepressed &&& ~~~1u   // LShift/RShift
-                | 29u | 97u  -> server.ModifiersDepressed <- server.ModifiersDepressed &&& ~~~4u   // LCtrl/RCtrl
-                | 56u | 100u -> server.ModifiersDepressed <- server.ModifiersDepressed &&& ~~~8u   // LAlt/RAlt
-                | 125u| 126u -> server.ModifiersDepressed <- server.ModifiersDepressed &&& ~~~64u  // LMeta/RMeta
-                | _ -> ()
-
-                // Cancel repeat
-                match server.RepeatKeycode with
-                | Some kc when kc = scancode -> server.RepeatKeycode <- None
-                | _ -> ()
-
-                if routeKeyToIme server time scancode false then () else
-                match server.CompositorState.FocusedSurface with
-                | Some surface ->
-                    match findClientForSurface server.CompositorState.Clients surface with
-                    | Some client ->
-                        sendKeyboardKey client server.CompositorState time scancode false
-                        flushClient client
-                        // Send modifiers after key if modifier state changed
-                        if modsBefore <> server.ModifiersDepressed then
-                            sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
-                            if client.SendOffset > 0 then
-                                flushClient client
-                    | None -> ()
-                | None -> ()
+                dispatchKey server time scancode false
 
             | Composit.Streaming.Scroll(dx, dy) ->
                 match server.CompositorState.PointerFocusedSurface with
@@ -5275,33 +5182,13 @@ let main argv =
 
                     KeyPress = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        if routeKeyToIme server time keycode true then Ok ()
-                        else
-                        match server.CompositorState.FocusedSurface with
-                        | Some surface ->
-                            match findClientForSurface server.CompositorState.Clients surface with
-                            | Some client ->
-                                sendKeyboardKey client server.CompositorState time keycode true
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                Ok ()
-                            | None -> Error "No client for focused surface"
-                        | None -> Error "No focused surface"
+                        dispatchKey server time keycode true
+                        Ok ()
 
                     KeyRelease = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        if routeKeyToIme server time keycode false then Ok ()
-                        else
-                        match server.CompositorState.FocusedSurface with
-                        | Some surface ->
-                            match findClientForSurface server.CompositorState.Clients surface with
-                            | Some client ->
-                                sendKeyboardKey client server.CompositorState time keycode false
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                Ok ()
-                            | None -> Error "No client for focused surface"
-                        | None -> Error "No focused surface"
+                        dispatchKey server time keycode false
+                        Ok ()
 
                     LaunchProgram = fun command ->
                         try
@@ -5494,20 +5381,9 @@ let main argv =
             | Some keycode ->
                 let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                 if now >= server.RepeatNextTime then
-                    // Send repeat key event
+                    // Re-deliver via the routing chokepoint (no repeat-timer reset).
                     let time = uint32 (now &&& 0xFFFFFFFFL)
-                    match server.CompositorState.FocusedSurface with
-                    | Some surface ->
-                        match findClientForSurface server.CompositorState.Clients surface with
-                        | Some client ->
-                            sendKeyboardKey client server.CompositorState time keycode true
-                            if client.SendOffset > 0 then
-                                flushClient client
-                            sendKeyboardModifiers client server.CompositorState server.ModifiersDepressed 0u 0u 0u
-                            if client.SendOffset > 0 then
-                                flushClient client
-                        | None -> ()
-                    | None -> ()
+                    deliverKey server time keycode true false
 
                     // Schedule next repeat
                     if server.RepeatInDelay then
