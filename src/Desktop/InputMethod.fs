@@ -11,7 +11,12 @@
 /// yet driven (a real IME like fcitx5 also needs key forwarding through the grab).
 module Composit.Desktop.InputMethod
 
+open System.Runtime.InteropServices
 open Composit.Compositor
+
+module private Native =
+    [<DllImport("libc")>]
+    extern int close(int fd)
 
 /// Apply an IME's staged commit/preedit to the focused text_input, then clear it.
 let private commitToTextInput (state: CompositorState) (im: WlInputMethod) =
@@ -81,6 +86,20 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
         | None -> ()
     | Some InputMethodKeyboardGrabObj | Some InputPopupSurfaceObj ->
         client.Objects <- client.Objects.Remove(objectId)  // release/destroy
+    | Some VirtualKeyboardManager ->
+        match Composit.WlProtocol.decodeZwpVirtualKeyboardManagerV1Request span (int opcode) with
+        | Some (Composit.WlProtocol.ZwpVirtualKeyboardManagerV1Request.CreateVirtualKeyboard(_seat, id)) ->
+            client.Objects <- client.Objects.Add(id, VirtualKeyboardObj)
+        | None -> ()
+    | Some VirtualKeyboardObj ->
+        // injected key/modifier events are queued for the main loop to deliver to the
+        // focused surface (we keep our own keymap, so the client's keymap fd is dropped).
+        match Composit.WlProtocol.decodeZwpVirtualKeyboardV1Request span (int opcode) with
+        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Key(time, key, st)) -> state.PendingVirtualInput.Enqueue(VKey(time, key, st = 1u))
+        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Modifiers(dep, lat, lck, grp)) -> state.PendingVirtualInput.Enqueue(VMods(dep, lat, lck, grp))
+        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Keymap _) ->
+            if client.ReceivedFds.Count > 0 then Native.close (client.ReceivedFds.Dequeue()) |> ignore
+        | Some Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy | None -> client.Objects <- client.Objects.Remove(objectId)
     | _ -> ()
 
 let register (state: CompositorState) =

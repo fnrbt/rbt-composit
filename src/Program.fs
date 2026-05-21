@@ -3238,6 +3238,23 @@ let routeKeyToIme (server: Server) (time: uint32) (keycode: uint32) (pressed: bo
         | None -> false
     | _ -> false
 
+/// Deliver queued virtual-keyboard key/modifier events to the focused surface (delivered
+/// directly, bypassing the IME grab so an IME's pass-through keys reach the app).
+let drainVirtualInput (server: Server) =
+    let st = server.CompositorState
+    while st.PendingVirtualInput.Count > 0 do
+        let ev = st.PendingVirtualInput.Dequeue()
+        match st.FocusedSurface with
+        | Some surface ->
+            match findClientForSurface st.Clients surface with
+            | Some client ->
+                (match ev with
+                 | VKey(time, key, pressed) -> sendKeyboardKey client st time key pressed
+                 | VMods(dep, lat, lck, grp) -> sendKeyboardModifiers client st dep lat lck grp)
+                flushClient client
+            | None -> ()
+        | None -> ()
+
 let private isWm2Theme () =
     (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
 
@@ -3537,6 +3554,8 @@ let renderFrame (server: Server) =
     consumePendingActivation server
     // Push foreign-toplevel (taskbar) handle updates to any manager clients
     ForeignToplevel.reconcile server.CompositorState |> List.iter flushClient
+    // Deliver any virtual-keyboard input to the focused surface
+    drainVirtualInput server
 
     match server.DrmBackend with
     | Some drm ->
