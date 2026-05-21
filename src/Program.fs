@@ -3291,8 +3291,13 @@ let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool)
 /// THE keyboard input chokepoint for raw key events from any source (libinput, remote,
 /// TestControl): tracks Super/modifier state, handles compositor keybinds + repeat, then
 /// routes via deliverKey. Replaces the per-source copies of this logic.
+/// Record keyboard/pointer activity for idle detection (ext-idle-notify).
+let markInput (server: Server) =
+    server.CompositorState.LastInputTime <- System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+
 let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) =
     let st = server.CompositorState
+    markInput server
     if keycode = 125u || keycode = 126u then server.SuperPressed <- pressed
     let modsBefore = server.ModifiersDepressed
     let bit = match keycode with 42u | 54u -> 1u | 29u | 97u -> 4u | 56u | 100u -> 8u | 125u | 126u -> 64u | _ -> 0u
@@ -3648,6 +3653,8 @@ let renderFrame (server: Server) =
     ForeignToplevel.reconcile server.CompositorState |> List.iter flushClient
     // Deliver any virtual-keyboard input to the focused surface
     drainVirtualInput server
+    // Fire ext-idle-notify idled/resumed events
+    IdleNotify.reconcile server.CompositorState (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) |> List.iter flushClient
 
     match server.DrmBackend with
     | Some drm ->
@@ -3801,6 +3808,7 @@ let private flushClients (clients: Client list) =
 
 /// Handle libinput events
 let handleInputEvent (server: Server) (evt: InputEvent) =
+    markInput server
     match evt with
     | DeviceAdded(name, hasKb, hasPtr) ->
         printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
@@ -4335,6 +4343,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
 let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
     if messages.IsEmpty then ()
     else
+        markInput server
         for msg in messages do
             let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
             match msg with
@@ -4965,6 +4974,7 @@ let main argv =
         Activation.register compState
         ForeignToplevel.register compState
         InputMethod.register compState
+        IdleNotify.register compState
         OutputManagement.register compState
         let server = {
             Loop = loop

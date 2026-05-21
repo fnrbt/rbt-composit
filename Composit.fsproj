@@ -19,6 +19,7 @@
     <Compile Include="src/Desktop/Activation.fs" />
     <Compile Include="src/Desktop/ForeignToplevel.fs" />
     <Compile Include="src/Desktop/InputMethod.fs" />
+    <Compile Include="src/Desktop/IdleNotify.fs" />
     <Compile Include="src/Desktop/OutputManagement.fs" />
     <Compile Include="src/WindowDecorations.fs" />
     <Compile Include="src/Ui/Reactive.fs" />
