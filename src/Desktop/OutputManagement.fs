@@ -62,7 +62,28 @@ let private dispatch (client: Client) (state: CompositorState) (objectId: uint32
         | Some W.ZwlrOutputConfigurationV1Request.Test ->
             client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Succeeded (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) objectId
         | Some W.ZwlrOutputConfigurationV1Request.Apply ->
-            // resolution change isn't wired to the render/stream pipeline yet.
+            // resolution change isn't wired to the render/stream pipeline yet (cancelled).
+            //
+            // DESIGN (TODO — dynamic output resize; see also the WS/stream viewer path):
+            //   A "resize core" should: realloc the framebuffer, recreate the NVENC session
+            //   at the new dimensions (resolution change generally needs session recreate,
+            //   not nvEncReconfigureEncoder), emit wl_output.mode + xdg_toplevel.configure so
+            //   apps relayout, and re-emit our head/mode here. Both this `apply` and the
+            //   streaming viewer would call that one core.
+            //
+            //   Viewer-driven resize (the main use) decouples LOGICAL size from VIDEO
+            //   dimensions, gated by a client "scale mode" toggle:
+            //     * scale mode ON  -> desktop stays native; the viewer just scales the
+            //                         native-size video to its window (CSS/canvas). No
+            //                         server resize, no new stream.
+            //     * scale mode OFF -> on a debounce (~200-400ms after the user stops
+            //                         dragging), the viewer sends its target size over the
+            //                         stream control channel; the resize core runs, NVENC
+            //                         emits a fresh SPS/PPS+IDR (the wire framing already
+            //                         allows a mid-stream resolution swap), and the web
+            //                         client flush()es + reconfigure()s its WebCodecs decoder
+            //                         on the new SPS and resizes its canvas. One clean swap,
+            //                         not per-frame churn.
             client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Cancelled (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) objectId
         | Some (W.ZwlrOutputConfigurationV1Request.DisableHead _)
         | Some W.ZwlrOutputConfigurationV1Request.Destroy
