@@ -335,6 +335,9 @@ type WlDataSource = {
     mutable Actions: uint32
     /// True once this source has been used to start a drag (wl_data_device.start_drag).
     mutable IsDrag: bool
+    /// If Some, this source is a zwlr_data_control_source_v1 (its id); receive forwarding
+    /// must use zwlr_data_control_source_v1.send instead of wl_data_source.send.
+    mutable DataControlId: uint32 option
 }
 
 type WlDataOffer = {
@@ -789,6 +792,11 @@ type WlObject =
     | OutputModeObj
     | OutputConfigurationObj
     | OutputConfigHeadObj
+    // wlr data-control (clipboard managers, wl-paste --watch, host<->remote sync)
+    | DataControlManager
+    | DataControlDeviceObj
+    | DataControlSourceObj of WlDataSource
+    | DataControlOfferObj of WlDataSource
 
 type Client = {
     Fd: int
@@ -1690,6 +1698,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 23u "zwp_input_method_manager_v2" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 24u "zwp_virtual_keyboard_manager_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 25u "zwlr_output_manager_v1" 2u
+        off <- Events.registryGlobal client.SendBuffer off registryId 26u "zwlr_data_control_manager_v1" 2u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1780,6 +1789,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, OutputManager)
             // Emit the output head(s) synchronously in this bind roundtrip.
             state.OutputMgmtSync client state
+        | "zwlr_data_control_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, DataControlManager)
         | "zwlr_foreign_toplevel_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
@@ -3699,7 +3710,8 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // handling lives in Composit.Desktop.DataExchange, registered via DataDispatch.
         | DataDeviceManager _ | DataDeviceObj _ | DataSourceObj _ | DataOfferObj _
         | PrimarySelectionDeviceManager | PrimarySelectionDeviceObj _
-        | PrimarySelectionSourceObj _ | PrimarySelectionOfferObj _ ->
+        | PrimarySelectionSourceObj _ | PrimarySelectionOfferObj _
+        | DataControlManager | DataControlDeviceObj | DataControlSourceObj _ | DataControlOfferObj _ ->
             state.DataDispatch client state objectId opcode payload payloadOff
 
         | Subcompositor ->

@@ -14,9 +14,23 @@ open System.Runtime.InteropServices
 open Composit.Compositor
 open Composit.Compositor.Wire
 
+module WP = Composit.WlProtocol
+
 module private Native =
     [<DllImport("libc")>]
     extern int close(int fd)
+
+/// Forward a receive() to the data source's owner via the right `send` event: a normal
+/// wl_data_source, or a zwlr_data_control_source if the source came from a data-control
+/// client. Takes ownership of `fd` (queued for SCM_RIGHTS, else closed).
+let private forwardReceive (state: CompositorState) (source: WlDataSource) (mimeType: string) (fd: int) =
+    match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
+    | Some sc ->
+        (match source.DataControlId with
+         | Some dcId -> sc.SendOffset <- sc.SendOffset + WP.encodeZwlrDataControlSourceV1Send (System.Span<byte>(sc.SendBuffer, sc.SendOffset, sc.SendBuffer.Length - sc.SendOffset)) dcId mimeType fd
+         | None -> sc.SendOffset <- Events.dataSourceSend sc.SendBuffer sc.SendOffset source.Id mimeType)
+        sc.FdsToSend.Enqueue(fd)
+    | None -> Native.close fd |> ignore
 
 /// dnd action bitmask values (wl_data_device_manager.dnd_action enum).
 module DndAction =
@@ -316,7 +330,7 @@ let private createDataSource (client: Client) (state: CompositorState) objectId 
         match client.Objects.TryFind objectId with
         | Some (DataDeviceManager v) -> v
         | _ -> 1u
-    let source = { WlDataSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd; Version = managerVersion; Actions = 0u; IsDrag = false }
+    let source = { WlDataSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd; Version = managerVersion; Actions = 0u; IsDrag = false; DataControlId = None }
     client.Objects <- client.Objects.Add(sourceId, DataSourceObj source)
 
 /// wl_data_device_manager.get_data_device (opcode 1)
@@ -344,6 +358,27 @@ let private sourceSetActions (client: Client) (state: CompositorState) objectId 
     | _ -> ()
 
 /// wl_data_device.set_selection (opcode 1)
+/// Send the current (regular) selection to one data-control device as a fresh offer.
+let private sendDcSelectionTo (client: Client) (deviceId: uint32) (state: CompositorState) =
+    match state.CurrentSelection with
+    | Some source ->
+        let offerId = client.NextServerId
+        client.NextServerId <- client.NextServerId + 1u
+        client.Objects <- client.Objects.Add(offerId, DataControlOfferObj source)
+        client.SendOffset <- client.SendOffset + WP.encodeZwlrDataControlDeviceV1DataOffer (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) deviceId offerId
+        for mime in source.MimeTypes do
+            client.SendOffset <- client.SendOffset + WP.encodeZwlrDataControlOfferV1Offer (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) offerId mime
+        client.SendOffset <- client.SendOffset + WP.encodeZwlrDataControlDeviceV1Selection (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) deviceId offerId
+    | None ->
+        client.SendOffset <- client.SendOffset + WP.encodeZwlrDataControlDeviceV1Selection (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) deviceId 0u
+
+/// Notify every data-control device of a (regular) selection change — the "watch". Writes
+/// to other clients' buffers; the per-message cross-client flush delivers them.
+let notifyDataControl (state: CompositorState) =
+    for c in state.Clients do
+        let deviceIds = c.Objects |> Map.toSeq |> Seq.choose (fun (id, o) -> match o with DataControlDeviceObj -> Some id | _ -> None) |> Seq.toList
+        for devId in deviceIds do sendDcSelectionTo c devId state
+
 let private setSelection (client: Client) (state: CompositorState) objectId (source: uint32 option) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceObj device) ->
@@ -358,23 +393,17 @@ let private setSelection (client: Client) (state: CompositorState) objectId (sou
                 state.CurrentSelection <- Some src
                 printfn "[clipboard] Selection set, mime types: %A" src.MimeTypes
             | _ -> ()
+        notifyDataControl state  // wake any clipboard-manager watchers
     | _ -> ()
 
 /// wl_data_offer.receive (opcode 1) - fd comes from client; forward to the source.
 let private offerReceive (client: Client) (state: CompositorState) objectId (mimeType: string) fd =
-    printfn "[clipboard] data_offer.receive mime=%s fd=%d" mimeType fd
     match client.Objects.TryFind objectId with
     | Some (DataOfferObj offer) ->
         match offer.Source with
-        | Some source ->
-            match clientByFd state source.OwnerClientFd with
-            | Some sourceClient ->
-                printfn "[clipboard] Forwarding to source client fd=%d" sourceClient.Fd
-                sourceClient.SendOffset <- Events.dataSourceSend sourceClient.SendBuffer sourceClient.SendOffset source.Id mimeType
-                sourceClient.FdsToSend.Enqueue(fd)
-            | None -> printfn "[clipboard] Source client not found"; Native.close fd |> ignore
-        | None -> printfn "[clipboard] Offer has no source"; Native.close fd |> ignore
-    | _ -> printfn "[clipboard] Offer not found"; Native.close fd |> ignore
+        | Some source -> forwardReceive state source mimeType fd
+        | None -> Native.close fd |> ignore
+    | _ -> Native.close fd |> ignore
 
 /// wl_data_device.start_drag (opcode 0): source(nullable), origin, icon(nullable), serial
 let private startDrag (client: Client) (state: CompositorState) (sourceId: uint32 option) (originId: uint32) (iconId: uint32 option) (serial: uint32) =
@@ -492,8 +521,30 @@ let private primaryOfferReceive (client: Client) (state: CompositorState) object
         | None -> printfn "[primary-selection] Offer has no source"; Native.close fd |> ignore
     | _ -> printfn "[primary-selection] Offer not found"; Native.close fd |> ignore
 
-/// Dispatch a data_device(_manager)/data_source/data_offer or primary-selection
-/// request. Registered into CompositorState.DataDispatch; called by the dispatcher.
+// --- wlr data-control (clipboard managers, focus-independent) ---
+
+let private dcCreateDataSource (client: Client) (state: CompositorState) (id: uint32) =
+    let source = { WlDataSource.Id = id; MimeTypes = []; OwnerClientFd = client.Fd; Version = 1u; Actions = 0u; IsDrag = false; DataControlId = Some id }
+    client.Objects <- client.Objects.Add(id, DataControlSourceObj source)
+
+let private dcSourceOffer (client: Client) objectId (mimeType: string) =
+    match client.Objects.TryFind objectId with
+    | Some (DataControlSourceObj source) -> source.MimeTypes <- mimeType :: source.MimeTypes
+    | _ -> ()
+
+let private dcSetSelection (client: Client) (state: CompositorState) (source: uint32 option) =
+    (match source with
+     | Some sid -> match client.Objects.TryFind sid with Some (DataControlSourceObj src) -> state.CurrentSelection <- Some src | _ -> ()
+     | None -> state.CurrentSelection <- None)
+    notifyDataControl state
+
+let private dcOfferReceive (client: Client) (state: CompositorState) objectId (mimeType: string) fd =
+    match client.Objects.TryFind objectId with
+    | Some (DataControlOfferObj source) -> forwardReceive state source mimeType fd
+    | _ -> Native.close fd |> ignore
+
+/// Dispatch a data_device(_manager)/data_source/data_offer, primary-selection, or
+/// data-control request. Registered into CompositorState.DataDispatch.
 let private dataDispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceManager _) ->
@@ -540,6 +591,28 @@ let private dataDispatch (client: Client) (state: CompositorState) (objectId: ui
             if client.ReceivedFds.Count > 0 then primaryOfferReceive client state objectId mime (client.ReceivedFds.Dequeue())
             else printfn "[proto] primary offer.receive missing fd"
         | Some Composit.WlProtocol.ZwpPrimarySelectionOfferV1Request.Destroy | None -> ()
+    | Some DataControlManager ->
+        match WP.decodeZwlrDataControlManagerV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (WP.ZwlrDataControlManagerV1Request.CreateDataSource id) -> dcCreateDataSource client state id
+        | Some (WP.ZwlrDataControlManagerV1Request.GetDataDevice(id, _seat)) ->
+            client.Objects <- client.Objects.Add(id, DataControlDeviceObj)
+            sendDcSelectionTo client id state
+        | Some WP.ZwlrDataControlManagerV1Request.Destroy | None -> ()
+    | Some DataControlDeviceObj ->
+        match WP.decodeZwlrDataControlDeviceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (WP.ZwlrDataControlDeviceV1Request.SetSelection source) -> dcSetSelection client state source
+        | Some (WP.ZwlrDataControlDeviceV1Request.SetPrimarySelection _) -> ()  // primary via data-control: not yet wired
+        | Some WP.ZwlrDataControlDeviceV1Request.Destroy | None -> ()
+    | Some (DataControlSourceObj _) ->
+        match WP.decodeZwlrDataControlSourceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (WP.ZwlrDataControlSourceV1Request.Offer mime) -> dcSourceOffer client objectId mime
+        | Some WP.ZwlrDataControlSourceV1Request.Destroy | None -> ()
+    | Some (DataControlOfferObj _) ->
+        match WP.decodeZwlrDataControlOfferV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (WP.ZwlrDataControlOfferV1Request.Receive(mime, _fd)) ->
+            if client.ReceivedFds.Count > 0 then dcOfferReceive client state objectId mime (client.ReceivedFds.Dequeue())
+            else printfn "[data-control] receive missing fd"
+        | Some WP.ZwlrDataControlOfferV1Request.Destroy | None -> ()
     | _ -> ()
 
 /// Register this module's request handling into the compositor. Call once at startup.
