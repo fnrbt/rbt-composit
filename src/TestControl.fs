@@ -334,7 +334,8 @@ type TestControlServer(port: int, handlers: CommandHandlers) =
         if running then ()
         else
             try
-                let l = TcpListener(IPAddress.Any, port)
+                // Loopback only: this control socket has launch_program (host RCE) — never expose it.
+                let l = TcpListener(IPAddress.Loopback, port)
                 l.Start()
                 listener <- Some l
                 running <- true

@@ -158,6 +158,16 @@ function connect() {
   ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
+    // Authenticate FIRST: the compositor sends no video / accepts no input until the
+    // first frame is [0xFA, ...token]. Token comes from ?token= (the session secret).
+    {
+      const token = urlParams.get('token') || '';
+      const tb = new TextEncoder().encode(token);
+      const authFrame = new Uint8Array(1 + tb.length);
+      authFrame[0] = 0xFA;
+      authFrame.set(tb, 1);
+      ws.send(authFrame);
+    }
     statusEl.textContent = 'Connected - waiting for video...';
     connected = true;
     decoderErrorCount = 0;
