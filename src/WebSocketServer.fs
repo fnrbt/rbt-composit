@@ -168,6 +168,29 @@ type WsServer(port: int, webContent: string) =
         else
             (Encoding.UTF8.GetString(buf, 0, totalRead), Array.empty)
 
+    /// Access token: a request must carry ?token=<secret> matching the secret in
+    /// $HOME/.compositor.token (the session's container/desktop credential). Read fresh each
+    /// time so it can be created/rotated without restarting. No file/empty -> deny (fail closed).
+    let accessTokenPath =
+        let home =
+            match System.Environment.GetEnvironmentVariable "HOME" with
+            | null | "" -> System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile
+            | h -> h
+        System.IO.Path.Combine(home, ".compositor.token")
+
+    let isAuthorized (requestTarget: string) =
+        let expected = try (System.IO.File.ReadAllText accessTokenPath).Trim() with _ -> ""
+        if expected = "" then false
+        else
+            let qi = requestTarget.IndexOf('?')
+            let query = if qi >= 0 then requestTarget.Substring(qi + 1) else ""
+            query.Split('&') |> Array.exists (fun kv -> kv.StartsWith("token=") && kv.Substring(6) = expected)
+
+    /// Compare a token presented in the WebSocket auth frame against the secret file.
+    let tokenMatches (provided: string) =
+        let expected = try (System.IO.File.ReadAllText accessTokenPath).Trim() with _ -> ""
+        expected <> "" && provided = expected
+
     /// Handle HTTP request and potentially upgrade to WebSocket
     let rec handleConnection (tcp: TcpClient) =
         tcp.NoDelay <- true
@@ -214,11 +237,15 @@ type WsServer(port: int, webContent: string) =
                         KeyframeRequestCount = 0
                         Lock = obj()
                     }
-                    clients.Add(client)
-                    keyframeNeeded <- true
-                    printfn "[ws] Client connected from %A (requesting keyframe)" tcp.Client.RemoteEndPoint
-
+                    // NB: not added to the broadcast list yet — handleWsClient does that
+                    // only after the first frame authenticates (so no video leaks pre-auth).
                     handleWsClient client
+
+                elif requestLine.StartsWith("POST ") && requestPath = "/input" && not (isAuthorized requestTarget) then
+                    let response = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"
+                    let responseBytes = Encoding.UTF8.GetBytes(response)
+                    (try stream.Write(responseBytes, 0, responseBytes.Length) with _ -> ())
+                    tcp.Close()
 
                 elif requestLine.StartsWith("POST ") && requestPath = "/input" then
                     // Read Content-Length header
@@ -282,6 +309,20 @@ type WsServer(port: int, webContent: string) =
             try tcp.Close() with _ -> ()
 
     and handleWsClient (client: WsClient) =
+        // First frame must authenticate: binary [0xFA, ...token]. Until then the client is
+        // NOT in the broadcast list, so it receives no video and sends no input.
+        let authed =
+            match WsFrame.readFrame client.Stream with
+            | Some (WsFrame.OpBinary, payload) when payload.Length >= 1 && payload.[0] = 0xFAuy ->
+                tokenMatches (Encoding.UTF8.GetString(payload, 1, payload.Length - 1).Trim())
+            | _ -> false
+        if not authed then
+            printfn "[ws] Client rejected from %A (bad/missing auth token)" client.Socket.Client.RemoteEndPoint
+            try client.Socket.Close() with _ -> ()
+        else
+        clients.Add(client)
+        keyframeNeeded <- true
+        printfn "[ws] Client authenticated + connected from %A" client.Socket.Client.RemoteEndPoint
         try
             while client.Active && running do
                 match WsFrame.readFrame client.Stream with
