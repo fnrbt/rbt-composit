@@ -18,6 +18,7 @@
     <Compile Include="src/Desktop/DataExchange.fs" />
     <Compile Include="src/Desktop/Activation.fs" />
     <Compile Include="src/Desktop/ForeignToplevel.fs" />
+    <Compile Include="src/Desktop/InputMethod.fs" />
     <Compile Include="src/WindowDecorations.fs" />
     <Compile Include="src/Ui/Reactive.fs" />
     <Compile Include="src/Ui/Widget.fs" />
