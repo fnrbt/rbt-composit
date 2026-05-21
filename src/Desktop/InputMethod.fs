@@ -97,8 +97,13 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
         match Composit.WlProtocol.decodeZwpVirtualKeyboardV1Request span (int opcode) with
         | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Key(time, key, st)) -> state.PendingVirtualInput.Enqueue(VKey(time, key, st = 1u))
         | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Modifiers(dep, lat, lck, grp)) -> state.PendingVirtualInput.Enqueue(VMods(dep, lat, lck, grp))
-        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Keymap _) ->
-            if client.ReceivedFds.Count > 0 then Native.close (client.ReceivedFds.Dequeue()) |> ignore
+        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Keymap(_format, _fd, size)) ->
+            // keep the client's keymap so the main loop can forward it to the focused
+            // surface (lets wtype etc. map their custom keycodes correctly).
+            if client.ReceivedFds.Count > 0 then
+                let realFd = client.ReceivedFds.Dequeue()
+                (match state.VirtualKeymap with Some (old, _) -> Native.close old |> ignore | None -> ())
+                state.VirtualKeymap <- Some (realFd, size)
         | Some Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy | None -> client.Objects <- client.Objects.Remove(objectId)
     | _ -> ()
 

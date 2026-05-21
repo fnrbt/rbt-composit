@@ -49,6 +49,9 @@ module Native =
     extern int close(int fd)
 
     [<DllImport("libc")>]
+    extern int dup(int fd)
+
+    [<DllImport("libc")>]
     extern int poll(nativeint fds, uint32 nfds, int timeout)
 
     // CMSG helpers for receiving file descriptors
@@ -139,6 +142,9 @@ type Server = {
     mutable SuperPressed: bool
     /// XKB modifier depressed bitmask (for WS keyboard path)
     mutable ModifiersDepressed: uint32
+    /// True while the focused client has been switched to a virtual keyboard's keymap;
+    /// the next real key restores the compositor keymap.
+    mutable FocusKeymapIsVirtual: bool
     /// Built-in app windows
     AppWindows: AppWindowManager
     /// Unified z-order for all windows, first = front/top
@@ -3090,6 +3096,9 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         | _ -> false
     if sameWindow then () else
 
+    // The newly-focused client uses its own (compositor) keymap by default.
+    server.FocusKeymapIsVirtual <- false
+
     // Leave old Wayland window
     match oldFocus with
     | Some (WaylandWindow oldTl) ->
@@ -3241,8 +3250,31 @@ let routeKeyToIme (server: Server) (time: uint32) (keycode: uint32) (pressed: bo
 /// THE keyboard routing chokepoint: send a key (and, if changed, modifiers) to the active
 /// target. Routing ladder lives here once — a global mode like a session lock slots in as
 /// one branch. (IME modifiers via the grab are a future refinement.)
+/// Send a keymap (fd via SCM_RIGHTS — ownership transferred) to the focused client's
+/// wl_keyboard. Used to forward a virtual keyboard's keymap and to restore the compositor's.
+let sendKeymapToFocused (server: Server) (fd: int) (size: uint32) =
+    match server.CompositorState.FocusedSurface with
+    | Some surface ->
+        match findClientForSurface server.CompositorState.Clients surface with
+        | Some client ->
+            match findKeyboardForClient client with
+            | Some kb ->
+                flushClient client  // flush any pending events first (plain, no fd)
+                let len = Seat.KeyboardEvents.keymap client.SendBuffer 0 kb.Id 1u size
+                sendToClientWithFd client.Fd client.SendBuffer len fd  // SCM_RIGHTS; closes our fd copy
+                client.SendOffset <- 0
+            | None -> Native.close fd |> ignore
+        | None -> Native.close fd |> ignore
+    | None -> Native.close fd |> ignore
+
 let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) (modsChanged: bool) =
     let st = server.CompositorState
+    // A real key arrived: if the focused surface was switched to a virtual keyboard's
+    // keymap, restore the compositor keymap first so this key maps correctly.
+    if server.FocusKeymapIsVirtual then
+        let fd, size = createKeymapFd ()
+        if fd >= 0 then sendKeymapToFocused server fd size
+        server.FocusKeymapIsVirtual <- false
     if routeKeyToIme server time keycode pressed then ()
     // future: elif locked then -> lock surface
     else
@@ -3293,6 +3325,15 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
 /// directly, bypassing the IME grab so an IME's pass-through keys reach the app).
 let drainVirtualInput (server: Server) =
     let st = server.CompositorState
+    if st.PendingVirtualInput.Count > 0 then
+        // Forward the virtual keyboard's keymap to the focused surface (once) so its
+        // injected keycodes map correctly; deliverKey restores ours on the next real key.
+        match st.VirtualKeymap with
+        | Some (vfd, vsize) when not server.FocusKeymapIsVirtual ->
+            let dupFd = Native.dup vfd
+            if dupFd >= 0 then sendKeymapToFocused server dupFd vsize
+            server.FocusKeymapIsVirtual <- true
+        | _ -> ()
     while st.PendingVirtualInput.Count > 0 do
         let ev = st.PendingVirtualInput.Dequeue()
         match st.FocusedSurface with
@@ -4947,6 +4988,7 @@ let main argv =
             RepeatInDelay = true
             SuperPressed = false
             ModifiersDepressed = 0u
+            FocusKeymapIsVirtual = false
             AppWindows = AppWindowManager()
             SceneStack = []
             HiddenWindows = []

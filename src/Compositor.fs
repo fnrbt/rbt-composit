@@ -884,6 +884,10 @@ type CompositorState = {
     /// Key/modifier events from virtual keyboards, drained by the main loop into the
     /// focused surface (delivery needs findClientForSurface, which lives in Program.fs).
     PendingVirtualInput: System.Collections.Generic.Queue<VirtualInput>
+    /// Kept-open (fd, byteSize) of the active virtual keyboard's keymap, if it set one.
+    /// The main loop forwards it to the focused surface so injected keys map correctly
+    /// (e.g. wtype), restoring the compositor keymap on the next real key.
+    mutable VirtualKeymap: (int * uint32) option
     /// A surface that requested activation (xdg_activation_v1.activate) and should be
     /// focused+raised by the main loop. The activation handler lives in a module
     /// compiled before Program.fs (which owns setFocus), so it defers via this field.
@@ -954,6 +958,7 @@ module CompositorState =
         ActiveInputMethod = None
         InputMethodDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.InputMethod
         PendingVirtualInput = System.Collections.Generic.Queue<VirtualInput>()
+        VirtualKeymap = None
         PendingActivation = None
         // Idle Inhibit
         IdleInhibitors = []
