@@ -689,6 +689,10 @@ type VirtualInput =
 /// the next input. The main loop toggles Idled (see Composit.Desktop.IdleNotify).
 type WlIdleNotification = { Id: uint32; Timeout: uint32; mutable Idled: bool }
 
+/// An ext_session_lock_v1: while present in CompositorState.SessionLock the session is
+/// locked — the compositor shows only LockSurface and withholds input from apps.
+type WlSessionLock = { Id: uint32; OwnerClientFd: int; mutable LockSurface: WlSurface option; mutable LockedSent: bool }
+
 /// A zwp_input_method_v2: an input-method (IME) bound to a seat. Accumulates the
 /// commit_string/preedit it stages, applied to the focused text_input on `commit`.
 type WlInputMethod = {
@@ -804,6 +808,10 @@ type WlObject =
     // ext-idle-notify (swayidle, screensavers, auto-lock)
     | IdleNotifier
     | IdleNotificationObj of WlIdleNotification
+    // ext-session-lock (swaylock, screen locking)
+    | SessionLockManager
+    | SessionLockObj of WlSessionLock
+    | SessionLockSurfaceObj of WlSessionLock
 
 type Client = {
     Fd: int
@@ -915,6 +923,9 @@ type CompositorState = {
     mutable IdleDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
     /// Unix-ms timestamp of the last keyboard/pointer input (for idle detection).
     mutable LastInputTime: int64
+    /// Set while the session is locked (ext-session-lock). Set by Composit.Desktop.SessionLock.
+    mutable SessionLock: WlSessionLock option
+    mutable SessionLockDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
     /// Kept-open (fd, byteSize) of the active virtual keyboard's keymap, if it set one.
     /// The main loop forwards it to the focused surface so injected keys map correctly
     /// (e.g. wtype), restoring the compositor keymap on the next real key.
@@ -994,6 +1005,8 @@ module CompositorState =
         OutputConfigSerial = 0u
         IdleDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.IdleNotify
         LastInputTime = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        SessionLock = None
+        SessionLockDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.SessionLock
         VirtualKeymap = None
         PendingActivation = None
         // Idle Inhibit
@@ -1713,6 +1726,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 25u "zwlr_output_manager_v1" 2u
         off <- Events.registryGlobal client.SendBuffer off registryId 26u "zwlr_data_control_manager_v1" 2u
         off <- Events.registryGlobal client.SendBuffer off registryId 27u "ext_idle_notifier_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 28u "ext_session_lock_manager_v1" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1807,6 +1821,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, DataControlManager)
         | "ext_idle_notifier_v1" ->
             client.Objects <- client.Objects.Add(newId, IdleNotifier)
+        | "ext_session_lock_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, SessionLockManager)
         | "zwlr_foreign_toplevel_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
@@ -3733,6 +3749,10 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ext-idle-notify — handled in Composit.Desktop.IdleNotify.
         | IdleNotifier | IdleNotificationObj _ ->
             state.IdleDispatch client state objectId opcode payload payloadOff
+
+        // ext-session-lock — handled in Composit.Desktop.SessionLock.
+        | SessionLockManager | SessionLockObj _ | SessionLockSurfaceObj _ ->
+            state.SessionLockDispatch client state objectId opcode payload payloadOff
 
         | Subcompositor ->
             match opcode with
