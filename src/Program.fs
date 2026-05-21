@@ -2503,6 +2503,33 @@ let private renderDecorationFixture (argv: string[]) =
 
 /// Track last cursor shape sent to web clients (avoids redundant messages)
 let mutable private lastSentCursorShape = 255uy
+/// Signature of the last cursor IMAGE sent (buffer id + size + hotspot); "" when shape-mode.
+let mutable private lastCursorSig = ""
+
+/// Extract a cursor surface's pixels as tightly-packed RGBA (from wl_shm BGRA/premult).
+let private cursorRgba (buf: WlBuffer) : byte[] option =
+    let w, h = buf.Width, buf.Height
+    if w <= 0 || h <= 0 || w > 256 || h > 256 then None
+    else
+        let out = Array.zeroCreate<byte> (w * h * 4)
+        match buf.Data with
+        | Some (ShmData(memory, stride)) ->
+            let src = memory.Span
+            for y in 0 .. h - 1 do
+                for x in 0 .. w - 1 do
+                    let s = y * stride + x * 4
+                    let o = (y * w + x) * 4
+                    if s + 3 < src.Length then
+                        out.[o] <- src.[s+2]; out.[o+1] <- src.[s+1]; out.[o+2] <- src.[s]; out.[o+3] <- src.[s+3]
+            Some out
+        | _ when buf.RawData <> 0n ->
+            let src = System.Span<byte>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> buf.RawData), h * w * 4)
+            for y in 0 .. h - 1 do
+                for x in 0 .. w - 1 do
+                    let s = (y * w + x) * 4
+                    out.[s] <- src.[s+2]; out.[s+1] <- src.[s+1]; out.[s+2] <- src.[s]; out.[s+3] <- src.[s+3]
+            Some out
+        | _ -> None
 
 let private wm2MenuHeight (menu: Wm2MenuState) =
     menu.EntryHeight * menu.Items.Length + 13
@@ -2708,21 +2735,33 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
         | _ -> ()
     | _ -> ()
 
-    // Cursor — remoting mode sends shape to web client instead of rendering
+    // Cursor — remoting mode forwards the cursor to the web client (image for app cursor
+    // surfaces, enum shape for wp_cursor_shape / wm2 overrides) instead of rendering it.
     match server.WsServer with
     | Some ws ->
-        let cursorByte =
-            match server.Wm2CursorOverride with
-            | Some shape -> shape
-            | None ->
-                if server.CompositorState.CursorHidden then 0uy
-                else
-                    match server.CompositorState.CurrentCursorShape with
-                    | Some shape -> byte shape
-                    | None -> 1uy  // default arrow
-        if cursorByte <> lastSentCursorShape then
-            ws.SendCursorShape(cursorByte)
-            lastSentCursorShape <- cursorByte
+        let st = server.CompositorState
+        if ws.ConsumeCursorResend() then lastSentCursorShape <- 254uy; lastCursorSig <- ""
+        let sendShape (b: byte) =
+            if b <> lastSentCursorShape then
+                ws.SendCursorShape(b); lastSentCursorShape <- b; lastCursorSig <- ""
+        match server.Wm2CursorOverride with
+        | Some shape -> sendShape shape
+        | None ->
+            if st.CursorHidden then sendShape 0uy
+            else
+                match st.Cursor.Surface with
+                | Some surf when surf.Current.Buffer.IsSome ->
+                    let buf = surf.Current.Buffer.Value
+                    let sg = sprintf "%d:%dx%d:%d,%d" buf.Id buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY
+                    if sg <> lastCursorSig then
+                        match cursorRgba buf with
+                        | Some rgba ->
+                            ws.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
+                            lastCursorSig <- sg
+                            lastSentCursorShape <- 254uy  // force a fresh shape send next time we leave image mode
+                        | None -> ()
+                | _ ->
+                    sendShape (match st.CurrentCursorShape with Some s -> byte s | None -> 1uy)
     | None ->
         // Non-remoting: render cursor in video frame
         match server.CompositorState.Cursor.Surface with
