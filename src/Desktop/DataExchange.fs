@@ -311,9 +311,7 @@ let cancelDrag (state: CompositorState) : Client list =
 // ============================================================================
 
 /// wl_data_device_manager.create_data_source (opcode 0)
-let private createDataSource (client: Client) (state: CompositorState) objectId payload off =
-    let sourceId, _ = readUint32 payload off
-    printfn "[proto] wl_data_device_manager.create_data_source -> %d" sourceId
+let private createDataSource (client: Client) (state: CompositorState) objectId (sourceId: uint32) =
     let managerVersion =
         match client.Objects.TryFind objectId with
         | Some (DataDeviceManager v) -> v
@@ -322,10 +320,7 @@ let private createDataSource (client: Client) (state: CompositorState) objectId 
     client.Objects <- client.Objects.Add(sourceId, DataSourceObj source)
 
 /// wl_data_device_manager.get_data_device (opcode 1)
-let private getDataDevice (client: Client) (state: CompositorState) objectId payload off =
-    let deviceId, off = readUint32 payload off
-    let seatId, _ = readUint32 payload off
-    printfn "[proto] wl_data_device_manager.get_data_device -> %d (seat=%d)" deviceId seatId
+let private getDataDevice (client: Client) (state: CompositorState) objectId (deviceId: uint32) (seatId: uint32) =
     let managerVersion =
         match client.Objects.TryFind objectId with
         | Some (DataDeviceManager v) -> v
@@ -337,15 +332,13 @@ let private getDataDevice (client: Client) (state: CompositorState) objectId pay
     | _ -> printfn "[proto] Seat %d not found" seatId
 
 /// wl_data_source.offer (opcode 0)
-let private sourceOffer (client: Client) (state: CompositorState) objectId payload off =
-    let mimeType, _ = readString payload off
+let private sourceOffer (client: Client) (state: CompositorState) objectId (mimeType: string) =
     match client.Objects.TryFind objectId with
     | Some (DataSourceObj source) -> source.MimeTypes <- mimeType :: source.MimeTypes
     | _ -> ()
 
 /// wl_data_source.set_actions (opcode 2, v3)
-let private sourceSetActions (client: Client) (state: CompositorState) objectId payload off =
-    let actions, _ = readUint32 payload off
+let private sourceSetActions (client: Client) (state: CompositorState) objectId (actions: uint32) =
     match client.Objects.TryFind objectId with
     | Some (DataSourceObj source) -> source.Actions <- actions
     | _ -> ()
@@ -368,8 +361,7 @@ let private setSelection (client: Client) (state: CompositorState) objectId (sou
     | _ -> ()
 
 /// wl_data_offer.receive (opcode 1) - fd comes from client; forward to the source.
-let private offerReceive (client: Client) (state: CompositorState) objectId payload off fd =
-    let mimeType, _ = readString payload off
+let private offerReceive (client: Client) (state: CompositorState) objectId (mimeType: string) fd =
     printfn "[clipboard] data_offer.receive mime=%s fd=%d" mimeType fd
     match client.Objects.TryFind objectId with
     | Some (DataOfferObj offer) ->
@@ -400,12 +392,10 @@ let private startDrag (client: Client) (state: CompositorState) (sourceId: uint3
     | None -> printfn "[dnd] start_drag: origin surface %d not found" originId
 
 /// wl_data_offer.accept (opcode 0): serial, mime_type (nullable)
-let private offerAccept (client: Client) (state: CompositorState) objectId payload off =
-    let _serial, off = readUint32 payload off
-    let mime, _ = readString payload off
+let private offerAccept (client: Client) (state: CompositorState) objectId (mime: string option) =
     match client.Objects.TryFind objectId with
     | Some (DataOfferObj offer) when offer.IsDrag ->
-        offer.Accepted <- if System.String.IsNullOrEmpty mime then None else Some mime
+        offer.Accepted <- match mime with Some m when m <> "" -> Some m | _ -> None
         match offer.Source with
         | Some source ->
             match clientByFd state source.OwnerClientFd with
@@ -415,9 +405,7 @@ let private offerAccept (client: Client) (state: CompositorState) objectId paylo
     | _ -> ()
 
 /// wl_data_offer.set_actions (opcode 4, v3): dnd_actions, preferred_action
-let private offerSetActions (client: Client) (state: CompositorState) objectId payload off =
-    let actions, off = readUint32 payload off
-    let preferred, _ = readUint32 payload off
+let private offerSetActions (client: Client) (state: CompositorState) objectId (actions: uint32) (preferred: uint32) =
     match client.Objects.TryFind objectId with
     | Some (DataOfferObj offer) when offer.IsDrag ->
         offer.DestActions <- actions
@@ -435,7 +423,7 @@ let private offerSetActions (client: Client) (state: CompositorState) objectId p
     | _ -> ()
 
 /// wl_data_offer.finish (opcode 3, v3)
-let private offerFinish (client: Client) (state: CompositorState) objectId payload off =
+let private offerFinish (client: Client) (state: CompositorState) objectId =
     match client.Objects.TryFind objectId with
     | Some (DataOfferObj offer) when offer.IsDrag ->
         match offer.Source with
@@ -453,15 +441,12 @@ let private offerFinish (client: Client) (state: CompositorState) objectId paylo
 // --- primary selection (zwp_primary_selection_v1) ---
 
 /// zwp_primary_selection_device_manager_v1.create_source (opcode 0)
-let private primaryCreateSource (client: Client) (state: CompositorState) objectId payload off =
-    let sourceId, _ = readUint32 payload off
+let private primaryCreateSource (client: Client) (state: CompositorState) objectId (sourceId: uint32) =
     let source = { WlPrimarySelectionSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
     client.Objects <- client.Objects.Add(sourceId, PrimarySelectionSourceObj source)
 
 /// zwp_primary_selection_device_manager_v1.get_device (opcode 1)
-let private primaryGetDevice (client: Client) (state: CompositorState) objectId payload off =
-    let deviceId, off = readUint32 payload off
-    let seatId, _ = readUint32 payload off
+let private primaryGetDevice (client: Client) (state: CompositorState) objectId (deviceId: uint32) (seatId: uint32) =
     match client.Objects.TryFind seatId with
     | Some (SeatObj seat) ->
         let device = { WlPrimarySelectionDevice.Id = deviceId; Seat = seat; Selection = None }
@@ -469,32 +454,30 @@ let private primaryGetDevice (client: Client) (state: CompositorState) objectId 
     | _ -> printfn "[primary-selection] Seat %d not found" seatId
 
 /// zwp_primary_selection_source_v1.offer (opcode 0)
-let private primarySourceOffer (client: Client) (state: CompositorState) objectId payload off =
-    let mimeType, _ = readString payload off
+let private primarySourceOffer (client: Client) (state: CompositorState) objectId (mimeType: string) =
     match client.Objects.TryFind objectId with
     | Some (PrimarySelectionSourceObj source) -> source.MimeTypes <- mimeType :: source.MimeTypes
     | _ -> ()
 
 /// zwp_primary_selection_device_v1.set_selection (opcode 0)
-let private primarySetSelection (client: Client) (state: CompositorState) objectId payload off =
-    let sourceId, _off = readUint32 payload off
+let private primarySetSelection (client: Client) (state: CompositorState) objectId (source: uint32 option) =
     match client.Objects.TryFind objectId with
     | Some (PrimarySelectionDeviceObj device) ->
-        if sourceId = 0u then
+        match source with
+        | None ->
             device.Selection <- None
             state.CurrentPrimarySelection <- None
-        else
+        | Some sourceId ->
             match client.Objects.TryFind sourceId with
-            | Some (PrimarySelectionSourceObj source) ->
-                device.Selection <- Some source
-                state.CurrentPrimarySelection <- Some source
-                printfn "[primary-selection] Selection set, mime types: %A" source.MimeTypes
+            | Some (PrimarySelectionSourceObj src) ->
+                device.Selection <- Some src
+                state.CurrentPrimarySelection <- Some src
+                printfn "[primary-selection] Selection set, mime types: %A" src.MimeTypes
             | _ -> ()
     | _ -> ()
 
 /// zwp_primary_selection_offer_v1.receive (opcode 0) - forward fd to the source.
-let private primaryOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
-    let mimeType, _ = readString payload off
+let private primaryOfferReceive (client: Client) (state: CompositorState) objectId (mimeType: string) fd =
     printfn "[primary-selection] offer.receive mime=%s fd=%d" mimeType fd
     match client.Objects.TryFind objectId with
     | Some (PrimarySelectionOfferObj offer) ->
@@ -514,10 +497,10 @@ let private primaryOfferReceive (client: Client) (state: CompositorState) object
 let private dataDispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceManager _) ->
-        match opcode with
-        | 0us -> createDataSource client state objectId payload off
-        | 1us -> getDataDevice client state objectId payload off
-        | _ -> printfn "[proto] Unknown wl_data_device_manager opcode %d" opcode
+        match Composit.WlProtocol.decodeWlDataDeviceManagerRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.WlDataDeviceManagerRequest.CreateDataSource id) -> createDataSource client state objectId id
+        | Some (Composit.WlProtocol.WlDataDeviceManagerRequest.GetDataDevice(id, seat)) -> getDataDevice client state objectId id seat
+        | None -> ()
     | Some (DataDeviceObj _) ->
         // requests decoded by the XML-generated Composit.WlProtocol
         match Composit.WlProtocol.decodeWlDataDeviceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
@@ -525,44 +508,38 @@ let private dataDispatch (client: Client) (state: CompositorState) (objectId: ui
         | Some (Composit.WlProtocol.WlDataDeviceRequest.SetSelection(source, _serial)) -> setSelection client state objectId source
         | Some Composit.WlProtocol.WlDataDeviceRequest.Release | None -> ()
     | Some (DataSourceObj _) ->
-        match opcode with
-        | 0us -> sourceOffer client state objectId payload off
-        | 1us -> ()  // destroy
-        | 2us -> sourceSetActions client state objectId payload off
-        | _ -> printfn "[proto] Unknown wl_data_source opcode %d" opcode
+        match Composit.WlProtocol.decodeWlDataSourceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.WlDataSourceRequest.Offer mime) -> sourceOffer client state objectId mime
+        | Some (Composit.WlProtocol.WlDataSourceRequest.SetActions actions) -> sourceSetActions client state objectId actions
+        | Some Composit.WlProtocol.WlDataSourceRequest.Destroy | None -> ()
     | Some (DataOfferObj _) ->
-        match opcode with
-        | 0us -> offerAccept client state objectId payload off
-        | 1us ->     // receive - fd via SCM_RIGHTS
-            if client.ReceivedFds.Count > 0 then offerReceive client state objectId payload off (client.ReceivedFds.Dequeue())
+        match Composit.WlProtocol.decodeWlDataOfferRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.WlDataOfferRequest.Accept(_serial, mime)) -> offerAccept client state objectId mime
+        | Some (Composit.WlProtocol.WlDataOfferRequest.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS, not the payload
+            if client.ReceivedFds.Count > 0 then offerReceive client state objectId mime (client.ReceivedFds.Dequeue())
             else printfn "[proto] data_offer.receive missing fd"
-        | 2us -> ()  // destroy
-        | 3us -> offerFinish client state objectId payload off
-        | 4us -> offerSetActions client state objectId payload off
-        | _ -> printfn "[proto] Unknown wl_data_offer opcode %d" opcode
+        | Some Composit.WlProtocol.WlDataOfferRequest.Finish -> offerFinish client state objectId
+        | Some (Composit.WlProtocol.WlDataOfferRequest.SetActions(actions, preferred)) -> offerSetActions client state objectId actions preferred
+        | Some Composit.WlProtocol.WlDataOfferRequest.Destroy | None -> ()
     | Some (PrimarySelectionDeviceManager) ->
-        match opcode with
-        | 0us -> primaryCreateSource client state objectId payload off
-        | 1us -> primaryGetDevice client state objectId payload off
-        | 2us -> ()  // destroy
-        | _ -> printfn "[proto] Unknown zwp_primary_selection_device_manager_v1 opcode %d" opcode
+        match Composit.WlProtocol.decodeZwpPrimarySelectionDeviceManagerV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.CreateSource id) -> primaryCreateSource client state objectId id
+        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.GetDevice(id, seat)) -> primaryGetDevice client state objectId id seat
+        | Some Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.Destroy | None -> ()
     | Some (PrimarySelectionDeviceObj _) ->
-        match opcode with
-        | 0us -> primarySetSelection client state objectId payload off  // set_selection
-        | 1us -> ()  // destroy
-        | _ -> printfn "[proto] Unknown zwp_primary_selection_device_v1 opcode %d" opcode
+        match Composit.WlProtocol.decodeZwpPrimarySelectionDeviceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceV1Request.SetSelection(source, _serial)) -> primarySetSelection client state objectId source
+        | Some Composit.WlProtocol.ZwpPrimarySelectionDeviceV1Request.Destroy | None -> ()
     | Some (PrimarySelectionSourceObj _) ->
-        match opcode with
-        | 0us -> primarySourceOffer client state objectId payload off
-        | 1us -> ()  // destroy
-        | _ -> printfn "[proto] Unknown zwp_primary_selection_source_v1 opcode %d" opcode
+        match Composit.WlProtocol.decodeZwpPrimarySelectionSourceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.ZwpPrimarySelectionSourceV1Request.Offer mime) -> primarySourceOffer client state objectId mime
+        | Some Composit.WlProtocol.ZwpPrimarySelectionSourceV1Request.Destroy | None -> ()
     | Some (PrimarySelectionOfferObj _) ->
-        match opcode with
-        | 0us ->     // receive - fd via SCM_RIGHTS
-            if client.ReceivedFds.Count > 0 then primaryOfferReceive client state objectId payload off (client.ReceivedFds.Dequeue())
+        match Composit.WlProtocol.decodeZwpPrimarySelectionOfferV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.ZwpPrimarySelectionOfferV1Request.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS
+            if client.ReceivedFds.Count > 0 then primaryOfferReceive client state objectId mime (client.ReceivedFds.Dequeue())
             else printfn "[proto] primary offer.receive missing fd"
-        | 1us -> ()  // destroy
-        | _ -> printfn "[proto] Unknown zwp_primary_selection_offer_v1 opcode %d" opcode
+        | Some Composit.WlProtocol.ZwpPrimarySelectionOfferV1Request.Destroy | None -> ()
     | _ -> ()
 
 /// Register this module's request handling into the compositor. Call once at startup.

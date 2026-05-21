@@ -95,29 +95,27 @@ let private requestClose (state: CompositorState) (toplevelUid: int) =
 
 /// Dispatch foreign-toplevel-management requests.
 let private foreignDispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
+    let span = System.ReadOnlySpan<byte>(payload, off, payload.Length - off)
     match client.Objects.TryFind objectId with
     | Some ForeignToplevelManager ->
-        match opcode with
-        | 0us ->
-            // stop: acknowledge with `finished` and stop tracking this manager + its
-            // handles (clients like wlrctl block until they receive `finished`).
+        match Composit.WlProtocol.decodeZwlrForeignToplevelManagerV1Request span (int opcode) with
+        | Some Composit.WlProtocol.ZwlrForeignToplevelManagerV1Request.Stop ->
+            // acknowledge with `finished` and stop tracking this manager + its handles
+            // (clients like wlrctl block until they receive `finished`).
             client.SendOffset <- Events.foreignToplevelManagerFinished client.SendBuffer client.SendOffset objectId
             client.Objects <-
                 client.Objects
                 |> Map.filter (fun _ o -> match o with ForeignToplevelManager | ForeignToplevelHandleObj _ -> false | _ -> true)
-        | _ -> printfn "[proto] Unknown zwlr_foreign_toplevel_manager_v1 opcode %d" opcode
+        | None -> ()
     | Some (ForeignToplevelHandleObj h) ->
-        // requests: set_maximized=0, unset_maximized=1, set_minimized=2, unset_minimized=3,
-        // activate=4, close=5, set_rectangle=6, destroy=7, set_fullscreen=8, unset_fullscreen=9
-        match opcode with
-        | 4us ->  // activate(seat) → focus the toplevel (deferred to main loop)
+        match Composit.WlProtocol.decodeZwlrForeignToplevelHandleV1Request span (int opcode) with
+        | Some (Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Activate _seat) ->  // focus (deferred to main loop)
             match state.Toplevels |> List.tryFind (fun tl -> tl.Uid = h.ToplevelUid) with
             | Some tl -> printfn "[foreign-toplevel] activate uid=%d" h.ToplevelUid; state.PendingActivation <- Some tl.XdgSurface.Surface
             | None -> ()
-        | 5us -> printfn "[foreign-toplevel] close uid=%d" h.ToplevelUid; requestClose state h.ToplevelUid
-        | 7us -> client.Objects <- client.Objects.Remove(objectId)  // destroy
-        | 0us | 1us | 2us | 3us | 6us | 8us | 9us -> ()  // max/min/fullscreen/rectangle: not yet implemented
-        | _ -> printfn "[proto] Unknown zwlr_foreign_toplevel_handle_v1 opcode %d" opcode
+        | Some Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Close -> printfn "[foreign-toplevel] close uid=%d" h.ToplevelUid; requestClose state h.ToplevelUid
+        | Some Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Destroy -> client.Objects <- client.Objects.Remove(objectId)
+        | Some _ | None -> ()  // max/min/fullscreen/rectangle: not yet implemented
     | _ -> ()
 
 let register (state: CompositorState) =
