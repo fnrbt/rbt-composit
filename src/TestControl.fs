@@ -91,6 +91,11 @@ type CommandHandlers = {
     Click: int * int -> Result<unit, string>
     /// Move mouse to screen coordinates
     MoveMouse: int * int -> Result<unit, string>
+    /// Press the left mouse button at screen coordinates (without releasing).
+    /// Used together with MoveMouse + MouseUp to drive drag-and-drop.
+    MouseDown: int * int -> Result<unit, string>
+    /// Release the left mouse button at screen coordinates.
+    MouseUp: int * int -> Result<unit, string>
     /// Press a key (keycode)
     KeyPress: uint32 -> Result<unit, string>
     /// Release a key (keycode)
@@ -170,6 +175,22 @@ let private processCommand (handlers: CommandHandlers) (request: CommandRequest)
             match parseArgs<{| x: int; y: int |}> request.Args with
             | Ok args ->
                 match handlers.MoveMouse(args.x, args.y) with
+                | Ok () -> successUnit()
+                | Error e -> failure e
+            | Error e -> failure e
+
+        | "mousedown" | "mouse_down" ->
+            match parseArgs<{| x: int; y: int |}> request.Args with
+            | Ok args ->
+                match handlers.MouseDown(args.x, args.y) with
+                | Ok () -> successUnit()
+                | Error e -> failure e
+            | Error e -> failure e
+
+        | "mouseup" | "mouse_up" ->
+            match parseArgs<{| x: int; y: int |}> request.Args with
+            | Ok args ->
+                match handlers.MouseUp(args.x, args.y) with
                 | Ok () -> successUnit()
                 | Error e -> failure e
             | Error e -> failure e
@@ -359,6 +380,8 @@ let defaultHandlers () : CommandHandlers = {
     Screenshot = fun _ -> Error "Not implemented"
     Click = fun _ -> Error "Not implemented"
     MoveMouse = fun _ -> Error "Not implemented"
+    MouseDown = fun _ -> Error "Not implemented"
+    MouseUp = fun _ -> Error "Not implemented"
     KeyPress = fun _ -> Error "Not implemented"
     KeyRelease = fun _ -> Error "Not implemented"
     LaunchProgram = fun _ -> Error "Not implemented"

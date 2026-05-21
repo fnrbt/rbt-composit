@@ -34,20 +34,21 @@ type CrossAlign = CStart | CCenter | CEnd | CStretch
 // =============================================================================
 
 module Colors =
+    let private initialTheme = Theme.currentUiTheme()
     let transparent = Color.rgba 0uy 0uy 0uy 0uy
     let white = Color.white
     let black = Color.black
     let gray = Color.rgb 128uy 128uy 128uy
-    let mutable darkGray = Theme.active.MidShadow
-    let mutable surface = Theme.active.SurfaceColor
-    let mutable surfaceLight = Theme.active.SurfaceLight
-    let mutable primary = Theme.active.PrimaryColor
-    let mutable primaryHover = Theme.active.PrimaryHover
-    let mutable text = Theme.active.TextColor
-    let mutable textDim = Theme.active.TextDimColor
-    let mutable success = Theme.active.SuccessColor
-    let mutable warning = Theme.active.WarningColor
-    let mutable error = Theme.active.ErrorColor
+    let mutable darkGray = initialTheme.MidShadow
+    let mutable surface = initialTheme.SurfaceColor
+    let mutable surfaceLight = initialTheme.SurfaceLight
+    let mutable primary = initialTheme.PrimaryColor
+    let mutable primaryHover = initialTheme.PrimaryHover
+    let mutable text = initialTheme.TextColor
+    let mutable textDim = initialTheme.TextDimColor
+    let mutable success = initialTheme.SuccessColor
+    let mutable warning = initialTheme.WarningColor
+    let mutable error = initialTheme.ErrorColor
 
     let applyTheme (t: Theme.Theme) =
         darkGray <- t.MidShadow
@@ -185,8 +186,8 @@ let divider =
 /// BeOS-style raised 3D button
 let beosButton label onClick =
     let hovered = signal false
-    let t = Theme.active
     dynamic (fun () ->
+        let t = Theme.currentUiTheme()
         let bg = if hovered.Value then t.MidHighlight else t.ControlBg
         hoverable (fun h -> hovered.Value <- h)
             (clickable onClick
@@ -196,7 +197,7 @@ let beosButton label onClick =
 
 /// BeOS-style beveled panel (inset frame around content)
 let beosPanel child =
-    let t = Theme.active
+    let t = Theme.currentUiTheme()
     box t.Shadow (
         Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
             box t.MidShadow (

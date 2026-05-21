@@ -1,0 +1,14 @@
+services:
+  apps:
+    build: .
+    hostname: composit
+    volumes:
+      - /run/user/1002:/run/user/1002
+      - /dev/shm:/dev/shm
+      - home:/home/will
+    environment:
+      - TERM=xterm-256color
+    restart: unless-stopped
+
+volumes:
+  home:

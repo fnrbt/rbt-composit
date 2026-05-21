@@ -11,12 +11,13 @@ open Composit.Ui.Widget
 // =============================================================================
 
 module MenuColors =
-    let mutable menuBg = Theme.active.SurfaceColor
-    let mutable menuBgHover = Theme.active.SurfaceLight
-    let mutable menuBorder = Theme.active.MidShadow
-    let mutable panelBg = Theme.active.PanelBg
-    let mutable separator = Theme.active.MidShadow
-    let mutable accentBlue = Theme.active.PrimaryColor
+    let private initialTheme = Theme.currentUiTheme()
+    let mutable menuBg = initialTheme.SurfaceColor
+    let mutable menuBgHover = initialTheme.SurfaceLight
+    let mutable menuBorder = initialTheme.MidShadow
+    let mutable panelBg = initialTheme.PanelBg
+    let mutable separator = initialTheme.MidShadow
+    let mutable accentBlue = initialTheme.PrimaryColor
 
     let applyTheme (t: Theme.Theme) =
         menuBg <- t.SurfaceColor

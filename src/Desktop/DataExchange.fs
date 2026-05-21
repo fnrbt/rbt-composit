@@ -1,0 +1,579 @@
+/// Composit.Desktop.DataExchange
+///
+/// Owns all desktop data-exchange policy: clipboard / primary-selection, the
+/// drag-and-drop session lifecycle, dnd action negotiation, and fd forwarding.
+/// Composit.Compositor keeps only the wire encoders (Events) and the protocol
+/// dispatcher, which delegates data_device(_manager)/data_source/data_offer
+/// requests here through CompositorState.DataDispatch (registered via `register`).
+///
+/// Functions driven from the main loop that emit events return the list of
+/// clients whose send buffers were written to, so the caller can flush them.
+module Composit.Desktop.DataExchange
+
+open System.Runtime.InteropServices
+open Composit.Compositor
+open Composit.Compositor.Wire
+
+module private Native =
+    [<DllImport("libc")>]
+    extern int close(int fd)
+
+/// dnd action bitmask values (wl_data_device_manager.dnd_action enum).
+module DndAction =
+    let none = 0u
+    let copy = 1u
+    let move = 2u
+    let ask = 4u
+
+/// Negotiate the dnd action from the source's offered actions, the destination's
+/// supported actions, and the destination's preferred action: prefer the dest's
+/// preference when both support it, else copy > move > ask; 0 if no overlap.
+let negotiateDndAction (sourceActions: uint32) (destActions: uint32) (preferred: uint32) =
+    let available = sourceActions &&& destActions
+    if available = 0u then DndAction.none
+    elif available &&& preferred <> 0u then preferred
+    elif available &&& DndAction.copy <> 0u then DndAction.copy
+    elif available &&& DndAction.move <> 0u then DndAction.move
+    else DndAction.ask
+
+/// Find a connected client by its fd.
+let private clientByFd (state: CompositorState) fd =
+    if fd < 0 then None
+    else state.Clients |> List.tryFind (fun c -> c.Fd = fd)
+
+/// Find a client's wl_data_device object, if it created one.
+let private findDataDevice (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, o) -> match o with DataDeviceObj d -> Some d | _ -> None)
+
+/// Find a client's primary-selection device object, if it created one.
+let private findPrimaryDevice (client: Client) =
+    client.Objects
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, o) -> match o with PrimarySelectionDeviceObj d -> Some d | _ -> None)
+
+// ============================================================================
+// Clipboard / primary-selection offer delivery
+// ============================================================================
+
+/// Send the current clipboard selection to a client as a fresh data_offer.
+let sendSelectionOffer (client: Client) (state: CompositorState) =
+    match state.CurrentSelection with
+    | None -> ()
+    | Some source ->
+        match findDataDevice client with
+        | None -> ()
+        | Some device ->
+            let offerId = client.NextServerId
+            client.NextServerId <- client.NextServerId + 1u
+            let offer =
+                { WlDataOffer.Id = offerId
+                  Source = Some source
+                  IsDrag = false
+                  Accepted = None
+                  DestActions = 0u
+                  PreferredAction = 0u }
+            client.Objects <- client.Objects.Add(offerId, DataOfferObj offer)
+
+            let mutable off = client.SendOffset
+            off <- Events.dataDeviceDataOffer client.SendBuffer off device.Id offerId
+            for mime in source.MimeTypes do
+                off <- Events.dataOfferOffer client.SendBuffer off offerId mime
+            off <- Events.dataDeviceSelection client.SendBuffer off device.Id offerId
+            client.SendOffset <- off
+            printfn "[clipboard] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
+
+/// Send the current primary selection to a client as a fresh primary offer.
+let sendPrimarySelectionOffer (client: Client) (state: CompositorState) =
+    match state.CurrentPrimarySelection with
+    | None -> ()
+    | Some source ->
+        match findPrimaryDevice client with
+        | None -> ()
+        | Some dev ->
+            let offerId = client.NextServerId
+            client.NextServerId <- client.NextServerId + 1u
+            let offer = { WlPrimarySelectionOffer.Id = offerId; Source = Some source }
+            client.Objects <- client.Objects.Add(offerId, PrimarySelectionOfferObj offer)
+
+            let mutable off = client.SendOffset
+            off <- Events.primarySelectionDeviceDataOffer client.SendBuffer off dev.Id offerId
+            for mime in source.MimeTypes do
+                off <- Events.primarySelectionOfferOffer client.SendBuffer off offerId mime
+            off <- Events.primarySelectionDeviceSelection client.SendBuffer off dev.Id offerId
+            client.SendOffset <- off
+            printfn "[primary-selection] Sent selection offer to client fd=%d, %d mime types" client.Fd source.MimeTypes.Length
+
+// ============================================================================
+// Drag-and-drop session driving (called from the pointer main loop)
+// ============================================================================
+
+/// True if a drag is in progress and has not yet been dropped. While this
+/// holds, the main loop routes pointer events to the data device instead of
+/// the surface under the cursor (the source holds an implicit grab).
+let isDragGrabbing (state: CompositorState) =
+    match state.ActiveDrag with
+    | Some d -> not d.Dropped
+    | None -> false
+
+let private toFixed (v: int) = v <<< 8  // pixels -> wl_fixed 24.8
+
+/// Send wl_data_device.leave to the client that currently holds the drag offer.
+let private leaveCurrentTarget (state: CompositorState) (drag: DragSession) (touched: System.Collections.Generic.List<Client>) =
+    match clientByFd state drag.CurrentTargetFd with
+    | Some oldc ->
+        match findDataDevice oldc with
+        | Some dev ->
+            oldc.SendOffset <- Events.dataDeviceLeave oldc.SendBuffer oldc.SendOffset dev.Id
+            touched.Add oldc
+        | None -> ()
+    | None -> ()
+    drag.CurrentOffer <- None
+
+/// Create a data_offer for a new target and send data_offer / offer / actions /
+/// enter, establishing it as the current drag target.
+let private enterTarget (state: CompositorState) (drag: DragSession)
+                        (client: Client) (surface: WlSurface) (rx: int) (ry: int)
+                        (touched: System.Collections.Generic.List<Client>) =
+    match findDataDevice client with
+    | Some dev ->
+        let serial = CompositorState.nextSerial state
+        let offerId = client.NextServerId
+        client.NextServerId <- client.NextServerId + 1u
+        let offer =
+            { WlDataOffer.Id = offerId
+              Source = drag.Source
+              IsDrag = true
+              Accepted = None
+              DestActions = 0u
+              PreferredAction = 0u }
+        client.Objects <- client.Objects.Add(offerId, DataOfferObj offer)
+        drag.CurrentOffer <- Some offer
+
+        let mutable off = client.SendOffset
+        off <- Events.dataDeviceDataOffer client.SendBuffer off dev.Id offerId
+        match drag.Source with
+        | Some src ->
+            for mime in src.MimeTypes do
+                off <- Events.dataOfferOffer client.SendBuffer off offerId mime
+            if dev.Version >= 3u then
+                off <- Events.dataOfferSourceActions client.SendBuffer off offerId src.Actions
+            printfn "[dnd] enter target fd=%d devVer=%d sentSourceActions=%d mimes=%d" client.Fd dev.Version src.Actions src.MimeTypes.Length
+        | None -> printfn "[dnd] enter target fd=%d devVer=%d (no source)" client.Fd dev.Version
+        off <- Events.dataDeviceEnter client.SendBuffer off dev.Id serial surface.Id (toFixed rx) (toFixed ry) offerId
+        client.SendOffset <- off
+        touched.Add client
+    | None -> ()
+
+/// Drive an in-progress drag for the surface currently under the pointer.
+/// `target` is the (client, surface, relX, relY) under the pointer, or None
+/// when over no client surface. Returns clients that need flushing.
+let dragMotion (state: CompositorState) (target: (Client * WlSurface * int * int) option) (timeMs: uint32) : Client list =
+    match state.ActiveDrag with
+    | None -> []
+    | Some drag when drag.Dropped -> []
+    | Some drag ->
+        let touched = System.Collections.Generic.List<Client>()
+        let newFd = match target with Some (c, _, _, _) -> c.Fd | None -> -1
+        if newFd <> drag.CurrentTargetFd then
+            // Target changed: leave the old one, enter the new one.
+            if drag.CurrentTargetFd >= 0 then leaveCurrentTarget state drag touched
+            drag.CurrentTargetFd <- newFd
+            match target with
+            | Some (client, surface, rx, ry) -> enterTarget state drag client surface rx ry touched
+            | None -> ()
+        else
+            // Same target: forward motion.
+            match target with
+            | Some (client, _, rx, ry) ->
+                match findDataDevice client with
+                | Some dev ->
+                    client.SendOffset <- Events.dataDeviceMotion client.SendBuffer client.SendOffset dev.Id timeMs (toFixed rx) (toFixed ry)
+                    touched.Add client
+                | None -> ()
+            | None -> ()
+        List.ofSeq touched
+
+/// Notify the source (if any) that the drag was cancelled, and end the session.
+let private cancelToSource (state: CompositorState) (drag: DragSession) (touched: System.Collections.Generic.List<Client>) =
+    match drag.Source with
+    | Some src ->
+        match clientByFd state src.OwnerClientFd with
+        | Some sc ->
+            sc.SendOffset <- Events.dataSourceCancelled sc.SendBuffer sc.SendOffset src.Id
+            touched.Add sc
+        | None -> ()
+        src.IsDrag <- false
+    | None -> ()
+
+/// Handle the pointer button release that ends a drag. If the current target
+/// accepted a mime type, send drop (and dnd_drop_performed to a v3 source) and
+/// keep the session alive until the destination calls finish; otherwise leave
+/// the target and cancel the source. Returns clients that need flushing.
+let dragDrop (state: CompositorState) (timeMs: uint32) : Client list =
+    ignore timeMs
+    match state.ActiveDrag with
+    | None -> []
+    | Some drag when drag.Dropped -> []
+    | Some drag ->
+        let touched = System.Collections.Generic.List<Client>()
+        let targetClient = clientByFd state drag.CurrentTargetFd
+        // A drop is valid when the destination signalled willingness, either by
+        // accepting a mime type (v1) or by a non-none negotiated action (v3).
+        let accepted =
+            match drag.CurrentOffer with
+            | Some o -> o.Accepted.IsSome || drag.SelectedAction <> 0u
+            | None -> false
+        printfn "[dnd] drop: targetFd=%d accepted=%b selectedAction=%d" drag.CurrentTargetFd accepted drag.SelectedAction
+        match targetClient with
+        | Some client when accepted ->
+            // Commit a concrete action before the drop. If negotiation produced
+            // none (e.g. the destination accepted the mime but never set actions),
+            // fall back to copy/move from the source so the source will actually
+            // transfer the data rather than treat the drop as cancelled.
+            let srcActions = match drag.Source with Some s -> s.Actions | None -> 0u
+            let finalAction =
+                if drag.SelectedAction <> 0u then drag.SelectedAction
+                elif srcActions &&& DndAction.copy <> 0u then DndAction.copy
+                elif srcActions &&& DndAction.move <> 0u then DndAction.move
+                else DndAction.copy
+            drag.SelectedAction <- finalAction
+            // Inform both sides of the committed action (v3).
+            (match drag.CurrentOffer with
+             | Some o when (match findDataDevice client with Some d -> d.Version >= 3u | None -> false) ->
+                 client.SendOffset <- Events.dataOfferAction client.SendBuffer client.SendOffset o.Id finalAction
+             | _ -> ())
+            (match drag.Source with
+             | Some src when src.Version >= 3u ->
+                 match clientByFd state src.OwnerClientFd with
+                 | Some sc -> sc.SendOffset <- Events.dataSourceAction sc.SendBuffer sc.SendOffset src.Id finalAction; touched.Add sc
+                 | None -> ()
+             | _ -> ())
+            printfn "[dnd] drop committing action=%d" finalAction
+
+            let destVersion =
+                match findDataDevice client with
+                | Some dev ->
+                    let before = client.SendOffset
+                    client.SendOffset <- Events.dataDeviceDrop client.SendBuffer client.SendOffset dev.Id
+                    touched.Add client
+                    printfn "[dnd] sent drop to fd=%d deviceId=%d off %d->%d" client.Fd dev.Id before client.SendOffset
+                    dev.Version
+                | None -> printfn "[dnd] DROP: no data device for fd=%d!" client.Fd; 1u
+            // Tell a v3 source the drop happened.
+            match drag.Source with
+            | Some src when src.Version >= 3u ->
+                match clientByFd state src.OwnerClientFd with
+                | Some sc ->
+                    sc.SendOffset <- Events.dataSourceDndDropPerformed sc.SendBuffer sc.SendOffset src.Id
+                    touched.Add sc
+                | None -> ()
+            | _ -> ()
+            drag.Dropped <- true
+            // A v3 destination will call wl_data_offer.finish, which ends the
+            // session. A pre-v3 destination never will, so end it now — the
+            // offer object persists in the destination's object map, so a
+            // pending receive() still forwards to the source.
+            if destVersion < 3u then
+                drag.Source |> Option.iter (fun s -> s.IsDrag <- false)
+                state.ActiveDrag <- None
+        | _ ->
+            // No target, or the destination rejected the data: cancel.
+            match targetClient with
+            | Some client ->
+                match findDataDevice client with
+                | Some dev ->
+                    client.SendOffset <- Events.dataDeviceLeave client.SendBuffer client.SendOffset dev.Id
+                    touched.Add client
+                | None -> ()
+            | None -> ()
+            cancelToSource state drag touched
+            state.ActiveDrag <- None
+        List.ofSeq touched
+
+/// Tear down any active drag (e.g. on client disconnect). Notifies the source
+/// it was cancelled and the current target it should leave.
+let cancelDrag (state: CompositorState) : Client list =
+    match state.ActiveDrag with
+    | None -> []
+    | Some drag ->
+        let touched = System.Collections.Generic.List<Client>()
+        leaveCurrentTarget state drag touched
+        if not drag.Dropped then cancelToSource state drag touched
+        state.ActiveDrag <- None
+        List.ofSeq touched
+
+// ============================================================================
+// Protocol request handlers (registered via CompositorState.DataDispatch).
+// The compositor's dispatcher delegates data_device(_manager)/data_source/
+// data_offer requests here; these own all the data-exchange policy.
+// ============================================================================
+
+/// wl_data_device_manager.create_data_source (opcode 0)
+let private createDataSource (client: Client) (state: CompositorState) objectId payload off =
+    let sourceId, _ = readUint32 payload off
+    printfn "[proto] wl_data_device_manager.create_data_source -> %d" sourceId
+    let managerVersion =
+        match client.Objects.TryFind objectId with
+        | Some (DataDeviceManager v) -> v
+        | _ -> 1u
+    let source = { WlDataSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd; Version = managerVersion; Actions = 0u; IsDrag = false }
+    client.Objects <- client.Objects.Add(sourceId, DataSourceObj source)
+
+/// wl_data_device_manager.get_data_device (opcode 1)
+let private getDataDevice (client: Client) (state: CompositorState) objectId payload off =
+    let deviceId, off = readUint32 payload off
+    let seatId, _ = readUint32 payload off
+    printfn "[proto] wl_data_device_manager.get_data_device -> %d (seat=%d)" deviceId seatId
+    let managerVersion =
+        match client.Objects.TryFind objectId with
+        | Some (DataDeviceManager v) -> v
+        | _ -> 1u
+    match client.Objects.TryFind seatId with
+    | Some (SeatObj seat) ->
+        let device = { WlDataDevice.Id = deviceId; Seat = seat; Version = managerVersion; Selection = None }
+        client.Objects <- client.Objects.Add(deviceId, DataDeviceObj device)
+    | _ -> printfn "[proto] Seat %d not found" seatId
+
+/// wl_data_source.offer (opcode 0)
+let private sourceOffer (client: Client) (state: CompositorState) objectId payload off =
+    let mimeType, _ = readString payload off
+    match client.Objects.TryFind objectId with
+    | Some (DataSourceObj source) -> source.MimeTypes <- mimeType :: source.MimeTypes
+    | _ -> ()
+
+/// wl_data_source.set_actions (opcode 2, v3)
+let private sourceSetActions (client: Client) (state: CompositorState) objectId payload off =
+    let actions, _ = readUint32 payload off
+    match client.Objects.TryFind objectId with
+    | Some (DataSourceObj source) -> source.Actions <- actions
+    | _ -> ()
+
+/// wl_data_device.set_selection (opcode 1)
+let private setSelection (client: Client) (state: CompositorState) objectId payload off =
+    let sourceId, off = readUint32 payload off
+    let _serial, _ = readUint32 payload off
+    match client.Objects.TryFind objectId with
+    | Some (DataDeviceObj device) ->
+        if sourceId = 0u then
+            device.Selection <- None
+            state.CurrentSelection <- None
+        else
+            match client.Objects.TryFind sourceId with
+            | Some (DataSourceObj source) ->
+                device.Selection <- Some source
+                state.CurrentSelection <- Some source
+                printfn "[clipboard] Selection set, mime types: %A" source.MimeTypes
+            | _ -> ()
+    | _ -> ()
+
+/// wl_data_offer.receive (opcode 1) - fd comes from client; forward to the source.
+let private offerReceive (client: Client) (state: CompositorState) objectId payload off fd =
+    let mimeType, _ = readString payload off
+    printfn "[clipboard] data_offer.receive mime=%s fd=%d" mimeType fd
+    match client.Objects.TryFind objectId with
+    | Some (DataOfferObj offer) ->
+        match offer.Source with
+        | Some source ->
+            match clientByFd state source.OwnerClientFd with
+            | Some sourceClient ->
+                printfn "[clipboard] Forwarding to source client fd=%d" sourceClient.Fd
+                sourceClient.SendOffset <- Events.dataSourceSend sourceClient.SendBuffer sourceClient.SendOffset source.Id mimeType
+                sourceClient.FdsToSend.Enqueue(fd)
+            | None -> printfn "[clipboard] Source client not found"; Native.close fd |> ignore
+        | None -> printfn "[clipboard] Offer has no source"; Native.close fd |> ignore
+    | _ -> printfn "[clipboard] Offer not found"; Native.close fd |> ignore
+
+/// wl_data_device.start_drag (opcode 0): source(nullable), origin, icon(nullable), serial
+let private startDrag (client: Client) (state: CompositorState) objectId payload off =
+    let sourceId, off = readUint32 payload off
+    let originId, off = readUint32 payload off
+    let iconId, off = readUint32 payload off
+    let serial, _ = readUint32 payload off
+    printfn "[dnd] start_drag source=%d origin=%d icon=%d serial=%d" sourceId originId iconId serial
+    let source =
+        if sourceId = 0u then None
+        else match client.Objects.TryFind sourceId with Some (DataSourceObj s) -> Some s | _ -> None
+    let origin = match client.Objects.TryFind originId with Some (Surface s) -> Some s | _ -> None
+    let icon =
+        if iconId = 0u then None
+        else match client.Objects.TryFind iconId with Some (Surface s) -> Some s | _ -> None
+    match origin with
+    | Some originSurface ->
+        source |> Option.iter (fun s -> s.IsDrag <- true)
+        icon |> Option.iter (fun s -> s.Role <- Some "dnd-icon")
+        state.ActiveDrag <- Some {
+            Source = source; Origin = originSurface; Icon = icon; Serial = serial
+            CurrentTargetFd = -1; CurrentOffer = None; SelectedAction = 0u; Dropped = false }
+    | None -> printfn "[dnd] start_drag: origin surface %d not found" originId
+
+/// wl_data_offer.accept (opcode 0): serial, mime_type (nullable)
+let private offerAccept (client: Client) (state: CompositorState) objectId payload off =
+    let _serial, off = readUint32 payload off
+    let mime, _ = readString payload off
+    match client.Objects.TryFind objectId with
+    | Some (DataOfferObj offer) when offer.IsDrag ->
+        offer.Accepted <- if System.String.IsNullOrEmpty mime then None else Some mime
+        match offer.Source with
+        | Some source ->
+            match clientByFd state source.OwnerClientFd with
+            | Some sc -> sc.SendOffset <- Events.dataSourceTarget sc.SendBuffer sc.SendOffset source.Id offer.Accepted
+            | None -> ()
+        | None -> ()
+    | _ -> ()
+
+/// wl_data_offer.set_actions (opcode 4, v3): dnd_actions, preferred_action
+let private offerSetActions (client: Client) (state: CompositorState) objectId payload off =
+    let actions, off = readUint32 payload off
+    let preferred, _ = readUint32 payload off
+    match client.Objects.TryFind objectId with
+    | Some (DataOfferObj offer) when offer.IsDrag ->
+        offer.DestActions <- actions
+        offer.PreferredAction <- preferred
+        let srcActions = match offer.Source with Some s -> s.Actions | None -> 0u
+        let chosen = negotiateDndAction srcActions actions preferred
+        match state.ActiveDrag with Some d -> d.SelectedAction <- chosen | None -> ()
+        client.SendOffset <- Events.dataOfferAction client.SendBuffer client.SendOffset offer.Id chosen
+        match offer.Source with
+        | Some source when source.Version >= 3u ->
+            match clientByFd state source.OwnerClientFd with
+            | Some sc -> sc.SendOffset <- Events.dataSourceAction sc.SendBuffer sc.SendOffset source.Id chosen
+            | None -> ()
+        | _ -> ()
+    | _ -> ()
+
+/// wl_data_offer.finish (opcode 3, v3)
+let private offerFinish (client: Client) (state: CompositorState) objectId payload off =
+    match client.Objects.TryFind objectId with
+    | Some (DataOfferObj offer) when offer.IsDrag ->
+        match offer.Source with
+        | Some source when source.Version >= 3u ->
+            match clientByFd state source.OwnerClientFd with
+            | Some sc -> sc.SendOffset <- Events.dataSourceDndFinished sc.SendBuffer sc.SendOffset source.Id
+            | None -> ()
+        | _ -> ()
+        match state.ActiveDrag with
+        | Some d -> d.Source |> Option.iter (fun s -> s.IsDrag <- false)
+        | None -> ()
+        state.ActiveDrag <- None
+    | _ -> ()
+
+// --- primary selection (zwp_primary_selection_v1) ---
+
+/// zwp_primary_selection_device_manager_v1.create_source (opcode 0)
+let private primaryCreateSource (client: Client) (state: CompositorState) objectId payload off =
+    let sourceId, _ = readUint32 payload off
+    let source = { WlPrimarySelectionSource.Id = sourceId; MimeTypes = []; OwnerClientFd = client.Fd }
+    client.Objects <- client.Objects.Add(sourceId, PrimarySelectionSourceObj source)
+
+/// zwp_primary_selection_device_manager_v1.get_device (opcode 1)
+let private primaryGetDevice (client: Client) (state: CompositorState) objectId payload off =
+    let deviceId, off = readUint32 payload off
+    let seatId, _ = readUint32 payload off
+    match client.Objects.TryFind seatId with
+    | Some (SeatObj seat) ->
+        let device = { WlPrimarySelectionDevice.Id = deviceId; Seat = seat; Selection = None }
+        client.Objects <- client.Objects.Add(deviceId, PrimarySelectionDeviceObj device)
+    | _ -> printfn "[primary-selection] Seat %d not found" seatId
+
+/// zwp_primary_selection_source_v1.offer (opcode 0)
+let private primarySourceOffer (client: Client) (state: CompositorState) objectId payload off =
+    let mimeType, _ = readString payload off
+    match client.Objects.TryFind objectId with
+    | Some (PrimarySelectionSourceObj source) -> source.MimeTypes <- mimeType :: source.MimeTypes
+    | _ -> ()
+
+/// zwp_primary_selection_device_v1.set_selection (opcode 0)
+let private primarySetSelection (client: Client) (state: CompositorState) objectId payload off =
+    let sourceId, _off = readUint32 payload off
+    match client.Objects.TryFind objectId with
+    | Some (PrimarySelectionDeviceObj device) ->
+        if sourceId = 0u then
+            device.Selection <- None
+            state.CurrentPrimarySelection <- None
+        else
+            match client.Objects.TryFind sourceId with
+            | Some (PrimarySelectionSourceObj source) ->
+                device.Selection <- Some source
+                state.CurrentPrimarySelection <- Some source
+                printfn "[primary-selection] Selection set, mime types: %A" source.MimeTypes
+            | _ -> ()
+    | _ -> ()
+
+/// zwp_primary_selection_offer_v1.receive (opcode 0) - forward fd to the source.
+let private primaryOfferReceive (client: Client) (state: CompositorState) objectId payload off fd =
+    let mimeType, _ = readString payload off
+    printfn "[primary-selection] offer.receive mime=%s fd=%d" mimeType fd
+    match client.Objects.TryFind objectId with
+    | Some (PrimarySelectionOfferObj offer) ->
+        match offer.Source with
+        | Some source ->
+            match clientByFd state source.OwnerClientFd with
+            | Some sourceClient ->
+                printfn "[primary-selection] Forwarding to source client fd=%d" sourceClient.Fd
+                sourceClient.SendOffset <- Events.primarySelectionSourceSend sourceClient.SendBuffer sourceClient.SendOffset source.Id mimeType
+                sourceClient.FdsToSend.Enqueue(fd)
+            | None -> printfn "[primary-selection] Source client not found"; Native.close fd |> ignore
+        | None -> printfn "[primary-selection] Offer has no source"; Native.close fd |> ignore
+    | _ -> printfn "[primary-selection] Offer not found"; Native.close fd |> ignore
+
+/// Dispatch a data_device(_manager)/data_source/data_offer or primary-selection
+/// request. Registered into CompositorState.DataDispatch; called by the dispatcher.
+let private dataDispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
+    match client.Objects.TryFind objectId with
+    | Some (DataDeviceManager _) ->
+        match opcode with
+        | 0us -> createDataSource client state objectId payload off
+        | 1us -> getDataDevice client state objectId payload off
+        | _ -> printfn "[proto] Unknown wl_data_device_manager opcode %d" opcode
+    | Some (DataDeviceObj _) ->
+        match opcode with
+        | 0us -> startDrag client state objectId payload off
+        | 1us -> setSelection client state objectId payload off
+        | 2us -> ()  // release
+        | _ -> printfn "[proto] Unknown wl_data_device opcode %d" opcode
+    | Some (DataSourceObj _) ->
+        match opcode with
+        | 0us -> sourceOffer client state objectId payload off
+        | 1us -> ()  // destroy
+        | 2us -> sourceSetActions client state objectId payload off
+        | _ -> printfn "[proto] Unknown wl_data_source opcode %d" opcode
+    | Some (DataOfferObj _) ->
+        match opcode with
+        | 0us -> offerAccept client state objectId payload off
+        | 1us ->     // receive - fd via SCM_RIGHTS
+            if client.ReceivedFds.Count > 0 then offerReceive client state objectId payload off (client.ReceivedFds.Dequeue())
+            else printfn "[proto] data_offer.receive missing fd"
+        | 2us -> ()  // destroy
+        | 3us -> offerFinish client state objectId payload off
+        | 4us -> offerSetActions client state objectId payload off
+        | _ -> printfn "[proto] Unknown wl_data_offer opcode %d" opcode
+    | Some (PrimarySelectionDeviceManager) ->
+        match opcode with
+        | 0us -> primaryCreateSource client state objectId payload off
+        | 1us -> primaryGetDevice client state objectId payload off
+        | 2us -> ()  // destroy
+        | _ -> printfn "[proto] Unknown zwp_primary_selection_device_manager_v1 opcode %d" opcode
+    | Some (PrimarySelectionDeviceObj _) ->
+        match opcode with
+        | 0us -> primarySetSelection client state objectId payload off  // set_selection
+        | 1us -> ()  // destroy
+        | _ -> printfn "[proto] Unknown zwp_primary_selection_device_v1 opcode %d" opcode
+    | Some (PrimarySelectionSourceObj _) ->
+        match opcode with
+        | 0us -> primarySourceOffer client state objectId payload off
+        | 1us -> ()  // destroy
+        | _ -> printfn "[proto] Unknown zwp_primary_selection_source_v1 opcode %d" opcode
+    | Some (PrimarySelectionOfferObj _) ->
+        match opcode with
+        | 0us ->     // receive - fd via SCM_RIGHTS
+            if client.ReceivedFds.Count > 0 then primaryOfferReceive client state objectId payload off (client.ReceivedFds.Dequeue())
+            else printfn "[proto] primary offer.receive missing fd"
+        | 1us -> ()  // destroy
+        | _ -> printfn "[proto] Unknown zwp_primary_selection_offer_v1 opcode %d" opcode
+    | _ -> ()
+
+/// Register this module's request handling into the compositor. Call once at startup.
+let register (state: CompositorState) =
+    state.DataDispatch <- dataDispatch

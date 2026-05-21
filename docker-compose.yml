@@ -1,0 +1,16 @@
+services:
+  composit:
+    build: .
+    ports:
+      - "9000:9000/udp"
+      - "9001:9001/tcp"
+    security_opt:
+      - seccomp:unconfined
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
