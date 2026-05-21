@@ -112,6 +112,10 @@ type private WsClient = {
     mutable KeyframeRequestWindowStart: int64
     mutable KeyframeRequestCount: int
     Lock: obj
+    /// Outgoing frames, drained by a per-client sender thread so a slow client never blocks
+    /// the render loop. Bounded — oldest frames are dropped when the client falls behind.
+    Outbox: System.Collections.Generic.Queue<byte[]>
+    OutboxLock: obj
 }
 
 // ============================================================================
@@ -191,6 +195,34 @@ type WsServer(port: int, webContent: string) =
         let expected = try (System.IO.File.ReadAllText accessTokenPath).Trim() with _ -> ""
         expected <> "" && provided = expected
 
+    /// Queue a frame for a client without blocking the caller (the render loop). If the
+    /// client is falling behind, drop the oldest queued frames so the stream stays near-live.
+    let outboxCap = 4
+    let enqueueSend (client: WsClient) (frame: byte[]) =
+        lock client.OutboxLock (fun () ->
+            while client.Outbox.Count >= outboxCap do client.Outbox.Dequeue() |> ignore
+            client.Outbox.Enqueue(frame)
+            System.Threading.Monitor.Pulse(client.OutboxLock))
+
+    /// Per-client sender thread: blocking writes happen here, never on the render loop.
+    let runSender (client: WsClient) =
+        let mutable go = true
+        while go && running do
+            let next =
+                lock client.OutboxLock (fun () ->
+                    while client.Active && client.Outbox.Count = 0 do
+                        System.Threading.Monitor.Wait(client.OutboxLock) |> ignore
+                    if client.Outbox.Count > 0 then Some (client.Outbox.Dequeue()) else None)
+            match next with
+            | Some frame when client.Active ->
+                (try client.Stream.Write(frame, 0, frame.Length)
+                 with _ -> client.Active <- false)
+            | _ -> go <- false
+        go <- false
+
+    let wakeSender (client: WsClient) =
+        lock client.OutboxLock (fun () -> System.Threading.Monitor.Pulse(client.OutboxLock))
+
     /// Handle HTTP request and potentially upgrade to WebSocket
     let rec handleConnection (tcp: TcpClient) =
         tcp.NoDelay <- true
@@ -225,8 +257,9 @@ type WsServer(port: int, webContent: string) =
                     stream.Write(responseBytes, 0, responseBytes.Length)
                     stream.Flush()
 
-                    // Set write timeout to prevent blocking the compositor if client stalls
-                    tcp.SendTimeout <- 100  // 100ms max write time
+                    // Writes happen on the per-client sender thread, so a moderate timeout
+                    // only drops a genuinely dead client (not a merely-slow one).
+                    tcp.SendTimeout <- 5000
                     let client = {
                         Socket = tcp
                         Stream = stream
@@ -236,6 +269,8 @@ type WsServer(port: int, webContent: string) =
                         KeyframeRequestWindowStart = 0L
                         KeyframeRequestCount = 0
                         Lock = obj()
+                        Outbox = System.Collections.Generic.Queue<byte[]>()
+                        OutboxLock = obj()
                     }
                     // NB: not added to the broadcast list yet — handleWsClient does that
                     // only after the first frame authenticates (so no video leaks pre-auth).
@@ -323,6 +358,10 @@ type WsServer(port: int, webContent: string) =
         clients.Add(client)
         keyframeNeeded <- true
         printfn "[ws] Client authenticated + connected from %A" client.Socket.Client.RemoteEndPoint
+        // Dedicated sender thread: blocking writes happen here, never on the render loop.
+        let sender = System.Threading.Thread(fun () -> runSender client)
+        sender.IsBackground <- true
+        sender.Start()
         try
             while client.Active && running do
                 match WsFrame.readFrame client.Stream with
@@ -354,15 +393,15 @@ type WsServer(port: int, webContent: string) =
                     | WsFrame.OpClose ->
                         client.Active <- false
                     | WsFrame.OpPing ->
-                        let pong = WsFrame.buildFrame WsFrame.OpPong payload 0 payload.Length
-                        lock client.Lock (fun () ->
-                            try client.Stream.Write(pong, 0, pong.Length) with _ -> ())
+                        // route through the sender thread so writes to the stream stay serialized
+                        enqueueSend client (WsFrame.buildFrame WsFrame.OpPong payload 0 payload.Length)
                     | _ -> ()
                 | None ->
                     client.Active <- false
         with _ ->
             client.Active <- false
 
+        wakeSender client  // let the sender thread observe Active=false and exit
         printfn "[ws] Client disconnected"
         try client.Socket.Close() with _ -> ()
 
@@ -406,12 +445,7 @@ type WsServer(port: int, webContent: string) =
 
             for client in clients do
                 if client.Active && not client.BitmapFallback then
-                    lock client.Lock (fun () ->
-                        try
-                            client.Stream.Write(frame, 0, frame.Length)
-                        with ex ->
-                            printfn "[ws] Write failed (%d bytes): %s" frame.Length ex.Message
-                            client.Active <- false)
+                    enqueueSend client frame
 
     /// Send a raw RGBA framebuffer to clients that requested bitmap fallback.
     /// Wire format: [0x02, width:u16le, height:u16le, timestamp:u32le, rgba...].
@@ -441,12 +475,7 @@ type WsServer(port: int, webContent: string) =
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
                 if client.Active && client.BitmapFallback then
-                    lock client.Lock (fun () ->
-                        try
-                            client.Stream.Write(frame, 0, frame.Length)
-                        with ex ->
-                            printfn "[ws] Bitmap write failed (%d bytes): %s" frame.Length ex.Message
-                            client.Active <- false)
+                    enqueueSend client frame
 
     /// Send a cursor shape update to all connected WebSocket clients.
     /// Wire format: [0x01, shape] where shape is wp_cursor_shape enum value (0=hidden, 255=default)
@@ -457,9 +486,7 @@ type WsServer(port: int, webContent: string) =
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
                 if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                    enqueueSend client frame
 
     /// Send a compositor pointer warp to web clients.
     /// Wire format: [0x03, x:u16le, y:u16le].
@@ -473,9 +500,7 @@ type WsServer(port: int, webContent: string) =
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
                 if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                    enqueueSend client frame
 
     /// Poll for input messages from WebSocket clients
     member _.PollInput() : InputMessage list =
