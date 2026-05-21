@@ -435,6 +435,22 @@ function handleBinaryMessage(data) {
     return;
   }
 
+  // Custom cursor image (type 0x04): [0x04, w:u16, h:u16, hotX:u16, hotY:u16, ...RGBA]
+  if (msgType === 0x04 && data.length >= 9) {
+    const w = data[1] | (data[2] << 8);
+    const h = data[3] | (data[4] << 8);
+    const hx = data[5] | (data[6] << 8);
+    const hy = data[7] | (data[8] << 8);
+    if (w === 0 || h === 0 || data.length < 9 + w * h * 4) { container.style.cursor = 'default'; return; }
+    if (!cursorCanvas) cursorCanvas = document.createElement('canvas');
+    cursorCanvas.width = w; cursorCanvas.height = h;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    rgba.set(data.subarray(9, 9 + w * h * 4));
+    cursorCanvas.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
+    container.style.cursor = `url(${cursorCanvas.toDataURL('image/png')}) ${hx} ${hy}, auto`;
+    return;
+  }
+
   if (msgType === 0x02) {
     videoMessageTotal++;
     lastVideoMessageTime = performance.now();
@@ -545,6 +561,7 @@ function handleBinaryMessage(data) {
 let inputSentCount = 0;
 let currentCursorCss = 'default';
 let currentCursorShape = 1;
+let cursorCanvas = null;
 
 function clampCanvasX(x) {
   return Math.max(0, Math.min(canvas.width - 1, x));

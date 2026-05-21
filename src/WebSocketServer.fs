@@ -128,6 +128,7 @@ type WsServer(port: int, webContent: string) =
     let mutable running = false
     let mutable acceptThread: Thread option = None
     let mutable keyframeNeeded = false
+    let mutable cursorResendNeeded = false
 
     // WebSocket handshake magic GUID (RFC 6455)
     static let wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -322,6 +323,7 @@ type WsServer(port: int, webContent: string) =
         else
         clients.Add(client)
         keyframeNeeded <- true
+        cursorResendNeeded <- true  // re-send the current cursor to the new client
         printfn "[ws] Client authenticated + connected from %A" client.Socket.Client.RemoteEndPoint
         try
             while client.Active && running do
@@ -460,6 +462,32 @@ type WsServer(port: int, webContent: string) =
                     lock client.Lock (fun () ->
                         try client.Stream.Write(frame, 0, frame.Length)
                         with _ -> client.Active <- false)
+
+    /// Send a custom cursor image (the app's cursor surface) to all clients.
+    /// Wire format: [0x04, w:u16le, h:u16le, hotX:u16le, hotY:u16le, ...RGBA]. w=0 means none.
+    member _.SendCursorImage(width: int, height: int, hotX: int, hotY: int, rgba: byte[]) =
+        if not running then ()
+        else
+            let msg = Array.zeroCreate<byte> (9 + rgba.Length)
+            msg.[0] <- 0x04uy
+            BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(1, 2), uint16 width)
+            BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(3, 2), uint16 height)
+            BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(5, 2), uint16 hotX)
+            BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(7, 2), uint16 hotY)
+            if rgba.Length > 0 then Buffer.BlockCopy(rgba, 0, msg, 9, rgba.Length)
+            let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
+            for client in clients do
+                if client.Active then
+                    lock client.Lock (fun () ->
+                        try client.Stream.Write(frame, 0, frame.Length)
+                        with _ -> client.Active <- false)
+
+    /// True (once) after a client connects, so the compositor re-sends the current cursor.
+    member _.ConsumeCursorResend() =
+        if cursorResendNeeded then
+            cursorResendNeeded <- false
+            true
+        else false
 
     /// Send a compositor pointer warp to web clients.
     /// Wire format: [0x03, x:u16le, y:u16le].
