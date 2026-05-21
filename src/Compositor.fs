@@ -676,6 +676,12 @@ type DmaBufBuffer = {
     mutable GpuTexture: GpuTextureInfo option
 }
 
+/// A key/modifier event injected by a zwp_virtual_keyboard_v1, queued for the main loop
+/// to deliver to the focused surface (it owns findClientForSurface/sendKeyboardKey).
+type VirtualInput =
+    | VKey of time: uint32 * key: uint32 * pressed: bool
+    | VMods of depressed: uint32 * latched: uint32 * locked: uint32 * group: uint32
+
 /// A zwp_input_method_v2: an input-method (IME) bound to a seat. Accumulates the
 /// commit_string/preedit it stages, applied to the focused text_input on `commit`.
 type WlInputMethod = {
@@ -774,6 +780,9 @@ type WlObject =
     | InputMethodObj of WlInputMethod
     | InputMethodKeyboardGrabObj
     | InputPopupSurfaceObj
+    // virtual-keyboard-v1 (IME pass-through / on-screen keyboards / wtype)
+    | VirtualKeyboardManager
+    | VirtualKeyboardObj
 
 type Client = {
     Fd: int
@@ -869,8 +878,12 @@ type CompositorState = {
     mutable ForeignToplevelSync: CompositorState -> unit
     /// The bound input-method (IME), at most one per seat. Relays to/from text_input.
     mutable ActiveInputMethod: WlInputMethod option
-    /// Hook for dispatching input-method-v2 requests. Set by Composit.Desktop.InputMethod.
+    /// Hook for dispatching input-method-v2 / virtual-keyboard-v1 requests.
+    /// Set by Composit.Desktop.InputMethod.
     mutable InputMethodDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
+    /// Key/modifier events from virtual keyboards, drained by the main loop into the
+    /// focused surface (delivery needs findClientForSurface, which lives in Program.fs).
+    PendingVirtualInput: System.Collections.Generic.Queue<VirtualInput>
     /// A surface that requested activation (xdg_activation_v1.activate) and should be
     /// focused+raised by the main loop. The activation handler lives in a module
     /// compiled before Program.fs (which owns setFocus), so it defers via this field.
@@ -940,6 +953,7 @@ module CompositorState =
         ForeignToplevelSync = (fun _ -> ())  // registered by Composit.Desktop.ForeignToplevel
         ActiveInputMethod = None
         InputMethodDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.InputMethod
+        PendingVirtualInput = System.Collections.Generic.Queue<VirtualInput>()
         PendingActivation = None
         // Idle Inhibit
         IdleInhibitors = []
@@ -1654,6 +1668,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 21u "zxdg_output_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 22u "zwlr_foreign_toplevel_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 23u "zwp_input_method_manager_v2" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 24u "zwp_virtual_keyboard_manager_v1" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1738,6 +1753,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, XdgOutputManager)
         | "zwp_input_method_manager_v2" ->
             client.Objects <- client.Objects.Add(newId, InputMethodManager)
+        | "zwp_virtual_keyboard_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, VirtualKeyboardManager)
         | "zwlr_foreign_toplevel_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
@@ -3917,8 +3934,9 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         | ForeignToplevelManager | ForeignToplevelHandleObj _ ->
             state.ForeignToplevelDispatch client state objectId opcode payload payloadOff
 
-        // input-method-v2 (IME) — handled in Composit.Desktop.InputMethod.
-        | InputMethodManager | InputMethodObj _ | InputMethodKeyboardGrabObj | InputPopupSurfaceObj ->
+        // input-method-v2 (IME) + virtual-keyboard-v1 — handled in Composit.Desktop.InputMethod.
+        | InputMethodManager | InputMethodObj _ | InputMethodKeyboardGrabObj | InputPopupSurfaceObj
+        | VirtualKeyboardManager | VirtualKeyboardObj ->
             state.InputMethodDispatch client state objectId opcode payload payloadOff
 
         | _ ->
