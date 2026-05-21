@@ -2559,7 +2559,7 @@ let private drawWm2ButtonGrabOverlay (ctx: DrawContext) (geom: DecorationGeometr
     | _ -> ()
 
 /// Render entire scene to a DrawContext
-let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
+let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
     // Clear to desktop background color from theme
     ctx.Clear((Composit.Ui.Theme.currentUiTheme()).DesktopColor)
 
@@ -2734,6 +2734,21 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
         | _ ->
             let r = rendererRect (float server.PointerX) (float server.PointerY) 8.0 8.0
             ctx.Emit(FillRect(r, Color.white))
+
+/// Presentation selector: when the session is locked (ext-session-lock), show only the
+/// lock surface fullscreen over black, hiding the desktop; otherwise the normal scene.
+let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
+    match server.CompositorState.SessionLock with
+    | Some lock ->
+        ctx.Clear(Color.black)  // black while locked (also covers a not-yet-drawn lock surface)
+        match lock.LockSurface with
+        | Some surf ->
+            match surf.Current.Buffer with
+            | Some buffer -> drawSurfaceToContext ctx buffer 0.0f 0.0f
+            | None -> ()
+        | None -> ()
+    | None ->
+        renderDesktopScene ctx server width height
 
 /// Raster backend (created once, reused per frame)
 let mutable private rasterBackend : Backend option = None
@@ -3269,6 +3284,8 @@ let sendKeymapToFocused (server: Server) (fd: int) (size: uint32) =
 
 let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) (modsChanged: bool) =
     let st = server.CompositorState
+    if st.SessionLock.IsSome then ()  // session locked: withhold keys from apps (ext-session-lock)
+    else
     // A real key arrived: if the focused surface was switched to a virtual keyboard's
     // keymap, restore the compositor keymap first so this key maps correctly.
     if server.FocusKeymapIsVirtual then
@@ -3655,6 +3672,8 @@ let renderFrame (server: Server) =
     drainVirtualInput server
     // Fire ext-idle-notify idled/resumed events
     IdleNotify.reconcile server.CompositorState (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) |> List.iter flushClient
+    // Send ext-session-lock `locked` once the lock surface is up
+    SessionLock.reconcile server.CompositorState |> List.iter flushClient
 
     match server.DrmBackend with
     | Some drm ->
@@ -3809,6 +3828,8 @@ let private flushClients (clients: Client list) =
 /// Handle libinput events
 let handleInputEvent (server: Server) (evt: InputEvent) =
     markInput server
+    if server.CompositorState.SessionLock.IsSome then ()  // locked: withhold input from apps
+    else
     match evt with
     | DeviceAdded(name, hasKb, hasPtr) ->
         printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
@@ -4342,6 +4363,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
 /// Process remote input messages from web or native remote desktop clients.
 let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
     if messages.IsEmpty then ()
+    elif server.CompositorState.SessionLock.IsSome then markInput server  // locked: withhold remote input
     else
         markInput server
         for msg in messages do
@@ -4975,6 +4997,7 @@ let main argv =
         ForeignToplevel.register compState
         InputMethod.register compState
         IdleNotify.register compState
+        SessionLock.register compState
         OutputManagement.register compState
         let server = {
             Loop = loop
