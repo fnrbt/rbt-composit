@@ -783,6 +783,12 @@ type WlObject =
     // virtual-keyboard-v1 (IME pass-through / on-screen keyboards / wtype)
     | VirtualKeyboardManager
     | VirtualKeyboardObj
+    // wlr output-management (display config: wlr-randr, kanshi)
+    | OutputManager
+    | OutputHeadObj
+    | OutputModeObj
+    | OutputConfigurationObj
+    | OutputConfigHeadObj
 
 type Client = {
     Fd: int
@@ -884,6 +890,12 @@ type CompositorState = {
     /// Key/modifier events from virtual keyboards, drained by the main loop into the
     /// focused surface (delivery needs findClientForSurface, which lives in Program.fs).
     PendingVirtualInput: System.Collections.Generic.Queue<VirtualInput>
+    /// Hook for dispatching wlr-output-management requests + emitting heads on bind.
+    /// Set by Composit.Desktop.OutputManagement.
+    mutable OutputMgmtDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
+    mutable OutputMgmtSync: Client -> CompositorState -> unit
+    /// Serial for zwlr_output_manager_v1.done (bumped each time heads are advertised).
+    mutable OutputConfigSerial: uint32
     /// Kept-open (fd, byteSize) of the active virtual keyboard's keymap, if it set one.
     /// The main loop forwards it to the focused surface so injected keys map correctly
     /// (e.g. wtype), restoring the compositor keymap on the next real key.
@@ -958,6 +970,9 @@ module CompositorState =
         ActiveInputMethod = None
         InputMethodDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.InputMethod
         PendingVirtualInput = System.Collections.Generic.Queue<VirtualInput>()
+        OutputMgmtDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.OutputManagement
+        OutputMgmtSync = (fun _ _ -> ())
+        OutputConfigSerial = 0u
         VirtualKeymap = None
         PendingActivation = None
         // Idle Inhibit
@@ -1674,6 +1689,7 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 22u "zwlr_foreign_toplevel_manager_v1" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 23u "zwp_input_method_manager_v2" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 24u "zwp_virtual_keyboard_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 25u "zwlr_output_manager_v1" 2u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1760,6 +1776,10 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, InputMethodManager)
         | "zwp_virtual_keyboard_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, VirtualKeyboardManager)
+        | "zwlr_output_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, OutputManager)
+            // Emit the output head(s) synchronously in this bind roundtrip.
+            state.OutputMgmtSync client state
         | "zwlr_foreign_toplevel_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, ForeignToplevelManager)
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
@@ -3943,6 +3963,10 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         | InputMethodManager | InputMethodObj _ | InputMethodKeyboardGrabObj | InputPopupSurfaceObj
         | VirtualKeyboardManager | VirtualKeyboardObj ->
             state.InputMethodDispatch client state objectId opcode payload payloadOff
+
+        // wlr output-management — handled in Composit.Desktop.OutputManagement.
+        | OutputManager | OutputHeadObj | OutputModeObj | OutputConfigurationObj | OutputConfigHeadObj ->
+            state.OutputMgmtDispatch client state objectId opcode payload payloadOff
 
         | _ ->
             printfn "[proto] Unhandled object type for %d opcode %d" objectId opcode
