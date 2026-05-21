@@ -351,20 +351,19 @@ let private sourceSetActions (client: Client) (state: CompositorState) objectId 
     | _ -> ()
 
 /// wl_data_device.set_selection (opcode 1)
-let private setSelection (client: Client) (state: CompositorState) objectId payload off =
-    let sourceId, off = readUint32 payload off
-    let _serial, _ = readUint32 payload off
+let private setSelection (client: Client) (state: CompositorState) objectId (source: uint32 option) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceObj device) ->
-        if sourceId = 0u then
+        match source with
+        | None ->
             device.Selection <- None
             state.CurrentSelection <- None
-        else
+        | Some sourceId ->
             match client.Objects.TryFind sourceId with
-            | Some (DataSourceObj source) ->
-                device.Selection <- Some source
-                state.CurrentSelection <- Some source
-                printfn "[clipboard] Selection set, mime types: %A" source.MimeTypes
+            | Some (DataSourceObj src) ->
+                device.Selection <- Some src
+                state.CurrentSelection <- Some src
+                printfn "[clipboard] Selection set, mime types: %A" src.MimeTypes
             | _ -> ()
     | _ -> ()
 
@@ -386,19 +385,11 @@ let private offerReceive (client: Client) (state: CompositorState) objectId payl
     | _ -> printfn "[clipboard] Offer not found"; Native.close fd |> ignore
 
 /// wl_data_device.start_drag (opcode 0): source(nullable), origin, icon(nullable), serial
-let private startDrag (client: Client) (state: CompositorState) objectId payload off =
-    let sourceId, off = readUint32 payload off
-    let originId, off = readUint32 payload off
-    let iconId, off = readUint32 payload off
-    let serial, _ = readUint32 payload off
-    printfn "[dnd] start_drag source=%d origin=%d icon=%d serial=%d" sourceId originId iconId serial
-    let source =
-        if sourceId = 0u then None
-        else match client.Objects.TryFind sourceId with Some (DataSourceObj s) -> Some s | _ -> None
+let private startDrag (client: Client) (state: CompositorState) (sourceId: uint32 option) (originId: uint32) (iconId: uint32 option) (serial: uint32) =
+    printfn "[dnd] start_drag source=%A origin=%d icon=%A serial=%d" sourceId originId iconId serial
+    let source = sourceId |> Option.bind (fun id -> match client.Objects.TryFind id with Some (DataSourceObj s) -> Some s | _ -> None)
     let origin = match client.Objects.TryFind originId with Some (Surface s) -> Some s | _ -> None
-    let icon =
-        if iconId = 0u then None
-        else match client.Objects.TryFind iconId with Some (Surface s) -> Some s | _ -> None
+    let icon = iconId |> Option.bind (fun id -> match client.Objects.TryFind id with Some (Surface s) -> Some s | _ -> None)
     match origin with
     | Some originSurface ->
         source |> Option.iter (fun s -> s.IsDrag <- true)
@@ -528,11 +519,11 @@ let private dataDispatch (client: Client) (state: CompositorState) (objectId: ui
         | 1us -> getDataDevice client state objectId payload off
         | _ -> printfn "[proto] Unknown wl_data_device_manager opcode %d" opcode
     | Some (DataDeviceObj _) ->
-        match opcode with
-        | 0us -> startDrag client state objectId payload off
-        | 1us -> setSelection client state objectId payload off
-        | 2us -> ()  // release
-        | _ -> printfn "[proto] Unknown wl_data_device opcode %d" opcode
+        // requests decoded by the XML-generated Composit.WlProtocol
+        match Composit.WlProtocol.decodeWlDataDeviceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Composit.WlProtocol.WlDataDeviceRequest.StartDrag(source, origin, icon, serial)) -> startDrag client state source origin icon serial
+        | Some (Composit.WlProtocol.WlDataDeviceRequest.SetSelection(source, _serial)) -> setSelection client state objectId source
+        | Some Composit.WlProtocol.WlDataDeviceRequest.Release | None -> ()
     | Some (DataSourceObj _) ->
         match opcode with
         | 0us -> sourceOffer client state objectId payload off
