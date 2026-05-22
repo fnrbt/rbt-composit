@@ -109,6 +109,9 @@ type private WsClient = {
     mutable Active: bool
     mutable AllKeyframes: bool
     mutable BitmapFallback: bool
+    /// A client must receive a keyframe (IDR) before any P-frame, or its decoder can't start
+    /// and spam-requests keyframes. False until the first keyframe is sent to it.
+    mutable HasKeyframe: bool
     mutable KeyframeRequestWindowStart: int64
     mutable KeyframeRequestCount: int
     Lock: obj
@@ -219,9 +222,26 @@ type WsServer(port: int, webContent: string) =
                             Some (l.Substring(l.IndexOf(':') + 1).Trim())
                         else None)
 
+                // Handshake auth: a proxy (Wand/YARP) that can't inject a payload frame may
+                // instead set X-Composit-Token on the upgrade request. If it matches, the
+                // client is pre-authenticated and skips the [0xFA,...] first-frame handshake.
+                let preAuthed =
+                    lines |> Array.tryPick (fun l ->
+                        if l.StartsWith("X-Composit-Token:", StringComparison.OrdinalIgnoreCase) then
+                            Some (l.Substring(l.IndexOf(':') + 1).Trim())
+                        else None)
+                    |> Option.map tokenMatches |> Option.defaultValue false
+
                 if isUpgrade && wsKey.IsSome && requestPath.EndsWith("/ws", StringComparison.OrdinalIgnoreCase) then
                     let acceptKey = computeAcceptKey wsKey.Value
-                    let response = sprintf "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" acceptKey
+                    // Echo the "composit" subprotocol if offered (the SPA viewer offers it
+                    // alongside its ticket; strict browsers fail if the server selects none).
+                    let protoLine =
+                        if lines |> Array.exists (fun l ->
+                            l.StartsWith("Sec-WebSocket-Protocol:", StringComparison.OrdinalIgnoreCase) &&
+                            l.Contains("composit", StringComparison.OrdinalIgnoreCase))
+                        then "Sec-WebSocket-Protocol: composit\r\n" else ""
+                    let response = sprintf "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%s\r\n" acceptKey protoLine
                     let responseBytes = Encoding.UTF8.GetBytes(response)
                     stream.Write(responseBytes, 0, responseBytes.Length)
                     stream.Flush()
@@ -234,13 +254,14 @@ type WsServer(port: int, webContent: string) =
                         Active = true
                         AllKeyframes = false
                         BitmapFallback = false
+                        HasKeyframe = false
                         KeyframeRequestWindowStart = 0L
                         KeyframeRequestCount = 0
                         Lock = obj()
                     }
                     // NB: not added to the broadcast list yet — handleWsClient does that
                     // only after the first frame authenticates (so no video leaks pre-auth).
-                    handleWsClient client
+                    handleWsClient client preAuthed
 
                 elif requestLine.StartsWith("POST ") && requestPath = "/input" && not (isAuthorized requestTarget) then
                     let response = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"
@@ -309,14 +330,17 @@ type WsServer(port: int, webContent: string) =
             printfn "[ws] Connection error: %s" ex.Message
             try tcp.Close() with _ -> ()
 
-    and handleWsClient (client: WsClient) =
-        // First frame must authenticate: binary [0xFA, ...token]. Until then the client is
-        // NOT in the broadcast list, so it receives no video and sends no input.
+    and handleWsClient (client: WsClient) (preAuthed: bool) =
+        // Pre-authed via X-Composit-Token header (proxy path) → skip the first-frame handshake.
+        // Otherwise the first frame must authenticate: binary [0xFA, ...token]. Until then the
+        // client is NOT in the broadcast list, so it receives no video and sends no input.
         let authed =
-            match WsFrame.readFrame client.Stream with
-            | Some (WsFrame.OpBinary, payload) when payload.Length >= 1 && payload.[0] = 0xFAuy ->
-                tokenMatches (Encoding.UTF8.GetString(payload, 1, payload.Length - 1).Trim())
-            | _ -> false
+            if preAuthed then true
+            else
+                match WsFrame.readFrame client.Stream with
+                | Some (WsFrame.OpBinary, payload) when payload.Length >= 1 && payload.[0] = 0xFAuy ->
+                    tokenMatches (Encoding.UTF8.GetString(payload, 1, payload.Length - 1).Trim())
+                | _ -> false
         if not authed then
             printfn "[ws] Client rejected from %A (bad/missing auth token)" client.Socket.Client.RemoteEndPoint
             try client.Socket.Close() with _ -> ()
@@ -407,7 +431,9 @@ type WsServer(port: int, webContent: string) =
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msgLen
 
             for client in clients do
-                if client.Active && not client.BitmapFallback then
+                // Skip P-frames for a client that hasn't received its first keyframe yet.
+                if isKeyframe then client.HasKeyframe <- true
+                if client.Active && not client.BitmapFallback && client.HasKeyframe then
                     lock client.Lock (fun () ->
                         try
                             client.Stream.Write(frame, 0, frame.Length)
