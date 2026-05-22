@@ -2505,6 +2505,10 @@ let private renderDecorationFixture (argv: string[]) =
 let mutable private lastSentCursorShape = 255uy
 /// Signature of the last cursor IMAGE sent (buffer id + size + hotspot); "" when shape-mode.
 let mutable private lastCursorSig = ""
+/// Unix-ms of the last video frame encoded+sent — caps the stream to ~60fps. The render
+/// loop runs much faster (>150Hz); sending every iteration floods the browser's WebCodecs
+/// decoder (1080p H.264 can't keep up) and backs it up to ~1fps.
+let mutable private lastVideoSendMs = 0L
 
 /// Extract a cursor surface's pixels as tightly-packed RGBA (from wl_shm BGRA/premult).
 let private cursorRgba (buf: WlBuffer) : byte[] option =
@@ -5565,7 +5569,10 @@ let main argv =
             // Encode and stream video frame
             match server.Encoder with
             | Some encoderBackend ->
-                let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                let videoNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                if videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
+                lastVideoSendMs <- videoNowMs
+                let ts = uint32 (videoNowMs &&& 0xFFFFFFFFL)
                 let wsOpt = server.WsServer
                 let streamOpt = server.StreamServer
                 let sendVideo (nalData: byte[]) (isKey: bool) =
