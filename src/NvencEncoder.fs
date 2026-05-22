@@ -1333,17 +1333,22 @@ type GlNvencEncoder(width: int, height: int, initialBitrate: int) =
             Marshal.WriteInt32(configPtr, 20, 60)    // gopLength
             Marshal.WriteInt32(configPtr, 24, 1)     // frameIntervalP
 
-            // Use CQP (constant quality) for consistent visual quality without rate control oscillation
-            Marshal.WriteInt32(configPtr, 44, int NV_ENC_PARAMS_RC_CQP)
-            // constQP: 12 bytes at offset 48 (qpInterP, qpInterB, qpIntra) - each uint32
-            Marshal.WriteInt32(configPtr, 48, 23)  // qpInterP
-            Marshal.WriteInt32(configPtr, 52, 23)  // qpInterB
-            Marshal.WriteInt32(configPtr, 56, 20)  // qpIntra
+            // Capped VBR (not bare CQP): a maxBitRate + VBV buffer bound every frame's size so
+            // no single frame — notably a full-screen scene change (e.g. closing a window) — can
+            // balloon past the advertised H.264 level. Hardware decoders enforce level/HRD limits
+            // and reject oversized frames (then can't resync until the next IDR → stuck ~1fps);
+            // software decoders ignore the limits, which is why headless decoded fine. maxBitRate
+            // 15Mbps is well under level 4.2's ~50Mbps; VBV ~0.5s bounds the per-frame spike.
+            Marshal.WriteInt32(configPtr, 44, 1)            // rateControlMode = NV_ENC_PARAMS_RC_VBR (capped)
+            Marshal.WriteInt32(configPtr, 60, 10_000_000)   // averageBitRate 10 Mbps
+            Marshal.WriteInt32(configPtr, 64, 15_000_000)   // maxBitRate 15 Mbps
+            Marshal.WriteInt32(configPtr, 68, 7_500_000)    // vbvBufferSize ~0.5s @ maxrate (caps per-frame size)
+            Marshal.WriteInt32(configPtr, 72, 7_500_000)    // vbvInitialDelay
 
             let h264Flags = Marshal.ReadInt32(configPtr, 168)
             Marshal.WriteInt32(configPtr, 168, h264Flags ||| 0x1000)
 
-            printfn "[gl-nvenc] Config: CQP (qp=%d/%d), GOP 60, Main profile, repeatSPSPPS" 23 20
+            printfn "[gl-nvenc] Config: VBR (avg 10M / max 15M, vbv 0.5s), GOP 60, Main profile, repeatSPSPPS"
 
             // 5. Initialize encoder with ABGR buffer format
             zeroMem initParamsPtr STRUCT_BUF_SIZE
