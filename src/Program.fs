@@ -2756,14 +2756,19 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
                 match st.Cursor.Surface with
                 | Some surf when surf.Current.Buffer.IsSome ->
                     let buf = surf.Current.Buffer.Value
-                    let sg = sprintf "%d:%dx%d:%d,%d" buf.Id buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY
-                    if sg <> lastCursorSig then
-                        match cursorRgba buf with
-                        | Some rgba ->
+                    match cursorRgba buf with
+                    | Some rgba ->
+                        // Dedup on the actual pixels, not buf.Id: object ids are per-client (so
+                        // they collide when moving between windows) and get reused for in-place
+                        // cursor redraws — a content-blind key silently drops those changes.
+                        let mutable h = 2166136261u
+                        for b in rgba do h <- (h ^^^ uint32 b) * 16777619u
+                        let sg = sprintf "%dx%d:%d,%d:%08x" buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY h
+                        if sg <> lastCursorSig then
                             ws.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
                             lastCursorSig <- sg
                             lastSentCursorShape <- 254uy  // force a fresh shape send next time we leave image mode
-                        | None -> ()
+                    | None -> sendShape 1uy  // unreadable cursor buffer → arrow rather than a stale image
                 | _ ->
                     sendShape (match st.CurrentCursorShape with Some s -> byte s | None -> 1uy)
     | None ->
