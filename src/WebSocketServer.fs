@@ -18,6 +18,7 @@ open Composit.Streaming
 
 module private WsFrame =
     /// WebSocket opcodes
+    let [<Literal>] OpText = 0x01uy
     let [<Literal>] OpBinary = 0x02uy
     let [<Literal>] OpClose = 0x08uy
     let [<Literal>] OpPing = 0x09uy
@@ -114,6 +115,10 @@ type private WsClient = {
     mutable HasKeyframe: bool
     mutable KeyframeRequestWindowStart: int64
     mutable KeyframeRequestCount: int
+    /// Set once this client negotiates WebRTC (sent an SDP offer over the WS).
+    /// The WS then carries only signaling/input for it — video goes over RTP, so
+    /// SendFrame skips it to avoid double-sending the H.264 elementary stream.
+    mutable WebRtc: bool
     Lock: obj
 }
 
@@ -132,6 +137,15 @@ type WsServer(port: int, webContent: string) =
     let mutable acceptThread: Thread option = None
     let mutable keyframeNeeded = false
     let mutable cursorResendNeeded = false
+    /// WebRTC signaling hook: given an inbound text message (JSON SDP offer),
+    /// returns an optional reply (JSON answer). Wired by Program.fs to the
+    /// WebRtcSender. Default no-op so the WS works without WebRTC.
+    let mutable onSignal : string -> string option = fun _ -> None
+    /// WHEP hook: given a raw SDP offer (POST body), returns the raw SDP answer.
+    /// Wired by Program.fs to the WebRtcSender. Lets the desktop viewer negotiate
+    /// WebRTC over a single HTTP POST (no WebSocket) — input/cursor then ride a
+    /// DataChannel and video rides RTP.
+    let mutable onWhep : string -> string option = fun _ -> None
 
     // WebSocket handshake magic GUID (RFC 6455)
     static let wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -257,6 +271,7 @@ type WsServer(port: int, webContent: string) =
                         HasKeyframe = false
                         KeyframeRequestWindowStart = 0L
                         KeyframeRequestCount = 0
+                        WebRtc = false
                         Lock = obj()
                     }
                     // NB: not added to the broadcast list yet — handleWsClient does that
@@ -304,6 +319,53 @@ type WsServer(port: int, webContent: string) =
                     let responseBytes = Encoding.UTF8.GetBytes(response)
                     stream.Write(responseBytes, 0, responseBytes.Length)
                     tcp.Close()
+
+                elif requestLine.StartsWith("OPTIONS ") && (requestPath = "/whep") then
+                    // CORS preflight for the WHEP endpoint.
+                    let response = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: Content-Type, X-Composit-Token, Authorization\r\nAccess-Control-Max-Age: 86400\r\nConnection: close\r\n\r\n"
+                    let responseBytes = Encoding.UTF8.GetBytes(response)
+                    stream.Write(responseBytes, 0, responseBytes.Length)
+                    tcp.Close()
+
+                elif requestLine.StartsWith("POST ") && requestPath = "/whep" then
+                    // WHEP signaling: POST an SDP offer, get the SDP answer (201).
+                    // Authed by the X-Composit-Token header (Wand injects it) or a
+                    // ?token= query param (direct/loopback).
+                    if not (preAuthed || isAuthorized requestTarget) then
+                        let response = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"
+                        let responseBytes = Encoding.UTF8.GetBytes(response)
+                        (try stream.Write(responseBytes, 0, responseBytes.Length) with _ -> ())
+                        tcp.Close()
+                    else
+                        let contentLength =
+                            lines |> Array.tryPick (fun l ->
+                                if l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
+                                    Some (int (l.Substring(l.IndexOf(':') + 1).Trim()))
+                                else None)
+                            |> Option.defaultValue 0
+                        let offerSdp =
+                            if contentLength > 0 && contentLength < 131072 then
+                                let body = Array.zeroCreate contentLength
+                                let alreadyHave = min trailingBody.Length contentLength
+                                if alreadyHave > 0 then Buffer.BlockCopy(trailingBody, 0, body, 0, alreadyHave)
+                                let mutable total = alreadyHave
+                                while total < contentLength do
+                                    let r = stream.Read(body, total, contentLength - total)
+                                    if r <= 0 then total <- contentLength else total <- total + r
+                                Encoding.UTF8.GetString(body)
+                            else ""
+                        match (if offerSdp.Length > 0 then onWhep offerSdp else None) with
+                        | Some answer ->
+                            let ansBytes = Encoding.UTF8.GetBytes(answer)
+                            let header = sprintf "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /whep\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" ansBytes.Length
+                            let headerBytes = Encoding.UTF8.GetBytes(header)
+                            (try stream.Write(headerBytes, 0, headerBytes.Length); stream.Write(ansBytes, 0, ansBytes.Length) with _ -> ())
+                            tcp.Close()
+                        | None ->
+                            let response = "HTTP/1.1 500 Internal Server Error\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            let responseBytes = Encoding.UTF8.GetBytes(response)
+                            (try stream.Write(responseBytes, 0, responseBytes.Length) with _ -> ())
+                            tcp.Close()
 
                 elif requestLine.StartsWith("OPTIONS ") && requestPath = "/input" then
                     // CORS preflight
@@ -377,6 +439,18 @@ type WsServer(port: int, webContent: string) =
                             match parseInputMessage payload payload.Length with
                             | Some msg -> inputQueue.Enqueue(msg)
                             | None -> ()
+                    | WsFrame.OpText ->
+                        // WebRTC signaling: a JSON SDP offer in, JSON answer out.
+                        // Marks the client WebRTC so SendFrame stops sending it H.264.
+                        let text = Encoding.UTF8.GetString(payload)
+                        match (onSignal text) with
+                        | Some reply ->
+                            client.WebRtc <- true
+                            let bytes = Encoding.UTF8.GetBytes(reply)
+                            let frame = WsFrame.buildFrame WsFrame.OpText bytes 0 bytes.Length
+                            lock client.Lock (fun () ->
+                                try client.Stream.Write(frame, 0, frame.Length) with _ -> ())
+                        | None -> ()
                     | WsFrame.OpClose ->
                         client.Active <- false
                     | WsFrame.OpPing ->
@@ -418,6 +492,23 @@ type WsServer(port: int, webContent: string) =
             printfn "[ws] WebSocket server listening on port %d" port
 
     /// Send a video frame to all connected WebSocket clients.
+    /// Wire the WebRTC signaling handler (offer text -> answer text option).
+    member _.OnSignal with get () = onSignal and set v = onSignal <- v
+
+    /// Wire the WHEP handler (raw SDP offer -> raw SDP answer option).
+    member _.OnWhep with get () = onWhep and set v = onWhep <- v
+
+    /// Any active (non-WebRTC) WS client currently connected — used to decide
+    /// whether the encoder needs to run at all.
+    member _.HasClients = clients |> Seq.exists (fun c -> c.Active && not c.WebRtc)
+
+    /// Feed input bytes from a WebRTC DataChannel (same wire format as WS input
+    /// frames) into the input queue.
+    member _.InjectInput(payload: byte[]) =
+        match parseInputMessage payload payload.Length with
+        | Some msg -> inputQueue.Enqueue(msg)
+        | None -> ()
+
     member _.SendFrame(nalData: byte[], isKeyframe: bool, timestampMs: uint32) =
         if not running || nalData.Length = 0 then ()
         else
@@ -433,7 +524,7 @@ type WsServer(port: int, webContent: string) =
             for client in clients do
                 // Skip P-frames for a client that hasn't received its first keyframe yet.
                 if isKeyframe then client.HasKeyframe <- true
-                if client.Active && not client.BitmapFallback && client.HasKeyframe then
+                if client.Active && not client.WebRtc && not client.BitmapFallback && client.HasKeyframe then
                     lock client.Lock (fun () ->
                         try
                             client.Stream.Write(frame, 0, frame.Length)

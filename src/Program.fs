@@ -170,6 +170,8 @@ type Server = {
     mutable WsServer: Composit.WebSocketServer.WsServer option
     /// Direct UDP streaming server (for native remote desktop clients)
     mutable StreamServer: Composit.Streaming.StreamingServer option
+    /// WebRTC video sender (browser viewers; signaling rides the WsServer)
+    mutable WebRtcSender: Composit.WebRtcSender option
 }
 
 and EncoderBackend =
@@ -2744,10 +2746,14 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
     match server.WsServer with
     | Some ws ->
         let st = server.CompositorState
-        if ws.ConsumeCursorResend() then lastSentCursorShape <- 254uy; lastCursorSig <- ""
+        let wrtc = server.WebRtcSender
+        let wrtcResend = match wrtc with Some s -> s.ConsumeCursorResend() | None -> false
+        if ws.ConsumeCursorResend() || wrtcResend then lastSentCursorShape <- 254uy; lastCursorSig <- ""
         let sendShape (b: byte) =
             if b <> lastSentCursorShape then
-                ws.SendCursorShape(b); lastSentCursorShape <- b; lastCursorSig <- ""
+                ws.SendCursorShape(b)
+                wrtc |> Option.iter (fun s -> s.SendCursorShape(b))
+                lastSentCursorShape <- b; lastCursorSig <- ""
         match server.Wm2CursorOverride with
         | Some shape -> sendShape shape
         | None ->
@@ -2766,6 +2772,7 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
                         let sg = sprintf "%dx%d:%d,%d:%08x" buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY h
                         if sg <> lastCursorSig then
                             ws.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
+                            wrtc |> Option.iter (fun s -> s.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba))
                             lastCursorSig <- sg
                             lastSentCursorShape <- 254uy  // force a fresh shape send next time we leave image mode
                     | None -> sendShape 1uy  // unreadable cursor buffer → arrow rather than a stale image
@@ -5084,6 +5091,7 @@ let main argv =
             Encoder = None
             WsServer = None
             StreamServer = None
+            WebRtcSender = None
         }
 
         // Apply the active theme to widget/menu colors
@@ -5173,6 +5181,31 @@ let main argv =
                 ws.Start()
                 server.WsServer <- Some ws
                 printfn "[init] WebSocket server on port %d" port
+
+                // WebRTC sender: media on UDP (COMPOSIT_WEBRTC_PORT, default 29951),
+                // signaling over this same WS. Encoder hooks are wired below once the
+                // pipeline exists. COMPOSIT_PUBLIC_IP is advertised for off-LAN viewers.
+                try
+                    let webrtcPort =
+                        match System.Environment.GetEnvironmentVariable("COMPOSIT_WEBRTC_PORT") with
+                        | null | "" -> 29951
+                        | s -> match System.Int32.TryParse s with | true, v -> v | _ -> 29951
+                    let publicIp =
+                        match System.Environment.GetEnvironmentVariable("COMPOSIT_PUBLIC_IP") with
+                        | null | "" -> None
+                        | s -> Some s
+                    let sender =
+                        match System.Environment.GetEnvironmentVariable("COMPOSIT_WEBRTC_IP") with
+                        | null | "" -> Composit.WebRtcSender(webrtcPort, publicIp)
+                        | ip -> Composit.WebRtcSender(webrtcPort, publicIp, ip)
+                    sender.Start()
+                    ws.OnSignal <- sender.HandleSignal          // WS signaling (legacy/fallback)
+                    ws.OnWhep <- sender.HandleOfferSdp           // WHEP signaling (no-WS path)
+                    sender.OnInput <- ws.InjectInput             // viewer input via DataChannel
+                    server.WebRtcSender <- Some sender
+                    printfn "[init] WebRTC sender on UDP port %d" webrtcPort
+                with ex ->
+                    printfn "[init] Failed to start WebRTC sender: %s" ex.Message
             with ex ->
                 printfn "[init] Failed to start WebSocket server: %s" ex.Message
         | None -> ()
@@ -5230,6 +5263,18 @@ let main argv =
                         printfn "[init] CPU encoder (FFmpeg) initialized (%dx%d)" screenW screenH
                     with ex ->
                         printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
+
+        // Wire WebRTC congestion control + keyframe requests to the live encoder.
+        match server.WebRtcSender, server.Encoder with
+        | Some sender, Some enc ->
+            let setBitrate, reqKeyframe =
+                match enc with
+                | GlNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
+                | GpuNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
+                | CpuFfmpeg e -> (fun (_: int) -> ()), (fun () -> e.RequestKeyframe())
+            sender.SetBitrate <- setBitrate
+            sender.RequestKeyframe <- reqKeyframe
+        | _ -> ()
 
         // Start test control server if requested
         let testControlServer =
@@ -5575,7 +5620,13 @@ let main argv =
             match server.Encoder with
             | Some encoderBackend ->
                 let videoNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                if videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
+                // Only run the encoder when something is actually watching (the loop
+                // now ticks at 60Hz, so without this it would encode for nobody).
+                let hasConsumer =
+                    (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
+                    (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
+                    (server.WsServer |> Option.exists (fun w -> w.HasClients))
+                if not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
                 lastVideoSendMs <- videoNowMs
                 let ts = uint32 (videoNowMs &&& 0xFFFFFFFFL)
                 let wsOpt = server.WsServer
@@ -5587,6 +5638,9 @@ let main argv =
                     match streamOpt with
                     | Some stream when stream.ClientCount > 0 -> stream.SendFrame(nalData, isKey, ts)
                     | _ -> ()
+                    match server.WebRtcSender with
+                    | Some sender -> sender.SendVideoFrame(nalData, isKey)
+                    | None -> ()
                 match encoderBackend with
                 | GlNvenc pipeline ->
                     let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())

@@ -36,6 +36,7 @@
     <Compile Include="src/NvencEncoder.fs" />
     <Compile Include="src/Streaming.fs" />
     <Compile Include="src/WebSocketServer.fs" />
+    <Compile Include="src/WebRtc.fs" />
     <Compile Include="qemu-test/Qmp.fs" />
     <Compile Include="qemu-test/QemuTest.fs" />
     <Compile Include="src/Program.fs" />
@@ -44,6 +45,8 @@
     <ProjectReference Include="../event_loop/EventLoop.fsproj" />
     <ProjectReference Include="../wayland/Wayland.fsproj" />
     <ProjectReference Include="../renderer/Renderer.fsproj" />
+    <!-- WebRTC peer/transport/congestion stack (peer layer only, not the SFU). -->
+    <ProjectReference Include="../sfu/src/Sfu.Hosting/Sfu.Hosting.fsproj" />
   </ItemGroup>
   <!-- Build CUDA BGRA→NV12 kernel (optional - GPU encoding won't work without it) -->
   <Target Name="BuildCudaKernel" BeforeTargets="Build">
