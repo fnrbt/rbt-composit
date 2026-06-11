@@ -1,5 +1,5 @@
 /// Pluggable theme system for compositor visuals
-module Composit.Ui.Theme
+module Composit.Shell.Theme
 
 open System
 open Renderer
@@ -359,6 +359,38 @@ let private runtime = {
     DecorationRules = ResizeArray<DecorationRule>()
 }
 
+let toWidgetPalette (theme: Theme) : Composit.Ui.Theme.ColorPalette = {
+    Bg = theme.DesktopColor
+    Surface = theme.SurfaceColor
+    SurfaceHigh = theme.ControlBg
+    SurfaceBright = theme.SurfaceLight
+    Border = theme.MidShadow
+    BorderLight = theme.MidHighlight
+    BorderFocus = theme.PrimaryColor
+    Text = theme.TextColor
+    TextSecondary = theme.TextDimColor
+    TextTertiary = theme.TextDimColor
+    TextDisabled = theme.MidShadow
+    Accent = theme.PrimaryColor
+    AccentHover = theme.PrimaryHover
+    AccentDim = theme.ActiveBorderColor
+    AccentSubtle = theme.ActiveTabColor
+    SelectionBg = theme.ActiveTabColor
+    Success = theme.SuccessColor
+    Warning = theme.WarningColor
+    Error = theme.ErrorColor
+    Shadow = Color.rgba 0uy 0uy 0uy 24uy
+    ShadowMedium = Color.rgba 0uy 0uy 0uy 48uy
+    ShadowStrong = Color.rgba 0uy 0uy 0uy 80uy
+    Overlay = Color.rgba 0uy 0uy 0uy 72uy
+    Transparent = Color.rgba 0uy 0uy 0uy 0uy
+    White = Color.white
+    Black = Color.black
+}
+
+let applyToWidgets (theme: Theme) =
+    Composit.Ui.Theme.applyTheme (toWidgetPalette theme)
+
 let currentUiTheme () = runtime.UiTheme
 let defaultDecorationTheme () = runtime.DefaultDecorationTheme
 let currentMotifMetal () = runtime.MotifMetal
@@ -366,6 +398,7 @@ let setMotifMetal v = runtime.MotifMetal <- v
 
 let setUiTheme (theme: Theme) =
     runtime.UiTheme <- theme
+    applyToWidgets theme
 
 let setDefaultDecorationTheme (theme: Theme) =
     runtime.DefaultDecorationTheme <- theme
@@ -417,3 +450,5 @@ let ruleByKind (kind: DecorationTargetKind) (theme: Theme) =
     { Name = sprintf "kind:%A:%s" kind theme.Name
       Theme = theme
       Matches = fun target -> target.Kind = kind }
+
+do applyToWidgets runtime.UiTheme

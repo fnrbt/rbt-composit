@@ -1,36 +1,14 @@
 /// Render UI apps using renderer library
-module Composit.Ui.Render
+module Composit.Shell.Render
 
 open Renderer
-open Composit.Ui.Widget
-open Composit.Ui.Layout
-open Composit.Ui.Apps
+open Composit.Shell.Apps
 
 /// Render an app window to a DrawContext, returning commands
 let renderAppWindowToCmds (window: AppWindow) : Cmd list =
-    let ctx = DrawContext()
-
-    // Clear with surface color
-    ctx.Clear(Colors.surface)
-
-    // Build the widget tree
     let widget = window.Builder()
-
-    // Layout within window bounds (excluding title bar which compositor draws)
-    let bounds = {
-        X = 0.0f
-        Y = 0.0f
-        Width = float32 window.Width
-        Height = float32 window.Height
-    }
-
-    // Measure and layout
-    let layoutNode = layout widget bounds
-
-    // Paint
-    paint ctx layoutNode
-
-    ctx.ToCmds()
+    Clear (Theme.currentUiTheme()).SurfaceColor
+    :: Composit.Ui.Render.buildCmds widget (float window.Width) (float window.Height)
 
 /// Shared raster backend for built-in window rendering (avoids per-frame allocation)
 let private sharedRaster = Raster.create()

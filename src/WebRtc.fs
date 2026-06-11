@@ -319,7 +319,7 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
             peer.OnConnected <- (fun _send -> async {
                 printfn "[webrtc] viewer connected (%s)" peer.LocalUfrag
                 this.RequestKeyframe() })
-            peer.OnPli <- async { this.RequestKeyframe() }
+            peer.OnPli <- (fun _ -> async { this.RequestKeyframe() })
             peer.OnBandwidthEstimate <- (fun bps -> async {
                 ps.EstimateBps <- int bps
                 updateBitrate () })
@@ -417,7 +417,7 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
                         let twccId = ps.Peer.TwccExtId
                         for (payload, marker) in H264Rtp.packetize annexB do
                             let pkt = H264Rtp.buildRtpPacket ps.Pt marker twccId payload
-                            ps.Peer.SendRtp(pkt, ps.Ssrc, ps.Seq, ts90)
+                            ps.Peer.SendRtp(pkt, ps.Ssrc, ps.Seq, ts90, MediaKind.Video)
                             ps.Seq <- ps.Seq + 1us
                     with _ -> ()
 

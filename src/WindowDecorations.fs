@@ -18,11 +18,11 @@ let mutable UseTabStyle = true
 
 /// Sync legacy decoration constants from the current UI theme
 let syncFromTheme () =
-    let t = Composit.Ui.Theme.currentUiTheme()
+    let t = Composit.Shell.Theme.currentUiTheme()
     TitleBarHeight <- t.TitleBarHeight
     BorderWidth <- t.BorderWidth
     ButtonSize <- t.ButtonSize
-    UseTabStyle <- (t.TabStyle = Composit.Ui.Theme.Tab)
+    UseTabStyle <- (t.TabStyle = Composit.Shell.Theme.Tab)
 
 // =============================================================================
 // Button Rect (replaces SKRect for hit testing)
@@ -140,15 +140,15 @@ let calculateGeometry (clientX: int) (clientY: int) (clientWidth: int) (clientHe
 /// Pixel offset from window origin (top-left of OuterRect) to the client content origin,
 /// returned as (leftPad, topPad). The Wm2 style puts decorations on the LEFT so the
 /// left pad is wide and the top pad is just the thin top frame.
-let clientOffsetForTheme (theme: Composit.Ui.Theme.Theme) : int * int =
+let clientOffsetForTheme (theme: Composit.Shell.Theme.Theme) : int * int =
     match theme.TabStyle with
-    | Composit.Ui.Theme.Wm2 -> theme.TitleBarHeight, theme.BorderWidth + 1
+    | Composit.Shell.Theme.Wm2 -> theme.TitleBarHeight, theme.BorderWidth + 1
     | _ -> theme.BorderWidth, theme.TitleBarHeight + theme.BorderWidth
 
 /// Calculate decoration geometry for a specific theme with a caller-provided tab width.
-let calculateGeometryForThemeWithTabWidth (theme: Composit.Ui.Theme.Theme) (tabWidth: int option) (clientX: int) (clientY: int) (clientWidth: int) (clientHeight: int) : DecorationGeometry =
+let calculateGeometryForThemeWithTabWidth (theme: Composit.Shell.Theme.Theme) (tabWidth: int option) (clientX: int) (clientY: int) (clientWidth: int) (clientHeight: int) : DecorationGeometry =
     match theme.TabStyle with
-    | Composit.Ui.Theme.Wm2 ->
+    | Composit.Shell.Theme.Wm2 ->
         // wm2 source geometry:
         // xIndent = m_tabWidth + FRAME_WIDTH + 1
         // yIndent = FRAME_WIDTH + 1
@@ -176,7 +176,7 @@ let calculateGeometryForThemeWithTabWidth (theme: Composit.Ui.Theme.Theme) (tabW
             MaximizeButtonRect = ButtonRect.create btnX btnY 0.0f 0.0f
             MinimizeButtonRect = ButtonRect.create btnX btnY (float32 bs) (float32 bs)
         }
-    | Composit.Ui.Theme.Motif ->
+    | Composit.Shell.Theme.Motif ->
         let bw = theme.BorderWidth
         let tbh = theme.TitleBarHeight
         let bs = theme.ButtonSize
@@ -206,13 +206,13 @@ let calculateGeometryForThemeWithTabWidth (theme: Composit.Ui.Theme.Theme) (tabW
             MaximizeButtonRect = ButtonRect.create maxX maxY (float32 bs) (float32 bs)
             MinimizeButtonRect = ButtonRect.create minX minY (float32 bs) (float32 bs)
         }
-    | Composit.Ui.Theme.Tab ->
+    | Composit.Shell.Theme.Tab ->
         calculateGeometryWithParamsAndTabWidth theme.BorderWidth theme.TitleBarHeight theme.ButtonSize true tabWidth clientX clientY clientWidth clientHeight
     | _ ->
         calculateGeometryWithParamsAndTabWidth theme.BorderWidth theme.TitleBarHeight theme.ButtonSize false tabWidth clientX clientY clientWidth clientHeight
 
 /// Calculate decoration geometry for a specific theme
-let calculateGeometryForTheme (theme: Composit.Ui.Theme.Theme) (clientX: int) (clientY: int) (clientWidth: int) (clientHeight: int) : DecorationGeometry =
+let calculateGeometryForTheme (theme: Composit.Shell.Theme.Theme) (clientX: int) (clientY: int) (clientWidth: int) (clientHeight: int) : DecorationGeometry =
     calculateGeometryForThemeWithTabWidth theme None clientX clientY clientWidth clientHeight
 
 // =============================================================================
