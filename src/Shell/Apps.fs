@@ -1,11 +1,38 @@
 /// Built-in utility applications
-module Composit.Ui.Apps
+module Composit.Shell.Apps
 
 open System
 open System.IO
 open Composit.Ui.Reactive
 open Composit.Ui.Widget
 open Composit.Compositor
+
+module Reactive = Composit.Ui.Reactive
+module Menu = Composit.Ui.Menu
+
+let private colorSwatch = Composit.Ui.Widgets.colorSwatch
+
+let private beosPanel child =
+    let t = Theme.currentUiTheme()
+    box t.Shadow (
+        Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
+            box t.Highlight (
+                Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
+                    box t.SurfaceColor (pad 8.0 child)))))
+
+let private beosButton label onClick =
+    let hovered = signal false
+    dynamic (fun () ->
+        let t = Theme.currentUiTheme()
+        let bg = if hovered.Value then t.SurfaceLight else t.ControlBg
+        hoverable (fun h -> hovered.Value <- h)
+            (clickable onClick
+                (box t.Highlight (
+                    Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
+                        box t.Shadow (
+                            Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
+                                box bg (
+                                    padXY 10.0 5.0 (textBoldStyled 12.0 t.TextColor label)))))))))
 
 // =============================================================================
 // Clock App
@@ -23,13 +50,13 @@ module Clock =
     let view () =
         let t = time.Value
         card (
-            columnSpaced 8.0f [
-                textStyled 12.0f Colors.textDim "CLOCK"
+            columnSpaced 8.0 [
+                textStyled 12.0 Colors.textDim "CLOCK"
                 divider
                 center (
-                    columnSpaced 4.0f [
-                        textBoldStyled 48.0f Colors.text (t.ToString("HH:mm:ss"))
-                        center (textStyled 16.0f Colors.textDim (t.ToString("dddd, MMMM d")))
+                    columnSpaced 4.0 [
+                        textBoldStyled 48.0 Colors.text (t.ToString("HH:mm:ss"))
+                        center (textStyled 16.0 Colors.textDim (t.ToString("dddd, MMMM d")))
                     ]
                 )
             ]
@@ -42,14 +69,14 @@ module Clock =
 module SystemMonitor =
     /// System stats
     type Stats = {
-        CpuUsage: float32
+        CpuUsage: float
         MemUsed: int64
         MemTotal: int64
         Uptime: TimeSpan
     }
 
     let stats = signal {
-        CpuUsage = 0.0f
+        CpuUsage = 0.0
         MemUsed = 0L
         MemTotal = 1L
         Uptime = TimeSpan.Zero
@@ -78,10 +105,10 @@ module SystemMonitor =
                 lastCpuTotal <- total
 
                 if totalDiff > 0L then
-                    float32 (totalDiff - idleDiff) / float32 totalDiff
-                else 0.0f
-            else 0.0f
-        with _ -> 0.0f
+                    float (totalDiff - idleDiff) / float totalDiff
+                else 0.0
+            else 0.0
+        with _ -> 0.0
 
     /// Read /proc/meminfo for memory usage
     let private readMemory () =
@@ -134,38 +161,38 @@ module SystemMonitor =
     /// System monitor widget
     let view () =
         let s = stats.Value
-        let memPercent = if s.MemTotal > 0L then float32 s.MemUsed / float32 s.MemTotal else 0.0f
+        let memPercent = if s.MemTotal > 0L then float s.MemUsed / float s.MemTotal else 0.0
 
         card (
-            columnSpaced 12.0f [
-                textStyled 12.0f Colors.textDim "SYSTEM MONITOR"
+            columnSpaced 12.0 [
+                textStyled 12.0 Colors.textDim "SYSTEM MONITOR"
                 divider
 
                 // CPU
-                columnSpaced 4.0f [
-                    rowSpaced 8.0f [
+                columnSpaced 4.0 [
+                    rowSpaced 8.0 [
                         textBold "CPU"
                         expanded (empty)
-                        textStyled 14.0f (if s.CpuUsage > 0.8f then Colors.error elif s.CpuUsage > 0.5f then Colors.warning else Colors.success)
-                            (sprintf "%.0f%%" (s.CpuUsage * 100.0f))
+                        textStyled 14.0 (if s.CpuUsage > 0.8 then Colors.error elif s.CpuUsage > 0.5 then Colors.warning else Colors.success)
+                            (sprintf "%.0f%%" (s.CpuUsage * 100.0))
                     ]
-                    progressBar s.CpuUsage (if s.CpuUsage > 0.8f then Colors.error elif s.CpuUsage > 0.5f then Colors.warning else Colors.success)
+                    progressBar s.CpuUsage (if s.CpuUsage > 0.8 then Colors.error elif s.CpuUsage > 0.5 then Colors.warning else Colors.success)
                 ]
 
                 // Memory
-                columnSpaced 4.0f [
-                    rowSpaced 8.0f [
+                columnSpaced 4.0 [
+                    rowSpaced 8.0 [
                         textBold "Memory"
                         expanded (empty)
-                        textStyled 14.0f Colors.text (sprintf "%s / %s" (formatBytes s.MemUsed) (formatBytes s.MemTotal))
+                        textStyled 14.0 Colors.text (sprintf "%s / %s" (formatBytes s.MemUsed) (formatBytes s.MemTotal))
                     ]
                     progressBar memPercent Colors.primary
                 ]
 
                 // Uptime
-                rowSpaced 8.0f [
-                    textStyled 12.0f Colors.textDim "Uptime:"
-                    textStyled 12.0f Colors.text (formatUptime s.Uptime)
+                rowSpaced 8.0 [
+                    textStyled 12.0 Colors.textDim "Uptime:"
+                    textStyled 12.0 Colors.text (formatUptime s.Uptime)
                 ]
             ]
         )
@@ -284,21 +311,21 @@ module DesktopPanel =
 
     /// Panel widget builder
     let view () =
-        desktopPanel
-            panelState
-            defaultApps
-            (fun app -> onLaunchApp app.Command)
-            (fun id -> onFocusWindow id)
-            (fun id -> onCloseWindow id)
-            toggleLauncher
+        dynamic (fun () ->
+            let t = Theme.currentUiTheme()
+            panelBar Top 36.0
+                [ panelButton (textBoldStyled 13.0 t.TextColor "Apps") "Applications" toggleLauncher ]
+                [ dynamic (fun () -> windowList panelState.Windows.Value onFocusWindow onCloseWindow) ]
+                [ dynamic (fun () -> statusArea panelState.ClockText.Value) ])
 
     /// Launcher popup widget builder
     let launcherView () =
-        Menu.launcherPopup
+        Menu.appLauncher
             panelState.LauncherState
             defaultApps
-            (fun app -> onLaunchApp app.Command)
-            closeLauncher
+            (fun app ->
+                closeLauncher()
+                onLaunchApp app.Command)
 
 /// Create a desktop panel window (full width, at top of screen)
 let createDesktopPanel screenWidth =
@@ -334,21 +361,21 @@ module AboutBox =
     let view () =
         let t = Theme.currentUiTheme()
         box t.PanelBg (
-            pad 16.0f (
-                columnSpaced 12.0f [
-                    center (textBoldStyled 18.0f t.TextColor "Composit")
-                    center (textStyled 12.0f t.TextDimColor "F# Wayland Compositor")
+            pad 16.0 (
+                columnSpaced 12.0 [
+                    center (textBoldStyled 18.0 t.TextColor "Composit")
+                    center (textStyled 12.0 t.TextDimColor "F# Wayland Compositor")
                     divider
                     beosPanel (
-                        columnSpaced 6.0f [
-                            textStyled 12.0f t.TextColor "Version 0.1"
-                            textStyled 12.0f t.TextColor "Built with .NET 10 and F#"
-                            textStyled 12.0f t.TextDimColor "Renderer: Software rasterizer"
-                            textStyled 12.0f t.TextDimColor "Protocols: xdg-shell, layer-shell"
+                        columnSpaced 6.0 [
+                            textStyled 12.0 t.TextColor "Version 0.1"
+                            textStyled 12.0 t.TextColor "Built with .NET 10 and F#"
+                            textStyled 12.0 t.TextDimColor "Renderer: Software rasterizer"
+                            textStyled 12.0 t.TextDimColor "Protocols: xdg-shell, layer-shell"
                         ]
                     )
                     divider
-                    center (textStyled 11.0f t.TextDimColor "Copyright 2025 Composit Authors")
+                    center (textStyled 11.0 t.TextDimColor "Copyright 2025 Composit Authors")
                 ]
             )
         )
@@ -384,8 +411,6 @@ module Preferences =
             | "wm2" -> Theme.wm2Theme
             | _ -> Theme.beosTheme
         Theme.setTheme newTheme
-        Colors.applyTheme newTheme
-        Menu.MenuColors.applyTheme newTheme
         Composit.WindowDecorations.syncFromTheme()
         selectedTheme.Value <- newTheme.Name
 
@@ -431,8 +456,8 @@ module Preferences =
             hoverable (fun h -> hovered.Value <- h)
                 (clickable (fun () -> switchMetal v)
                     (box bg
-                        (padXY 8.0f 4.0f
-                            (textBoldStyled 11.0f fg (metalLabel v))))))
+                        (padXY 8.0 4.0
+                            (textBoldStyled 11.0 fg (metalLabel v))))))
 
     let private themeOption (name: string) (theme: Theme.Theme) =
         let hovered = Reactive.signal false
@@ -447,16 +472,16 @@ module Preferences =
             hoverable (fun h -> hovered.Value <- h)
                 (clickable (fun () -> switchTheme name)
                     (box bg
-                        (padXY 12.0f 8.0f
-                            (rowSpaced 12.0f [
+                        (padXY 12.0 8.0
+                            (rowSpaced 12.0 [
                                 // Theme name
-                                columnSpaced 2.0f [
-                                    textBoldStyled 14.0f fg name
-                                    textStyled 11.0f (if isSelected then Color.rgb 200uy 200uy 200uy else t.TextDimColor)
+                                columnSpaced 2.0 [
+                                    textBoldStyled 14.0 fg name
+                                    textStyled 11.0 (if isSelected then Color.rgb 200uy 200uy 200uy else t.TextDimColor)
                                         (themeDescription name)
                                 ]
                                 // Color swatches
-                                rowSpaced 3.0f [
+                                rowSpaced 3.0 [
                                     colorSwatch theme.DesktopColor
                                     colorSwatch theme.ActiveTabColor
                                     colorSwatch theme.PanelBg
@@ -467,12 +492,12 @@ module Preferences =
     let view () =
         let t = Theme.currentUiTheme()
         box t.PanelBg (
-            pad 12.0f (
-                columnSpaced 10.0f [
-                    textBoldStyled 14.0f t.TextColor "Preferences"
+            pad 12.0 (
+                columnSpaced 10.0 [
+                    textBoldStyled 14.0 t.TextColor "Preferences"
                     divider
-                    textStyled 12.0f t.TextDimColor "Theme"
-                    columnSpaced 4.0f [
+                    textStyled 12.0 t.TextDimColor "Theme"
+                    columnSpaced 4.0 [
                         themeOption "BeOS" Theme.beosTheme
                         themeOption "Modern" Theme.modernTheme
                         themeOption "Amber" Theme.amberTheme
@@ -482,35 +507,35 @@ module Preferences =
                         themeOption "wm2" Theme.wm2Theme
                     ]
                     divider
-                    textStyled 12.0f t.TextDimColor "Motif metal (GPU shader)"
-                    rowSpaced 4.0f [
+                    textStyled 12.0 t.TextDimColor "Motif metal (GPU shader)"
+                    rowSpaced 4.0 [
                         metalOption Theme.Pixel
                         metalOption Theme.Polish
                         metalOption Theme.Brushed
                         metalOption Theme.Ridged
                     ]
                     divider
-                    textStyled 12.0f t.TextDimColor "Active Colors"
-                    rowSpaced 6.0f [
-                        columnSpaced 2.0f [
+                    textStyled 12.0 t.TextDimColor "Active Colors"
+                    rowSpaced 6.0 [
+                        columnSpaced 2.0 [
                             colorSwatch t.DesktopColor
-                            textStyled 9.0f t.TextDimColor "Desktop"
+                            textStyled 9.0 t.TextDimColor "Desktop"
                         ]
-                        columnSpaced 2.0f [
+                        columnSpaced 2.0 [
                             colorSwatch t.ActiveTabColor
-                            textStyled 9.0f t.TextDimColor "Tab"
+                            textStyled 9.0 t.TextDimColor "Tab"
                         ]
-                        columnSpaced 2.0f [
+                        columnSpaced 2.0 [
                             colorSwatch t.PanelBg
-                            textStyled 9.0f t.TextDimColor "Panel"
+                            textStyled 9.0 t.TextDimColor "Panel"
                         ]
-                        columnSpaced 2.0f [
+                        columnSpaced 2.0 [
                             colorSwatch t.PrimaryColor
-                            textStyled 9.0f t.TextDimColor "Primary"
+                            textStyled 9.0 t.TextDimColor "Primary"
                         ]
-                        columnSpaced 2.0f [
+                        columnSpaced 2.0 [
                             colorSwatch t.ErrorColor
-                            textStyled 9.0f t.TextDimColor "Error"
+                            textStyled 9.0 t.TextDimColor "Error"
                         ]
                     ]
                 ]
@@ -537,7 +562,7 @@ module BeOSDemo =
     open Renderer
 
     let private clickCount = Reactive.signal 0
-    let private sliderVal = Reactive.signal 0.4f
+    let private sliderVal = Reactive.signal 0.4
     let private checkA = Reactive.signal true
     let private checkB = Reactive.signal false
 
@@ -546,38 +571,38 @@ module BeOSDemo =
         let hovered = Reactive.signal false
         dynamic (fun () ->
             let t = Theme.currentUiTheme()
-            let checked = state.Value
+            let isChecked = state.Value
             hoverable (fun h -> hovered.Value <- h)
                 (clickable (fun () -> state.Value <- not state.Value)
-                    (rowSpaced 6.0f [
+                    (rowSpaced 6.0 [
                         // Checkbox square (inset bevel)
                         box (if hovered.Value then t.MidHighlight else t.Shadow) (
-                            Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                            Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
                                 box t.Highlight (
-                                    Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
-                                        sized 12.0f 12.0f (
+                                    Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
+                                        sized 12.0 12.0 (
                                             box t.DocumentBg (
-                                                if checked then
-                                                    center (textStyled 10.0f t.TextColor "X")
+                                                if isChecked then
+                                                    center (textStyled 10.0 t.TextColor "X")
                                                 else empty
                                             ))))))
-                        textStyled 12.0f t.TextColor label
+                        textStyled 12.0 t.TextColor label
                     ])))
 
     /// BeOS-style progress bar with bevel inset
-    let private beosProgressBar (progress: float32) =
+    let private beosProgressBar (progress: float) =
         let t = Theme.currentUiTheme()
-        let w = 180.0f
-        let h = 16.0f
+        let w = 180.0
+        let h = 16.0
         sizedW w (
             // Inset frame
             box t.Shadow (
-                Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+                Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
                     box t.Highlight (
-                        Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                        Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
                             sizedH h (
                                 box t.DocumentBg (
-                                    SizedBox(Some (w * (min 1.0f (max 0.0f progress))), Some h,
+                                    SizedBox(Some (w * (min 1.0 (max 0.0 progress))), Some h,
                                         box (Color.rgb 102uy 152uy 203uy) empty)
                                 )))))))
 
@@ -585,80 +610,80 @@ module BeOSDemo =
     let private beosTextInput (text: string) =
         let t = Theme.currentUiTheme()
         box t.Shadow (
-            Padding({ Left = 1.0f; Top = 1.0f; Right = 0.0f; Bottom = 0.0f },
+            Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
                 box t.Highlight (
-                    Padding({ Left = 0.0f; Top = 0.0f; Right = 1.0f; Bottom = 1.0f },
+                    Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
                         box t.DocumentBg (
-                            padXY 4.0f 3.0f (
-                                textStyled 12.0f t.TextColor text))))))
+                            padXY 4.0 3.0 (
+                                textStyled 12.0 t.TextColor text))))))
 
     let view () =
         let t = Theme.currentUiTheme()
         let clicks = clickCount.Value
         box t.PanelBg (
-            pad 10.0f (
-                columnSpaced 8.0f [
-                    textBoldStyled 13.0f t.TextColor "Widget Demo"
-                    sizedH 1.0f (box t.Shadow empty)
+            pad 10.0 (
+                columnSpaced 8.0 [
+                    textBoldStyled 13.0 t.TextColor "Widget Demo"
+                    sizedH 1.0 (box t.Shadow empty)
 
                     // Raised buttons
-                    textStyled 11.0f t.TextDimColor "Buttons"
-                    rowSpaced 6.0f [
+                    textStyled 11.0 t.TextDimColor "Buttons"
+                    rowSpaced 6.0 [
                         beosButton "Click Me" (fun () -> clickCount.Value <- clicks + 1)
                         beosButton "Reset" (fun () -> clickCount.Value <- 0)
                         beosButton "Disabled" (fun () -> ())
                     ]
-                    textStyled 11.0f t.TextDimColor (sprintf "Clicked: %d times" clicks)
+                    textStyled 11.0 t.TextDimColor (sprintf "Clicked: %d times" clicks)
 
-                    sizedH 1.0f (box t.Shadow empty)
+                    sizedH 1.0 (box t.Shadow empty)
 
                     // Checkboxes
-                    textStyled 11.0f t.TextDimColor "Checkboxes"
-                    rowSpaced 16.0f [
+                    textStyled 11.0 t.TextDimColor "Checkboxes"
+                    rowSpaced 16.0 [
                         beosCheck "Show grid" checkA
                         beosCheck "Antialiasing" checkB
                     ]
 
-                    sizedH 1.0f (box t.Shadow empty)
+                    sizedH 1.0 (box t.Shadow empty)
 
                     // Progress bar
-                    textStyled 11.0f t.TextDimColor "Progress"
+                    textStyled 11.0 t.TextDimColor "Progress"
                     beosProgressBar sliderVal.Value
-                    rowSpaced 6.0f [
-                        beosButton "-" (fun () -> sliderVal.Value <- max 0.0f (sliderVal.Value - 0.1f))
-                        textStyled 11.0f t.TextColor (sprintf "%.0f%%" (sliderVal.Value * 100.0f))
-                        beosButton "+" (fun () -> sliderVal.Value <- min 1.0f (sliderVal.Value + 0.1f))
+                    rowSpaced 6.0 [
+                        beosButton "-" (fun () -> sliderVal.Value <- max 0.0 (sliderVal.Value - 0.1))
+                        textStyled 11.0 t.TextColor (sprintf "%.0f%%" (sliderVal.Value * 100.0))
+                        beosButton "+" (fun () -> sliderVal.Value <- min 1.0 (sliderVal.Value + 0.1))
                     ]
 
-                    sizedH 1.0f (box t.Shadow empty)
+                    sizedH 1.0 (box t.Shadow empty)
 
                     // Text inputs
-                    textStyled 11.0f t.TextDimColor "Text Fields"
-                    rowSpaced 8.0f [
-                        sizedW 120.0f (beosTextInput "Hello, Motif!")
-                        sizedW 80.0f (beosTextInput "/boot/home")
+                    textStyled 11.0 t.TextDimColor "Text Fields"
+                    rowSpaced 8.0 [
+                        sizedW 120.0 (beosTextInput "Hello, Motif!")
+                        sizedW 80.0 (beosTextInput "/boot/home")
                     ]
 
-                    sizedH 1.0f (box t.Shadow empty)
+                    sizedH 1.0 (box t.Shadow empty)
 
                     // Inset panel with info
-                    textStyled 11.0f t.TextDimColor "Inset Panel"
+                    textStyled 11.0 t.TextDimColor "Inset Panel"
                     beosPanel (
-                        columnSpaced 4.0f [
-                            rowSpaced 8.0f [
-                                textStyled 11.0f t.TextColor "Theme:"
-                                textBoldStyled 11.0f t.PrimaryColor t.Name
+                        columnSpaced 4.0 [
+                            rowSpaced 8.0 [
+                                textStyled 11.0 t.TextColor "Theme:"
+                                textBoldStyled 11.0 t.PrimaryColor t.Name
                             ]
-                            rowSpaced 8.0f [
-                                textStyled 11.0f t.TextColor "Border:"
-                                textStyled 11.0f t.TextColor (sprintf "%dpx bevel" t.BorderWidth)
+                            rowSpaced 8.0 [
+                                textStyled 11.0 t.TextColor "Border:"
+                                textStyled 11.0 t.TextColor (sprintf "%dpx bevel" t.BorderWidth)
                             ]
-                            rowSpaced 8.0f [
-                                textStyled 11.0f t.TextColor "Tab:"
-                                textStyled 11.0f t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width" | Theme.Amber -> "Amber" | Theme.Slate -> "Slate" | Theme.Neon -> "Neon" | Theme.Motif -> "Motif" | Theme.Wm2 -> "wm2 (left)")
+                            rowSpaced 8.0 [
+                                textStyled 11.0 t.TextColor "Tab:"
+                                textStyled 11.0 t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width" | Theme.Amber -> "Amber" | Theme.Slate -> "Slate" | Theme.Neon -> "Neon" | Theme.Motif -> "Motif" | Theme.Wm2 -> "wm2 (left)")
                             ]
-                            rowSpaced 4.0f [
-                                textStyled 11.0f t.TextColor "Colors:"
+                            rowSpaced 4.0 [
+                                textStyled 11.0 t.TextColor "Colors:"
                                 colorSwatch t.ActiveTabColor
                                 colorSwatch t.DesktopColor
                                 colorSwatch t.PrimaryColor

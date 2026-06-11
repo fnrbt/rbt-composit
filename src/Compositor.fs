@@ -243,7 +243,7 @@ type XdgToplevel = {
     /// true when client draws its own decorations (CSD)
     mutable UseClientDecorations: bool
     /// Per-window decoration theme override (None = use runtime decoration rules)
-    mutable DecorationTheme: Composit.Ui.Theme.Theme option
+    mutable DecorationTheme: Composit.Shell.Theme.Theme option
 }
 
 type XdgPositioner = {

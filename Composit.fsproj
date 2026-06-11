@@ -13,7 +13,7 @@
     <Compile Include="src/DrmBackend.fs" />
     <Compile Include="src/Libinput.fs" />
     <Compile Include="src/Seat.fs" />
-    <Compile Include="src/Ui/Theme.fs" />
+    <Compile Include="src/Shell/Theme.fs" />
     <Compile Include="src/Compositor.fs" />
     <Compile Include="src/Desktop/DataExchange.fs" />
     <Compile Include="src/Desktop/Activation.fs" />
@@ -23,12 +23,8 @@
     <Compile Include="src/Desktop/SessionLock.fs" />
     <Compile Include="src/Desktop/OutputManagement.fs" />
     <Compile Include="src/WindowDecorations.fs" />
-    <Compile Include="src/Ui/Reactive.fs" />
-    <Compile Include="src/Ui/Widget.fs" />
-    <Compile Include="src/Ui/Menu.fs" />
-    <Compile Include="src/Ui/Layout.fs" />
-    <Compile Include="src/Ui/Apps.fs" />
-    <Compile Include="src/Ui/Render.fs" />
+    <Compile Include="src/Shell/Apps.fs" />
+    <Compile Include="src/Shell/Render.fs" />
     <Compile Include="src/Backend.fs" />
     <Compile Include="src/TestControl.fs" />
     <Compile Include="src/CudaInterop.fs" />
@@ -45,6 +41,7 @@
     <ProjectReference Include="../event_loop/EventLoop.fsproj" />
     <ProjectReference Include="../wayland/Wayland.fsproj" />
     <ProjectReference Include="../renderer/Renderer.fsproj" />
+    <ProjectReference Include="../widgets/Widgets.fsproj" />
     <!-- WebRTC peer/transport/congestion stack (peer layer only, not the SFU). -->
     <ProjectReference Include="../sfu/src/Sfu.Hosting/Sfu.Hosting.fsproj" />
   </ItemGroup>

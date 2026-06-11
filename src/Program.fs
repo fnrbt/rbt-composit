@@ -17,8 +17,8 @@ open Composit.Compositor
 open Composit.Desktop
 open Composit.WindowDecorations
 open Composit.Libinput
-open Composit.Ui.Render
-open Composit.Ui.Apps
+open Composit.Shell.Render
+open Composit.Shell.Apps
 open Composit.Ui.Widget
 open Composit.Ui.Layout
 open Renderer
@@ -88,9 +88,9 @@ type GrabMode =
     | NoGrab
     | MoveGrab of toplevel: XdgToplevel * startX: float * startY: float * origX: int * origY: int
     | ResizeGrab of toplevel: XdgToplevel * startX: float * startY: float * origW: int * origH: int * edges: uint32
-    | AppWindowMoveGrab of window: Composit.Ui.Apps.AppWindow * startX: float * startY: float * origX: int * origY: int
-    | AppWindowResizeGrab of window: Composit.Ui.Apps.AppWindow * startX: float * startY: float * origW: int * origH: int * edges: uint32
-    | Wm2ButtonGrab of window: Composit.Ui.Apps.SceneWindow * startMs: int64 * deleteArmed: bool
+    | AppWindowMoveGrab of window: Composit.Shell.Apps.AppWindow * startX: float * startY: float * origX: int * origY: int
+    | AppWindowResizeGrab of window: Composit.Shell.Apps.AppWindow * startX: float * startY: float * origW: int * origH: int * edges: uint32
+    | Wm2ButtonGrab of window: Composit.Shell.Apps.SceneWindow * startMs: int64 * deleteArmed: bool
 
 type Wm2MenuAction =
     | Wm2MenuNew
@@ -546,10 +546,6 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
 // Skia Scene Graph Rendering
 // =============================================================================
 
-/// Convert WlBuffer to SurfaceBuffer for scene graph (legacy compatibility)
-let wlBufferToSurface (buffer: WlBuffer) : SurfaceBuffer =
-    { Data = buffer.RawData; Width = buffer.Width; Height = buffer.Height; Stride = buffer.Stride }
-
 /// Cached managed-array framebuffer per buffer to avoid native memory leak from UnmanagedMemoryManager
 let private managedFbCache = System.Collections.Generic.Dictionary<uint32, Framebuffer>()
 
@@ -637,9 +633,9 @@ let private motifEnvFloat (name: string) fallback =
         | true, parsed -> parsed
         | false, _ -> fallback
 
-let private measuredTabWidth (theme: Composit.Ui.Theme.Theme) (title: string) (clientWidth: int) =
+let private measuredTabWidth (theme: Composit.Shell.Theme.Theme) (title: string) (clientWidth: int) =
     match theme.TabStyle with
-    | Composit.Ui.Theme.Tab ->
+    | Composit.Shell.Theme.Tab ->
         let outerWidth = clientWidth + theme.BorderWidth * 2
         let font = getCompositorFont()
         let titleTextWidth = int (Text.measureWidth font 12.0 title)
@@ -647,7 +643,7 @@ let private measuredTabWidth (theme: Composit.Ui.Theme.Theme) (title: string) (c
         Some (min outerWidth (max (theme.ButtonSize * 3 + WindowDecorations.ButtonSpacing * 2 + 16) (titleTextWidth + controlsWidth)))
     | _ -> None
 
-let private calculateDecorationGeometry (theme: Composit.Ui.Theme.Theme) (title: string) (contentX: int) (contentY: int) (contentWidth: int) (contentHeight: int) =
+let private calculateDecorationGeometry (theme: Composit.Shell.Theme.Theme) (title: string) (contentX: int) (contentY: int) (contentWidth: int) (contentHeight: int) =
     WindowDecorations.calculateGeometryForThemeWithTabWidth theme (measuredTabWidth theme title contentWidth) contentX contentY contentWidth contentHeight
 
 let private displayTitle (title: string) (appId: string) =
@@ -657,8 +653,8 @@ let private toplevelDecorationTheme (toplevel: XdgToplevel) =
     match toplevel.DecorationTheme with
     | Some theme -> theme
     | None ->
-        Composit.Ui.Theme.decorationThemeFor {
-            Kind = Composit.Ui.Theme.WaylandClient
+        Composit.Shell.Theme.decorationThemeFor {
+            Kind = Composit.Shell.Theme.WaylandClient
             Title = displayTitle toplevel.Title toplevel.AppId
             AppId = toplevel.AppId
         }
@@ -667,8 +663,8 @@ let private builtinDecorationTheme (window: AppWindow) =
     match window.DecorationTheme with
     | Some theme -> theme
     | None ->
-        Composit.Ui.Theme.decorationThemeFor {
-            Kind = Composit.Ui.Theme.BuiltinApp
+        Composit.Shell.Theme.decorationThemeFor {
+            Kind = Composit.Shell.Theme.BuiltinApp
             Title = window.Title
             AppId = ""
         }
@@ -863,7 +859,7 @@ let private drawMotifPixelRows (ctx: DrawContext) x y (rows: string[]) =
 /// Draw BeOS-style beveled border frame
 /// Real BeOS: raised frame with highlight (bright) on top-left, shadow (dark) on bottom-right
 /// Each layer goes from outer (most contrast) to inner (least contrast)
-let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
     let tbh = t.TitleBarHeight
     let baseColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
@@ -894,7 +890,7 @@ let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool
         ctx.Emit(Line(vec2 (float (bx+bw-1)) (float (by+1)), vec2 (float (bx+bw-1)) (float (by+bh-2)), sh, 1.0<px>))
 
 /// Draw BeOS-style tab with gradient and proper buttons
-let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let font = getCompositorFont()
     let fontSize = 12.0
     let bs = t.ButtonSize
@@ -971,7 +967,7 @@ let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (i
     ctx.FillText(titleX, titleY, title)
 
 /// Draw Amber-style decorations: polished modern tab with rounded corners, gradient, shadow, traffic-light buttons
-let drawAmberDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawAmberDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let font = getCompositorFont()
     let bw = t.BorderWidth
     let tbh = t.TitleBarHeight
@@ -1033,7 +1029,7 @@ let drawAmberDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: s
     ctx.FillText(titleX, titleY, title)
 
 /// Draw Slate-style decorations: clean Haiku-inspired with accent stripe, pill buttons
-let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let font = getCompositorFont()
     let bw = t.BorderWidth
     let tbh = t.TitleBarHeight
@@ -1090,7 +1086,7 @@ let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: s
     ctx.FillText(titleX, titleY, title)
 
 /// Draw Neon-style decorations: dramatic warm glow, radial gradient, circular buttons
-let drawNeonDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawNeonDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let font = getCompositorFont()
     let bw = t.BorderWidth
     let tbh = t.TitleBarHeight
@@ -1191,9 +1187,9 @@ type private MetalParams = {
 }
 
 let private metalParamsFor = function
-    | Composit.Ui.Theme.Polish  -> { Intensity = 0.60f; Sheen = 0.0f; Sparkle = 0.0f; AsymBias = 1.0f }
-    | Composit.Ui.Theme.Brushed -> { Intensity = 0.55f; Sheen = 0.6f; Sparkle = 0.0f; AsymBias = 1.0f }
-    | Composit.Ui.Theme.Ridged  -> { Intensity = 0.55f; Sheen = 1.0f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | Composit.Shell.Theme.Polish  -> { Intensity = 0.60f; Sheen = 0.0f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | Composit.Shell.Theme.Brushed -> { Intensity = 0.55f; Sheen = 0.6f; Sparkle = 0.0f; AsymBias = 1.0f }
+    | Composit.Shell.Theme.Ridged  -> { Intensity = 0.55f; Sheen = 1.0f; Sparkle = 0.0f; AsymBias = 1.0f }
     | _ -> { Intensity = 0.0f; Sheen = 0.0f; Sparkle = 0.0f; AsymBias = 0.0f }
 
 let private polishPalette (active: bool) =
@@ -1297,7 +1293,7 @@ let private ridgedElementShader (l: float32) (t: float32) (r: float32) (b: float
 
 let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
                         (active: bool) (p: MetalParams) (strengthMul: float32)
-                        (variant: Composit.Ui.Theme.MotifMetalVariant) =
+                        (variant: Composit.Shell.Theme.MotifMetalVariant) =
     if w <= 0 || h <= 0 then () else
     let rect = rendererRect (float l) (float t) (float w) (float h)
     let fl, ft, fr, fb = float32 l, float32 t, float32 (l + w), float32 (t + h)
@@ -1309,7 +1305,7 @@ let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
     let isTall = aspect < 0.5f
     let expr =
         match variant with
-        | Composit.Ui.Theme.Brushed ->
+        | Composit.Shell.Theme.Brushed ->
             let amp = (if active then 0.20f else 0.16f) * p.Intensity * strengthMul
             // Pure horizontal banding everywhere; frequency tuned to the
             // element's vertical extent so we see roughly 2-7 bands.
@@ -1318,7 +1314,7 @@ let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
                 elif isTall then 0.13f     // side frame: ~6-7 bands down its length
                 else 0.36f                 // button: ~1 visible band across 17px
             brushedElementShader fl ft fr fb active p strengthMul freqY amp
-        | Composit.Ui.Theme.Ridged ->
+        | Composit.Shell.Theme.Ridged ->
             let amp = (if active then 0.55f else 0.45f) * p.Intensity * strengthMul
             let notchW = 1.4f
             // Horizontal notch lines. For wide elements we drop one notch
@@ -1336,18 +1332,18 @@ let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
 
 /// Title-band overlay — emitted BEFORE the buttons and title text are drawn,
 /// so they composite on top of the shader.
-let private emitMotifTitleArea (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+let private emitMotifTitleArea (ctx: DrawContext) (variant: Composit.Shell.Theme.MotifMetalVariant)
                                (geom: DecorationGeometry) (isActive: bool) =
-    if variant = Composit.Ui.Theme.Pixel then () else
+    if variant = Composit.Shell.Theme.Pixel then () else
     let p = metalParamsFor variant
     let titleH = geom.ClientY - geom.OuterY
     emitElement ctx geom.OuterX geom.OuterY geom.OuterWidth titleH isActive p 0.9f variant
 
 /// Per-button overlay — emitted AFTER the button's pixel art so each button
 /// gets its own polished bezel gradient on top.
-let private emitMotifButton (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+let private emitMotifButton (ctx: DrawContext) (variant: Composit.Shell.Theme.MotifMetalVariant)
                             (br: WindowDecorations.ButtonRect) (isActive: bool) =
-    if variant = Composit.Ui.Theme.Pixel then () else
+    if variant = Composit.Shell.Theme.Pixel then () else
     let p = metalParamsFor variant
     emitElement ctx (int br.Left) (int br.Top) (int br.Width) (int br.Height) isActive p 1.15f variant
 
@@ -1356,9 +1352,9 @@ let private emitMotifButton (ctx: DrawContext) (variant: Composit.Ui.Theme.Motif
 /// split at the FVWM mid-notch so the upper and lower halves get their own
 /// independent gradients (rather than one window-tall strip that smears the
 /// gradient out invisibly).
-let private emitMotifFrames (ctx: DrawContext) (variant: Composit.Ui.Theme.MotifMetalVariant)
+let private emitMotifFrames (ctx: DrawContext) (variant: Composit.Shell.Theme.MotifMetalVariant)
                             (geom: DecorationGeometry) (isActive: bool) =
-    if variant = Composit.Ui.Theme.Pixel then () else
+    if variant = Composit.Shell.Theme.Pixel then () else
     let p = metalParamsFor variant
     let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
     let cy = geom.ClientY
@@ -1378,7 +1374,7 @@ let private emitMotifFrames (ctx: DrawContext) (variant: Composit.Ui.Theme.Motif
     emitElement ctx ox bottomStripTop ow bw isActive p 1.3f variant
 
 /// Draw the Motif/CDE crop literally: segmented 5px frame, 18px title band, three raised title buttons.
-let drawMotifDecorations (ctx: DrawContext) (geom: DecorationGeometry) (titleText: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawMotifDecorations (ctx: DrawContext) (geom: DecorationGeometry) (titleText: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let font = getMotifTitleFont()
     let ox, oy, ow, oh = geom.OuterX, geom.OuterY, geom.OuterWidth, geom.OuterHeight
     let cx, cy, cw, ch = geom.ClientX, geom.ClientY, geom.ClientWidth, geom.ClientHeight
@@ -1664,8 +1660,8 @@ let drawMotifDecorations (ctx: DrawContext) (geom: DecorationGeometry) (titleTex
     // For Pixel variant, keep the original soft white sheen overlay; for the
     // other variants, emit per-segment dark vignettes at the right points so
     // they composite ON TOP of each element's pixel art rather than under it.
-    let metalVariant = Composit.Ui.Theme.currentMotifMetal()
-    if metalVariant = Composit.Ui.Theme.Pixel then
+    let metalVariant = Composit.Shell.Theme.currentMotifMetal()
+    if metalVariant = Composit.Shell.Theme.Pixel then
         if isActive then
             let sheenTop = float (oy + 1)
             let sheenH = 9.0
@@ -2251,7 +2247,7 @@ let private wm2ResizeRegion frameW =
 /// Build wm2 from source-like shaped child-window nodes: parent frame, tab,
 /// hide button, and resize child. This keeps ShapeBounding/ShapeClip separate
 /// so invisible shape holes are not accidentally painted as pixels.
-let private buildWm2DecorationScene (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let private buildWm2DecorationScene (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     let frameW = t.BorderWidth
     let tabTopH = 2
     let tabW =
@@ -2361,12 +2357,12 @@ let private buildWm2DecorationScene (geom: DecorationGeometry) (title: string) (
 
 /// Draw wm2-style decorations from the wm2-4 source constants: gray80 tab,
 /// gray95 frame, TAB_TOP_HEIGHT=2, FRAME_WIDTH=7, and a single hide button.
-let drawWm2Decorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
+let drawWm2Decorations (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
     buildWm2DecorationScene geom title isActive t
     |> emitDecorationNode ctx
 
-let drawWm2ResizeHandle (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Ui.Theme.Theme) =
-    if isActive && t.TabStyle = Composit.Ui.Theme.Wm2 then
+let drawWm2ResizeHandle (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool) (t: Composit.Shell.Theme.Theme) =
+    if isActive && t.TabStyle = Composit.Shell.Theme.Wm2 then
         let size = t.BorderWidth * 2
         { Name = "wm2-resize-child"
           X = geom.ClientX + geom.ClientWidth - size
@@ -2380,14 +2376,14 @@ let drawWm2ResizeHandle (ctx: DrawContext) (geom: DecorationGeometry) (isActive:
         |> emitDecorationNode ctx
 
 /// Draw window decorations to a DrawContext, with optional per-window theme override
-let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (themeOverride: Composit.Ui.Theme.Theme option) =
-    let t = themeOverride |> Option.defaultValue (Composit.Ui.Theme.currentUiTheme())
+let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (isActive: bool) (themeOverride: Composit.Shell.Theme.Theme option) =
+    let t = themeOverride |> Option.defaultValue (Composit.Shell.Theme.currentUiTheme())
     match t.TabStyle with
-    | Composit.Ui.Theme.Tab ->
+    | Composit.Shell.Theme.Tab ->
         // BeOS style: beveled border frame + gradient tab
         drawBeosBorder ctx geom isActive t
         drawBeosTab ctx geom title isActive t
-    | Composit.Ui.Theme.FullWidth ->
+    | Composit.Shell.Theme.FullWidth ->
         // Modern style: rounded border + full-width title bar
         let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
         let titleBarColor = if isActive then t.ActiveTabColor else t.InactiveTabColor
@@ -2423,11 +2419,11 @@ let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (titl
         ctx.Emit(FillRoundedRect(btnRect geom.CloseButtonRect, float t.ButtonRadius * 1.0<px>, t.ErrorColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MaximizeButtonRect, float t.ButtonRadius * 1.0<px>, t.SuccessColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MinimizeButtonRect, float t.ButtonRadius * 1.0<px>, t.WarningColor))
-    | Composit.Ui.Theme.Amber -> drawAmberDecorations ctx geom title isActive t
-    | Composit.Ui.Theme.Slate -> drawSlateDecorations ctx geom title isActive t
-    | Composit.Ui.Theme.Neon -> drawNeonDecorations ctx geom title isActive t
-    | Composit.Ui.Theme.Motif -> drawMotifDecorations ctx geom title isActive t
-    | Composit.Ui.Theme.Wm2 -> drawWm2Decorations ctx geom title isActive t
+    | Composit.Shell.Theme.Amber -> drawAmberDecorations ctx geom title isActive t
+    | Composit.Shell.Theme.Slate -> drawSlateDecorations ctx geom title isActive t
+    | Composit.Shell.Theme.Neon -> drawNeonDecorations ctx geom title isActive t
+    | Composit.Shell.Theme.Motif -> drawMotifDecorations ctx geom title isActive t
+    | Composit.Shell.Theme.Wm2 -> drawWm2Decorations ctx geom title isActive t
 
 let private argValue (argv: string[]) name =
     argv
@@ -2483,8 +2479,8 @@ let private renderDecorationFixture (argv: string[]) =
 
     let themeName = argValue argv "--fixture-theme" |> Option.defaultValue "Motif"
     let theme =
-        Composit.Ui.Theme.themeByName themeName
-        |> Option.defaultValue Composit.Ui.Theme.motifTheme
+        Composit.Shell.Theme.themeByName themeName
+        |> Option.defaultValue Composit.Shell.Theme.motifTheme
     let leftPad, topPad = WindowDecorations.clientOffsetForTheme theme
     let contentX = marginX + leftPad
     let contentY = marginY + topPad
@@ -2549,16 +2545,13 @@ let private wm2MenuSelectedIndex (menu: Wm2MenuState) (px: int) (py: int) =
         let index = localY / menu.EntryHeight
         if index >= 0 && index < menu.Items.Length then Some index else None
 
-let private drawWm2MenuOverlay (ctx: DrawContext) (server: Server) =
-    match server.Wm2Menu with
-    | None -> ()
-    | Some menu when menu.Items.IsEmpty -> ()
-    | Some menu ->
+let private drawWm2MenuOverlayNode (ctx: DrawContext) (menu: Wm2MenuState) pointerX pointerY =
+    if not menu.Items.IsEmpty then
         let height = wm2MenuHeight menu
         let x = menu.X
         let y = menu.Y
         let gray80 = Color.rgb 204uy 204uy 204uy
-        let selected = wm2MenuSelectedIndex menu (int server.PointerX) (int server.PointerY)
+        let selected = wm2MenuSelectedIndex menu pointerX pointerY
         let font = getCompositorFont()
         let fontSize = 12.0
         let ascent = Text.winAscent font fontSize
@@ -2591,158 +2584,306 @@ let private drawWm2ButtonGrabOverlay (ctx: DrawContext) (geom: DecorationGeometr
             ctx.Emit(FillRect(rendererRect (float r.Left) (float r.Top) (float r.Width) (float r.Height), Color.black))
     | _ -> ()
 
-/// Render entire scene to a DrawContext
-let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
-    // Clear to desktop background color from theme
-    ctx.Clear((Composit.Ui.Theme.currentUiTheme()).DesktopColor)
+type private SceneRect = {
+    X: int
+    Y: int
+    Width: int
+    Height: int
+}
 
-    // Layer shell: background
-    for ls in server.CompositorState.LayerSurfaces do
-        if ls.Layer = LayerShellLayer.Background && ls.Configured && ls.Surface.Mapped then
-            let x, y = calculateLayerSurfacePosition ls width height
-            match ls.Surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
-            | None -> ()
+type private LayerSurfaceSceneNode = {
+    Surface: WlLayerSurface
+    X: int
+    Y: int
+}
 
-    // Layer shell: bottom
-    for ls in server.CompositorState.LayerSurfaces do
-        if ls.Layer = LayerShellLayer.Bottom && ls.Configured && ls.Surface.Mapped then
-            let x, y = calculateLayerSurfacePosition ls width height
-            match ls.Surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
-            | None -> ()
+type private SceneWindowSceneNode = {
+    Window: SceneWindow
+    Title: string
+    Theme: Composit.Shell.Theme.Theme option
+    Decoration: DecorationGeometry option
+    ClientBounds: SceneRect
+    SurfaceX: int
+    SurfaceY: int
+    GeometryX: int
+    GeometryY: int
+    SurfaceWidth: int
+    SurfaceHeight: int
+    IsActive: bool
+}
 
-    // Unified scene stack (back to front)
-    let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
-    for sw in List.rev server.SceneStack do
-        match sw with
-        | WaylandWindow toplevel ->
-            let surface = toplevel.XdgSurface.Surface
-            if surface.Mapped then
-                let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
-                let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+type private Wm2MenuSceneNode = {
+    Menu: Wm2MenuState
+    PointerX: int
+    PointerY: int
+}
+
+type private SceneGraphNode =
+    | SceneLayerSurface of LayerSurfaceSceneNode
+    | SceneWindowNode of SceneWindowSceneNode
+    | ScenePopup of XdgPopup
+    | ScenePanel of AppWindow
+    | SceneLauncher of AppWindow
+    | SceneWm2Menu of Wm2MenuSceneNode
+    | SceneDragIcon of WlSurface * x: int * y: int
+    | SceneCursorSurface of WlSurface * x: int * y: int
+    | SceneCursorFallback of x: float * y: float
+
+type private DesktopSceneGraph = {
+    ClearColor: Color
+    NodesBackToFront: SceneGraphNode list
+    WindowsFrontToBack: SceneWindowSceneNode list
+}
+
+let private sceneRectContains (r: SceneRect) px py =
+    px >= r.X && px < r.X + r.Width && py >= r.Y && py < r.Y + r.Height
+
+let private surfaceSizeOr (fallbackW: int) (fallbackH: int) (surface: WlSurface) =
+    match surface.Current.Buffer with
+    | Some buffer when buffer.Width > 0 && buffer.Height > 0 -> buffer.Width, buffer.Height
+    | _ -> fallbackW, fallbackH
+
+let private sceneWindowNode (focusedId: int option) (sw: SceneWindow) =
+    let isActive = focusedId = Some (SceneWindow.id sw)
+    match sw with
+    | WaylandWindow toplevel ->
+        let surface = toplevel.XdgSurface.Surface
+        if not surface.Mapped then
+            None
+        else
+            let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
+            let useSSD = not isFullscreen && not toplevel.UseClientDecorations
+            let geomX = toplevel.XdgSurface.GeometryX
+            let geomY = toplevel.XdgSurface.GeometryY
+            let bufferW, bufferH = surfaceSizeOr toplevel.Width toplevel.Height surface
+            let gw =
+                if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth
+                elif bufferW > 0 then bufferW
+                else toplevel.Width
+            let gh =
+                if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight
+                elif bufferH > 0 then bufferH
+                else toplevel.Height
+
+            if useSSD then
                 let winTheme = toplevelDecorationTheme toplevel
-                let geomX = toplevel.XdgSurface.GeometryX
-                let geomY = toplevel.XdgSurface.GeometryY
-
-                if useSSD then
-                    match surface.Current.Buffer with
-                    | Some buffer ->
-                        let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else buffer.Width
-                        let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else buffer.Height
-                        let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-                        let contentX = toplevel.X + leftPad
-                        let contentY = toplevel.Y + topPad
-                        let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
-                        let isActive = focusedId = Some (SceneWindow.id sw)
-                        let outerX, outerY = geom.OuterX, geom.OuterY
-                        let localGeom = translateDecorationGeometry outerX outerY geom
-                        let localCtx = DrawContext()
-                        drawDecorationsToContext localCtx localGeom toplevel.Title isActive (Some winTheme)
-                        drawWm2ButtonGrabOverlay localCtx localGeom server sw
-
-                        let surfaceX = toplevel.X + leftPad - geomX
-                        let surfaceY = toplevel.Y + topPad - geomY
-                        drawSurfaceToContext localCtx buffer (float32 (surfaceX - outerX)) (float32 (surfaceY - outerY))
-
-                        for subsurface in server.CompositorState.Subsurfaces do
-                            if subsurface.Parent.Id = surface.Id then
-                                match subsurface.Surface.Current.Buffer with
-                                | Some subBuffer ->
-                                    let subX = surfaceX + subsurface.X
-                                    let subY = surfaceY + subsurface.Y
-                                    drawSurfaceToContext localCtx subBuffer (float32 (subX - outerX)) (float32 (subY - outerY))
-                                | None -> ()
-
-                        drawWm2ResizeHandle localCtx localGeom isActive winTheme
-                        emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
-                    | None -> ()
-                else
-                    let surfaceX = toplevel.X - geomX
-                    let surfaceY = toplevel.Y - geomY
-                    match surface.Current.Buffer with
-                    | Some buffer -> drawSurfaceToContext ctx buffer (float32 surfaceX) (float32 surfaceY)
-                    | None -> ()
-
-                    for subsurface in server.CompositorState.Subsurfaces do
-                        if subsurface.Parent.Id = surface.Id then
-                            match subsurface.Surface.Current.Buffer with
-                            | Some buffer ->
-                                let subX = surfaceX + subsurface.X
-                                let subY = surfaceY + subsurface.Y
-                                drawSurfaceToContext ctx buffer (float32 subX) (float32 subY)
-                            | None -> ()
-
-        | BuiltinWindow window when window.Visible ->
-            let appFb = renderAppWindowToFramebuffer window
+                let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
+                let contentX = toplevel.X + leftPad
+                let contentY = toplevel.Y + topPad
+                let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
+                Some {
+                    Window = sw
+                    Title = toplevel.Title
+                    Theme = Some winTheme
+                    Decoration = Some geom
+                    ClientBounds = { X = contentX; Y = contentY; Width = gw; Height = gh }
+                    SurfaceX = contentX - geomX
+                    SurfaceY = contentY - geomY
+                    GeometryX = geomX
+                    GeometryY = geomY
+                    SurfaceWidth = gw
+                    SurfaceHeight = gh
+                    IsActive = isActive
+                }
+            else
+                Some {
+                    Window = sw
+                    Title = toplevel.Title
+                    Theme = None
+                    Decoration = None
+                    ClientBounds = { X = toplevel.X; Y = toplevel.Y; Width = gw; Height = gh }
+                    SurfaceX = toplevel.X - geomX
+                    SurfaceY = toplevel.Y - geomY
+                    GeometryX = geomX
+                    GeometryY = geomY
+                    SurfaceWidth = gw
+                    SurfaceHeight = gh
+                    IsActive = isActive
+                }
+    | BuiltinWindow window ->
+        if not window.Visible then
+            None
+        else
             let winTheme = builtinDecorationTheme window
             let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
             let contentX = window.X + leftPad
             let contentY = window.Y + topPad
             let geom = calculateDecorationGeometry winTheme window.Title contentX contentY window.Width window.Height
-            let isActive = focusedId = Some (SceneWindow.id sw)
+            Some {
+                Window = sw
+                Title = window.Title
+                Theme = Some winTheme
+                Decoration = Some geom
+                ClientBounds = { X = contentX; Y = contentY; Width = window.Width; Height = window.Height }
+                SurfaceX = contentX
+                SurfaceY = contentY
+                GeometryX = 0
+                GeometryY = 0
+                SurfaceWidth = window.Width
+                SurfaceHeight = window.Height
+                IsActive = isActive
+            }
+
+let private layerSurfaceNodes server width height layer =
+    server.CompositorState.LayerSurfaces
+    |> List.choose (fun ls ->
+        if ls.Layer = layer && ls.Configured && ls.Surface.Mapped then
+            let x, y = calculateLayerSurfacePosition ls width height
+            Some (SceneLayerSurface { Surface = ls; X = x; Y = y })
+        else
+            None)
+
+let private popupNodes server =
+    server.CompositorState.Popups
+    |> List.rev
+    |> List.choose (fun popup ->
+        if popup.XdgSurface.Surface.Mapped then Some (ScenePopup popup) else None)
+
+let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
+    let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
+    let windowNodes = server.SceneStack |> List.choose (sceneWindowNode focusedId)
+
+    let panelNodes =
+        match server.PanelWindow with
+        | Some panel -> [ ScenePanel panel ]
+        | None -> []
+
+    let launcherNodes =
+        match server.LauncherWindow with
+        | Some launcher when launcher.Height > 0 -> [ SceneLauncher launcher ]
+        | _ -> []
+
+    let menuNodes =
+        match server.Wm2Menu with
+        | Some menu when not menu.Items.IsEmpty ->
+            [ SceneWm2Menu { Menu = menu; PointerX = int server.PointerX; PointerY = int server.PointerY } ]
+        | _ -> []
+
+    let dragNodes =
+        match server.CompositorState.ActiveDrag with
+        | Some drag when not drag.Dropped ->
+            match drag.Icon with
+            | Some iconSurface when iconSurface.Current.Buffer.IsSome ->
+                [ SceneDragIcon(iconSurface, int server.PointerX, int server.PointerY) ]
+            | _ -> []
+        | _ -> []
+
+    let cursorNodes =
+        match server.WsServer with
+        | Some _ -> []
+        | None ->
+            match server.CompositorState.Cursor.Surface with
+            | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
+                let cursorX = int server.PointerX - server.CompositorState.Cursor.HotspotX
+                let cursorY = int server.PointerY - server.CompositorState.Cursor.HotspotY
+                [ SceneCursorSurface(cursorSurface, cursorX, cursorY) ]
+            | _ ->
+                [ SceneCursorFallback(server.PointerX, server.PointerY) ]
+
+    let nodes = [
+        yield! layerSurfaceNodes server width height LayerShellLayer.Background
+        yield! layerSurfaceNodes server width height LayerShellLayer.Bottom
+        yield! (windowNodes |> List.rev |> List.map SceneWindowNode)
+        yield! popupNodes server
+        yield! layerSurfaceNodes server width height LayerShellLayer.Top
+        yield! panelNodes
+        yield! launcherNodes
+        yield! layerSurfaceNodes server width height LayerShellLayer.Overlay
+        yield! menuNodes
+        yield! dragNodes
+        yield! cursorNodes
+    ]
+
+    {
+        ClearColor = (Composit.Shell.Theme.currentUiTheme()).DesktopColor
+        NodesBackToFront = nodes
+        WindowsFrontToBack = windowNodes
+    }
+
+let private renderSubsurfaces (ctx: DrawContext) (server: Server) (parent: WlSurface) surfaceX surfaceY offsetX offsetY =
+    for subsurface in server.CompositorState.Subsurfaces do
+        if subsurface.Parent.Id = parent.Id then
+            match subsurface.Surface.Current.Buffer with
+            | Some buffer ->
+                let subX = surfaceX + subsurface.X
+                let subY = surfaceY + subsurface.Y
+                drawSurfaceToContext ctx buffer (float32 (subX - offsetX)) (float32 (subY - offsetY))
+            | None -> ()
+
+let private renderSceneWindowNode (ctx: DrawContext) (server: Server) (node: SceneWindowSceneNode) =
+    match node.Window with
+    | WaylandWindow toplevel ->
+        let surface = toplevel.XdgSurface.Surface
+        match node.Decoration, node.Theme with
+        | Some geom, Some winTheme ->
+            match surface.Current.Buffer with
+            | Some buffer ->
+                let outerX, outerY = geom.OuterX, geom.OuterY
+                let localGeom = translateDecorationGeometry outerX outerY geom
+                let localCtx = DrawContext()
+                drawDecorationsToContext localCtx localGeom node.Title node.IsActive (Some winTheme)
+                drawWm2ButtonGrabOverlay localCtx localGeom server node.Window
+                drawSurfaceToContext localCtx buffer (float32 (node.SurfaceX - outerX)) (float32 (node.SurfaceY - outerY))
+                renderSubsurfaces localCtx server surface node.SurfaceX node.SurfaceY outerX outerY
+                drawWm2ResizeHandle localCtx localGeom node.IsActive winTheme
+                emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
+            | None -> ()
+        | _ ->
+            match surface.Current.Buffer with
+            | Some buffer -> drawSurfaceToContext ctx buffer (float32 node.SurfaceX) (float32 node.SurfaceY)
+            | None -> ()
+            renderSubsurfaces ctx server surface node.SurfaceX node.SurfaceY 0 0
+
+    | BuiltinWindow window ->
+        match node.Decoration, node.Theme with
+        | Some geom, Some winTheme ->
+            let appFb = renderAppWindowToFramebuffer window
             let outerX, outerY = geom.OuterX, geom.OuterY
             let localGeom = translateDecorationGeometry outerX outerY geom
             let localCtx = DrawContext()
-            drawDecorationsToContext localCtx localGeom window.Title isActive (Some winTheme)
-            drawWm2ButtonGrabOverlay localCtx localGeom server sw
+            drawDecorationsToContext localCtx localGeom node.Title node.IsActive (Some winTheme)
+            drawWm2ButtonGrabOverlay localCtx localGeom server node.Window
             localCtx.Emit(Blit(appFb, vec2 (float localGeom.ClientX) (float localGeom.ClientY), 1.0))
-            drawWm2ResizeHandle localCtx localGeom isActive winTheme
+            drawWm2ResizeHandle localCtx localGeom node.IsActive winTheme
             emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
-        | BuiltinWindow _ -> ()
+        | _ -> ()
 
-    // Popups
-    for popup in List.rev server.CompositorState.Popups do
-        let surface = popup.XdgSurface.Surface
-        if surface.Mapped then
-            match surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 popup.X) (float32 popup.Y)
-            | None -> ()
-
-    // Layer shell: top
-    for ls in server.CompositorState.LayerSurfaces do
-        if ls.Layer = LayerShellLayer.Top && ls.Configured && ls.Surface.Mapped then
-            let x, y = calculateLayerSurfacePosition ls width height
-            match ls.Surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
-            | None -> ()
-
-    // Panel (always on top, no decorations)
-    match server.PanelWindow with
-    | Some panel ->
+let private renderSceneGraphNode (ctx: DrawContext) (server: Server) node =
+    match node with
+    | SceneLayerSurface layer ->
+        match layer.Surface.Surface.Current.Buffer with
+        | Some buffer -> drawSurfaceToContext ctx buffer (float32 layer.X) (float32 layer.Y)
+        | None -> ()
+    | SceneWindowNode window -> renderSceneWindowNode ctx server window
+    | ScenePopup popup ->
+        match popup.XdgSurface.Surface.Current.Buffer with
+        | Some buffer -> drawSurfaceToContext ctx buffer (float32 popup.X) (float32 popup.Y)
+        | None -> ()
+    | ScenePanel panel ->
         let appFb = renderAppWindowToFramebuffer panel
         ctx.Emit(Blit(appFb, vec2 (float panel.X) (float panel.Y), 1.0))
-    | None -> ()
-
-    // Launcher popup (on top of panel, no decorations)
-    match server.LauncherWindow with
-    | Some launcher when launcher.Height > 0 ->
+    | SceneLauncher launcher ->
         let appFb = renderAppWindowToFramebuffer launcher
         ctx.Emit(Blit(appFb, vec2 (float launcher.X) (float launcher.Y), 1.0))
-    | _ -> ()
+    | SceneWm2Menu menu -> drawWm2MenuOverlayNode ctx menu.Menu menu.PointerX menu.PointerY
+    | SceneDragIcon(surface, x, y) ->
+        match surface.Current.Buffer with
+        | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
+        | None -> ()
+    | SceneCursorSurface(surface, x, y) ->
+        match surface.Current.Buffer with
+        | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
+        | None -> ()
+    | SceneCursorFallback(x, y) ->
+        let r = rendererRect x y 8.0 8.0
+        ctx.Emit(FillRect(r, Color.white))
 
-    // Layer shell: overlay
-    for ls in server.CompositorState.LayerSurfaces do
-        if ls.Layer = LayerShellLayer.Overlay && ls.Configured && ls.Surface.Mapped then
-            let x, y = calculateLayerSurfacePosition ls width height
-            match ls.Surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
-            | None -> ()
+let private renderDesktopSceneGraph (ctx: DrawContext) (server: Server) (graph: DesktopSceneGraph) =
+    ctx.Clear(graph.ClearColor)
+    for node in graph.NodesBackToFront do
+        renderSceneGraphNode ctx server node
 
-    drawWm2MenuOverlay ctx server
-
-    // Drag icon — follows the pointer while a drag is in progress (before drop)
-    match server.CompositorState.ActiveDrag with
-    | Some drag when not drag.Dropped ->
-        match drag.Icon with
-        | Some iconSurface when iconSurface.Current.Buffer.IsSome ->
-            let buffer = iconSurface.Current.Buffer.Value
-            drawSurfaceToContext ctx buffer (float32 (int server.PointerX)) (float32 (int server.PointerY))
-        | _ -> ()
-    | _ -> ()
-
-    // Cursor — remoting mode forwards the cursor to the web client (image for app cursor
-    // surfaces, enum shape for wp_cursor_shape / wm2 overrides) instead of rendering it.
+let private syncRemoteCursorPresentation (server: Server) =
     match server.WsServer with
     | Some ws ->
         let st = server.CompositorState
@@ -2766,7 +2907,7 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
                     | Some rgba ->
                         // Dedup on the actual pixels, not buf.Id: object ids are per-client (so
                         // they collide when moving between windows) and get reused for in-place
-                        // cursor redraws — a content-blind key silently drops those changes.
+                        // cursor redraws - a content-blind key silently drops those changes.
                         let mutable h = 2166136261u
                         for b in rgba do h <- (h ^^^ uint32 b) * 16777619u
                         let sg = sprintf "%dx%d:%d,%d:%08x" buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY h
@@ -2774,21 +2915,17 @@ let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height:
                             ws.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
                             wrtc |> Option.iter (fun s -> s.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba))
                             lastCursorSig <- sg
-                            lastSentCursorShape <- 254uy  // force a fresh shape send next time we leave image mode
-                    | None -> sendShape 1uy  // unreadable cursor buffer → arrow rather than a stale image
+                            lastSentCursorShape <- 254uy
+                    | None -> sendShape 1uy
                 | _ ->
                     sendShape (match st.CurrentCursorShape with Some s -> byte s | None -> 1uy)
-    | None ->
-        // Non-remoting: render cursor in video frame
-        match server.CompositorState.Cursor.Surface with
-        | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
-            let buffer = cursorSurface.Current.Buffer.Value
-            let cursorX = int server.PointerX - server.CompositorState.Cursor.HotspotX
-            let cursorY = int server.PointerY - server.CompositorState.Cursor.HotspotY
-            drawSurfaceToContext ctx buffer (float32 cursorX) (float32 cursorY)
-        | _ ->
-            let r = rendererRect (float server.PointerX) (float server.PointerY) 8.0 8.0
-            ctx.Emit(FillRect(r, Color.white))
+    | None -> ()
+
+/// Render entire scene to a DrawContext
+let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
+    let graph = buildDesktopSceneGraph server width height
+    renderDesktopSceneGraph ctx server graph
+    syncRemoteCursorPresentation server
 
 /// Presentation selector: when the session is locked (ext-session-lock), show only the
 /// lock surface fullscreen over black, hiding the desktop; otherwise the normal scene.
@@ -2942,72 +3079,6 @@ let screenshotToPng (server: Server) (path: string) =
     backend.Finish() |> ignore
     saveFramebufferAsPng path fb width height
 
-/// Result of hit testing a point against toplevels with decorations
-type TopLevelHitResult =
-    | NoToplevelHit
-    | ClientAreaHit of toplevel: XdgToplevel * relX: int * relY: int
-    | DecorationHit of toplevel: XdgToplevel * hit: DecorationHit
-
-/// Find toplevel under cursor with decoration-aware hit testing
-let hitTestToplevels (toplevels: XdgToplevel list) (x: float) (y: float) : TopLevelHitResult =
-    let px = int x
-    let py = int y
-
-    // Test in front-to-back order (first in list is topmost)
-    toplevels
-    |> List.tryPick (fun toplevel ->
-        let surface = toplevel.XdgSurface.Surface
-        if not surface.Mapped then None
-        else
-            let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
-            let useSSD = not isFullscreen && not toplevel.UseClientDecorations
-            let geomX = toplevel.XdgSurface.GeometryX
-            let geomY = toplevel.XdgSurface.GeometryY
-            let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
-            let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
-
-            if useSSD then
-                // SSD: hit test against decoration geometry
-                let winTheme = toplevelDecorationTheme toplevel
-                let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-                let contentX = toplevel.X + leftPad
-                let contentY = toplevel.Y + topPad
-                let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
-
-                if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
-                   py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                    let hit = WindowDecorations.hitTestWithBorderWidth winTheme.BorderWidth geom x y
-                    match hit with
-                    | WindowDecorations.NoHit ->
-                        let relX = px - contentX + geomX
-                        let relY = py - contentY + geomY
-                        if relX >= 0 && relX < gw && relY >= 0 && relY < gh then
-                            Some (ClientAreaHit(toplevel, relX, relY))
-                        else
-                            None
-                    | _ ->
-                        Some (DecorationHit(toplevel, hit))
-                else
-                    None
-            else
-                // CSD or fullscreen: hit test against full buffer area (includes shadows)
-                // The surface is drawn at (toplevel.X - geomX, toplevel.Y - geomY)
-                let bufW, bufH =
-                    match surface.Current.Buffer with
-                    | Some buf -> buf.Width, buf.Height
-                    | None -> gw + geomX, gh + geomY
-                let surfX = toplevel.X - geomX
-                let surfY = toplevel.Y - geomY
-                if px >= surfX && px < surfX + bufW &&
-                   py >= surfY && py < surfY + bufH then
-                    let relX = px - surfX
-                    let relY = py - surfY
-                    Some (ClientAreaHit(toplevel, relX, relY))
-                else
-                    None)
-    |> Option.defaultValue NoToplevelHit
-
-
 /// Send xdg_toplevel configure with Activated state added or removed
 let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool) =
     let surface = toplevel.XdgSurface.Surface
@@ -3046,8 +3117,8 @@ let sceneWindowFromHit (hit: SceneHitResult) : SceneWindow option =
     | SceneBuiltinClientHit appWin -> Some (BuiltinWindow appWin)
     | SceneDecorationHit(sw, _) -> Some sw
 
-let private wm2ResizeHandleHit (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
-    if theme.TabStyle <> Composit.Ui.Theme.Wm2 then
+let private wm2ResizeHandleHit (theme: Composit.Shell.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
+    if theme.TabStyle <> Composit.Shell.Theme.Wm2 then
         false
     else
         let size = max 1 (theme.BorderWidth * 2)
@@ -3056,7 +3127,7 @@ let private wm2ResizeHandleHit (theme: Composit.Ui.Theme.Theme) (geom: Decoratio
         py >= geom.ClientY + geom.ClientHeight - size &&
         py < geom.ClientY + geom.ClientHeight
 
-let private wm2DecorationHit (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
+let private wm2DecorationHit (theme: Composit.Shell.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) =
     let fx = px - geom.OuterX
     let fy = py - geom.OuterY
     let xIndent = geom.ClientX - geom.OuterX
@@ -3083,76 +3154,69 @@ let private wm2DecorationHit (theme: Composit.Ui.Theme.Theme) (geom: DecorationG
     else
         WindowDecorations.NoHit
 
-let private decorationHitForTheme (theme: Composit.Ui.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) (x: float) (y: float) =
-    if theme.TabStyle = Composit.Ui.Theme.Wm2 then
+let private decorationHitForTheme (theme: Composit.Shell.Theme.Theme) (geom: DecorationGeometry) (px: int) (py: int) (x: float) (y: float) =
+    if theme.TabStyle = Composit.Shell.Theme.Wm2 then
         wm2DecorationHit theme geom px py
     else
         WindowDecorations.hitTestWithBorderWidth theme.BorderWidth geom x y
 
-/// Hit test the unified scene stack (front-to-back order)
-let hitTestScene (sceneStack: SceneWindow list) (x: float) (y: float) : SceneHitResult =
+let private hitTestSceneWindowNode (node: SceneWindowSceneNode) (x: float) (y: float) : SceneHitResult option =
     let px = int x
     let py = int y
 
-    sceneStack
-    |> List.tryPick (fun sw ->
-        match sw with
-        | WaylandWindow toplevel ->
-            let surface = toplevel.XdgSurface.Surface
-            if not surface.Mapped then None
-            else
-                let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
-                let useSSD = not isFullscreen && not toplevel.UseClientDecorations
-                let winTheme = toplevelDecorationTheme toplevel
-                let geomX = toplevel.XdgSurface.GeometryX
-                let geomY = toplevel.XdgSurface.GeometryY
-                let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
-                let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
-
-                if useSSD then
-                    let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-                    let contentX = toplevel.X + leftPad
-                    let contentY = toplevel.Y + topPad
-                    let geom = calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh
-                    if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
-                       py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                        let hit = decorationHitForTheme winTheme geom px py x y
-                        match hit with
-                        | WindowDecorations.NoHit ->
-                            let relX = px - contentX + geomX
-                            let relY = py - contentY + geomY
-                            if relX >= 0 && relX < gw && relY >= 0 && relY < gh then
-                                Some (SceneToplevelClientHit(toplevel, relX, relY))
-                            else None
-                        | _ -> Some (SceneDecorationHit(sw, hit))
-                    else None
-                else
-                    // For CSD windows, hit test against geometry bounds (not full buffer with shadows)
-                    if px >= toplevel.X && px < toplevel.X + gw &&
-                       py >= toplevel.Y && py < toplevel.Y + gh then
-                        let relX = px - toplevel.X + geomX
-                        let relY = py - toplevel.Y + geomY
-                        Some (SceneToplevelClientHit(toplevel, relX, relY))
-                    else None
-
-        | BuiltinWindow w when w.Visible ->
-            let winTheme = builtinDecorationTheme w
-            let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-            let contentX = w.X + leftPad
-            let contentY = w.Y + topPad
-            let geom = calculateDecorationGeometry winTheme w.Title contentX contentY w.Width w.Height
+    match node.Window with
+    | WaylandWindow toplevel ->
+        match node.Decoration, node.Theme with
+        | Some geom, Some winTheme ->
             if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
                py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
-                let hit = decorationHitForTheme winTheme geom px py x y
-                match hit with
+                match decorationHitForTheme winTheme geom px py x y with
                 | WindowDecorations.NoHit ->
-                    if px >= contentX && px < contentX + w.Width && py >= contentY && py < contentY + w.Height then
-                        Some (SceneBuiltinClientHit w)
-                    else None
-                | _ -> Some (SceneDecorationHit(sw, hit))
-            else None
-        | BuiltinWindow _ -> None)
+                    if sceneRectContains node.ClientBounds px py then
+                        Some (SceneToplevelClientHit(
+                            toplevel,
+                            px - node.ClientBounds.X + node.GeometryX,
+                            py - node.ClientBounds.Y + node.GeometryY))
+                    else
+                        None
+                | hit -> Some (SceneDecorationHit(node.Window, hit))
+            else
+                None
+        | _ ->
+            if sceneRectContains node.ClientBounds px py then
+                Some (SceneToplevelClientHit(
+                    toplevel,
+                    px - node.ClientBounds.X + node.GeometryX,
+                    py - node.ClientBounds.Y + node.GeometryY))
+            else
+                None
+
+    | BuiltinWindow window ->
+        match node.Decoration, node.Theme with
+        | Some geom, Some winTheme ->
+            if px >= geom.OuterX && px < geom.OuterX + geom.OuterWidth &&
+               py >= geom.OuterY && py < geom.OuterY + geom.OuterHeight then
+                match decorationHitForTheme winTheme geom px py x y with
+                | WindowDecorations.NoHit ->
+                    if sceneRectContains node.ClientBounds px py then
+                        Some (SceneBuiltinClientHit window)
+                    else
+                        None
+                | hit -> Some (SceneDecorationHit(node.Window, hit))
+            else
+                None
+        | _ ->
+            if sceneRectContains node.ClientBounds px py then Some (SceneBuiltinClientHit window) else None
+
+let private hitTestSceneGraph (graph: DesktopSceneGraph) (x: float) (y: float) : SceneHitResult =
+    graph.WindowsFrontToBack
+    |> List.tryPick (fun node -> hitTestSceneWindowNode node x y)
     |> Option.defaultValue NoSceneHit
+
+/// Hit test the compositor scene graph's window nodes in front-to-back order.
+let hitTestScene (server: Server) (x: float) (y: float) : SceneHitResult =
+    buildDesktopSceneGraph server server.ScreenWidth server.ScreenHeight
+    |> fun graph -> hitTestSceneGraph graph x y
 
 /// Set focus to a new SceneWindow (or None to unfocus all).
 /// Handles keyboard leave/enter, activated/deactivated state for Wayland windows,
@@ -3425,7 +3489,7 @@ let drainVirtualInput (server: Server) =
         | None -> ()
 
 let private isWm2Theme () =
-    (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+    (Composit.Shell.Theme.currentUiTheme()).TabStyle = Composit.Shell.Theme.Wm2
 
 let private sceneWindowSame a b =
     SceneWindow.id a = SceneWindow.id b
@@ -3441,31 +3505,35 @@ let private warpPointer (server: Server) x y =
     | None -> ()
 
 let private sceneWindowGeometry (sw: SceneWindow) =
-    match sw with
-    | WaylandWindow toplevel ->
-        let isFullscreen = toplevel.States.Contains(XdgToplevelState.Fullscreen)
-        if isFullscreen || toplevel.UseClientDecorations then
-            None
-        else
-            let winTheme = toplevelDecorationTheme toplevel
-            let geomX = toplevel.XdgSurface.GeometryX
-            let geomY = toplevel.XdgSurface.GeometryY
-            let gw = if toplevel.XdgSurface.GeometryWidth > 0 then toplevel.XdgSurface.GeometryWidth else toplevel.Width
-            let gh = if toplevel.XdgSurface.GeometryHeight > 0 then toplevel.XdgSurface.GeometryHeight else toplevel.Height
-            let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-            let contentX = toplevel.X + leftPad
-            let contentY = toplevel.Y + topPad
-            Some (winTheme, calculateDecorationGeometry winTheme toplevel.Title contentX contentY gw gh)
-    | BuiltinWindow window ->
-        let winTheme = builtinDecorationTheme window
-        let leftPad, topPad = WindowDecorations.clientOffsetForTheme winTheme
-        let contentX = window.X + leftPad
-        let contentY = window.Y + topPad
-        Some (winTheme, calculateDecorationGeometry winTheme window.Title contentX contentY window.Width window.Height)
+    match sceneWindowNode None sw with
+    | Some node ->
+        match node.Theme, node.Decoration with
+        | Some theme, Some geom -> Some (theme, geom)
+        | _ -> None
+    | None -> None
+
+let private dispatchAppWindowClick (window: AppWindow) originX originY px py =
+    let localX = float (px - originX)
+    let localY = float (py - originY)
+    let widget = window.Builder()
+    let bounds : Composit.Ui.Widget.Rect = { X = 0.0; Y = 0.0; Width = float window.Width; Height = float window.Height }
+    let layoutNode = Composit.Ui.Layout.layout widget bounds
+    let onClick, _ = Composit.Ui.Layout.hitTest layoutNode localX localY
+    match onClick with
+    | Some handler ->
+        handler()
+        window.NeedsRedraw <- true
+        true
+    | None -> false
+
+let private dispatchDecoratedAppWindowClick (window: AppWindow) px py =
+    match sceneWindowNode None (BuiltinWindow window) with
+    | Some node -> dispatchAppWindowClick window node.ClientBounds.X node.ClientBounds.Y px py
+    | None -> false
 
 let private wm2WarpToWindow (server: Server) (sw: SceneWindow) =
     match sceneWindowGeometry sw with
-    | Some (theme, geom) when theme.TabStyle = Composit.Ui.Theme.Wm2 ->
+    | Some (theme, geom) when theme.TabStyle = Composit.Shell.Theme.Wm2 ->
         let x = float (geom.OuterX + max 1 (theme.TitleBarHeight / 2))
         let y = float (geom.OuterY + theme.TitleBarHeight + 8)
         warpPointer server x y
@@ -3620,7 +3688,7 @@ let private wm2HandleOpenMenuButton (server: Server) evdevButton pressed =
 let private wm2HandleRightButton (server: Server) pressed =
     if isWm2Theme() && pressed then
         let activeFirst =
-            match hitTestScene server.SceneStack server.PointerX server.PointerY with
+            match hitTestScene server server.PointerX server.PointerY with
             | NoSceneHit -> true
             | _ -> false
         wm2Circulate server activeFirst
@@ -3637,7 +3705,7 @@ let private currentTimeMs () =
 
 let private wm2PointerInsideButton (server: Server) (sw: SceneWindow) =
     match sceneWindowGeometry sw with
-    | Some (theme, geom) when theme.TabStyle = Composit.Ui.Theme.Wm2 ->
+    | Some (theme, geom) when theme.TabStyle = Composit.Shell.Theme.Wm2 ->
         WindowDecorations.ButtonRect.contains geom.MinimizeButtonRect (float32 server.PointerX) (float32 server.PointerY)
     | _ -> false
 
@@ -3866,7 +3934,7 @@ let private dragTargetUnderPointer (server: Server) : (Client * WlSurface * int 
         match popupHit with
         | Some hit -> Some hit
         | None ->
-            match hitTestScene server.SceneStack server.PointerX server.PointerY with
+            match hitTestScene server server.PointerX server.PointerY with
             | SceneToplevelClientHit(toplevel, rx, ry) -> Some (toplevel.XdgSurface.Surface, rx, ry)
             | _ -> None
     match surfaceHit with
@@ -4032,10 +4100,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             // hover-fill effect, but we enable it whenever the default UI
             // theme is wm2 (other themes don't expect FFM semantics).
             let ffmActive =
-                (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+                (Composit.Shell.Theme.currentUiTheme()).TabStyle = Composit.Shell.Theme.Wm2
                 && (match server.Grab with NoGrab -> true | _ -> false)
             if ffmActive then
-                let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                let sceneHit = hitTestScene server server.PointerX server.PointerY
                 let hovered = sceneWindowFromHit sceneHit
                 let sameAsFocus =
                     match hovered, server.FocusedWindow with
@@ -4065,7 +4133,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | Some (popup, rx, ry) -> Some popup.XdgSurface.Surface, rx, ry
                 | None ->
                     // Hit test unified scene stack
-                    let hitResult = hitTestScene server.SceneStack server.PointerX server.PointerY
+                    let hitResult = hitTestScene server server.PointerX server.PointerY
                     match hitResult with
                     | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
                     | _ -> None, 0, 0
@@ -4205,7 +4273,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 | None -> ()
 
         // Hit test unified scene stack
-        let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+        let sceneHit = hitTestScene server server.PointerX server.PointerY
 
         match sceneHit with
         | SceneToplevelClientHit(toplevel, relX, relY) ->
@@ -4236,20 +4304,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                 if not (isWm2Theme()) then
                     setFocus server (Some sw)
                     raiseSceneWindow server sw
-                // Dispatch click to widget tree
-                let bwTheme = builtinDecorationTheme appWin
-                let leftPad, topPad = WindowDecorations.clientOffsetForTheme bwTheme
-                let contentX = appWin.X + leftPad
-                let contentY = appWin.Y + topPad
-                let localX = float32 (px - contentX)
-                let localY = float32 (py - contentY)
-                let widget = appWin.Builder()
-                let bounds = { X = 0.0f; Y = 0.0f; Width = float32 appWin.Width; Height = float32 appWin.Height }
-                let layoutNode = Composit.Ui.Layout.layout widget bounds
-                let (onClick, _) = Composit.Ui.Layout.hitTest layoutNode localX localY
-                match onClick with
-                | Some handler -> handler(); appWin.NeedsRedraw <- true
-                | None -> ()
+                dispatchDecoratedAppWindowClick appWin px py |> ignore
 
         | SceneDecorationHit(sw, decorationHit) ->
             if pressed then
@@ -4360,7 +4415,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         let y = int (evt.Y * float server.ScreenHeight / 1080.0)
 
         // Find window under touch point
-        let sceneHit = hitTestScene server.SceneStack (float x) (float y)
+        let sceneHit = hitTestScene server (float x) (float y)
         match sceneHit with
         | SceneToplevelClientHit(toplevel, relX, relY) ->
             let surface = toplevel.XdgSurface.Surface
@@ -4392,7 +4447,7 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
         let y = int (evt.Y * float server.ScreenHeight / 1080.0)
 
         // Find window and send motion
-        let sceneHit = hitTestScene server.SceneStack (float x) (float y)
+        let sceneHit = hitTestScene server (float x) (float y)
         match sceneHit with
         | SceneToplevelClientHit(toplevel, relX, relY) ->
             let surface = toplevel.XdgSurface.Surface
@@ -4512,17 +4567,17 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     | Some (popup, rx, ry) ->
                         Some popup.XdgSurface.Surface, rx, ry
                     | None ->
-                        let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                        let sceneHit = hitTestScene server server.PointerX server.PointerY
                         match sceneHit with
                         | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
                         | _ -> None, 0, 0
 
                 // Focus-follows-mouse for wm2 (web-client motion path)
                 let ffmActive =
-                    (Composit.Ui.Theme.currentUiTheme()).TabStyle = Composit.Ui.Theme.Wm2
+                    (Composit.Shell.Theme.currentUiTheme()).TabStyle = Composit.Shell.Theme.Wm2
                     && (match server.Grab with NoGrab -> true | _ -> false)
                 if ffmActive then
-                    let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                    let sceneHit = hitTestScene server server.PointerX server.PointerY
                     let hovered = sceneWindowFromHit sceneHit
                     let sameAsFocus =
                         match hovered, server.FocusedWindow with
@@ -4645,16 +4700,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
 
                 if launcherHit && pressed then
                     match server.LauncherWindow with
-                    | Some lw ->
-                        let localX = float32 (px - lw.X)
-                        let localY = float32 (py - lw.Y)
-                        let widget = lw.Builder()
-                        let bounds = { X = 0.0f; Y = 0.0f; Width = float32 lw.Width; Height = float32 lw.Height }
-                        let layoutNode = Composit.Ui.Layout.layout widget bounds
-                        let (onClick, _) = Composit.Ui.Layout.hitTest layoutNode localX localY
-                        match onClick with
-                        | Some handler -> handler(); lw.NeedsRedraw <- true
-                        | None -> ()
+                    | Some lw -> dispatchAppWindowClick lw lw.X lw.Y px py |> ignore
                     | None -> ()
 
                 // Check panel (absorbs clicks, no focus change)
@@ -4668,27 +4714,18 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 if panelHit && pressed && not launcherHit then
                     match server.PanelWindow with
                     | Some panel ->
-                        let localX = float32 (px - panel.X)
-                        let localY = float32 (py - panel.Y)
-                        let widget = panel.Builder()
-                        let bounds = { X = 0.0f; Y = 0.0f; Width = float32 panel.Width; Height = float32 panel.Height }
-                        let layoutNode = Composit.Ui.Layout.layout widget bounds
-                        let (onClick, _) = Composit.Ui.Layout.hitTest layoutNode localX localY
-                        match onClick with
-                        | Some handler ->
-                            handler(); panel.NeedsRedraw <- true
-                            // Panel toggle may have opened/closed launcher
+                        if dispatchAppWindowClick panel panel.X panel.Y px py then
+                            // Panel toggle may have opened/closed launcher.
                             match server.LauncherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
-                        | None -> ()
                     | None -> ()
 
                 // Close launcher if clicking outside both panel and launcher
                 if pressed && not panelHit && not launcherHit then
-                    Composit.Ui.Apps.DesktopPanel.closeLauncher()
+                    Composit.Shell.Apps.DesktopPanel.closeLauncher()
 
                 if not panelHit && not launcherHit then
                     // Hit test unified scene stack
-                    let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                    let sceneHit = hitTestScene server server.PointerX server.PointerY
 
                     match sceneHit with
                     | SceneToplevelClientHit(toplevel, relX, relY) ->
@@ -4714,20 +4751,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                             if not (isWm2Theme()) then
                                 setFocus server (Some sw)
                                 raiseSceneWindow server sw
-                            // Dispatch click to widget tree
-                            let bwTheme = builtinDecorationTheme appWin
-                            let leftPad, topPad = WindowDecorations.clientOffsetForTheme bwTheme
-                            let contentX = appWin.X + leftPad
-                            let contentY = appWin.Y + topPad
-                            let localX = float32 (px - contentX)
-                            let localY = float32 (py - contentY)
-                            let widget = appWin.Builder()
-                            let bounds = { X = 0.0f; Y = 0.0f; Width = float32 appWin.Width; Height = float32 appWin.Height }
-                            let layoutNode = Composit.Ui.Layout.layout widget bounds
-                            let (onClick, _) = Composit.Ui.Layout.hitTest layoutNode localX localY
-                            match onClick with
-                            | Some handler -> handler(); appWin.NeedsRedraw <- true
-                            | None -> ()
+                            dispatchDecoratedAppWindowClick appWin px py |> ignore
 
                     | SceneDecorationHit(sw, decorationHit) ->
                         if pressed then
@@ -4966,9 +4990,9 @@ let main argv =
     // theme.
     argValue argv "--theme"
     |> Option.iter (fun name ->
-        match Composit.Ui.Theme.themeByName name with
+        match Composit.Shell.Theme.themeByName name with
         | Some theme ->
-            Composit.Ui.Theme.setTheme theme
+            Composit.Shell.Theme.setTheme theme
             WindowDecorations.syncFromTheme()
             printfn "[init] Theme set to %s" theme.Name
         | None ->
@@ -5094,11 +5118,9 @@ let main argv =
             WebRtcSender = None
         }
 
-        // Apply the active theme to widget/menu colors
-        Composit.Ui.Widget.Colors.applyTheme (Composit.Ui.Theme.currentUiTheme())
-        Composit.Ui.Menu.MenuColors.applyTheme (Composit.Ui.Theme.currentUiTheme())
+        Composit.Shell.Theme.applyToWidgets (Composit.Shell.Theme.currentUiTheme())
         WindowDecorations.syncFromTheme()
-        printfn "[init] Theme: %s" ((Composit.Ui.Theme.currentUiTheme()).Name)
+        printfn "[init] Theme: %s" ((Composit.Shell.Theme.currentUiTheme()).Name)
 
         // Try to initialize GPU compositing backend
         if headless then
@@ -5143,11 +5165,11 @@ let main argv =
         server.FocusedWindow <- Some (BuiltinWindow beosWin)
 
         // Wire up panel callbacks
-        Composit.Ui.Apps.DesktopPanel.onLaunchApp <- fun cmd ->
+        Composit.Shell.Apps.DesktopPanel.onLaunchApp <- fun cmd ->
             printfn "[panel] Launching: %s" cmd
             launchAppCommand cmd
 
-        Composit.Ui.Apps.DesktopPanel.onFocusWindow <- fun id ->
+        Composit.Shell.Apps.DesktopPanel.onFocusWindow <- fun id ->
             printfn "[panel] Focus window %d" id
             match server.SceneStack |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
             | Some sw ->
@@ -5155,7 +5177,7 @@ let main argv =
                 raiseSceneWindow server sw
             | None -> ()
 
-        Composit.Ui.Apps.DesktopPanel.onCloseWindow <- fun id ->
+        Composit.Shell.Apps.DesktopPanel.onCloseWindow <- fun id ->
             printfn "[panel] Close window %d" id
             match server.SceneStack |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
             | Some (WaylandWindow toplevel) ->
@@ -5299,7 +5321,7 @@ let main argv =
                         server.PointerX <- float x
                         server.PointerY <- float y
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        let sceneHit = hitTestScene server.SceneStack server.PointerX server.PointerY
+                        let sceneHit = hitTestScene server server.PointerX server.PointerY
                         match sceneHit with
                         | SceneToplevelClientHit(toplevel, relX, relY) ->
                             let surface = toplevel.XdgSurface.Surface
@@ -5599,7 +5621,7 @@ let main argv =
                           Title = SceneWindow.title sw
                           AppId = appId
                           Focused = focusedId = Some swId } : Composit.Ui.Menu.WindowInfo)
-                Composit.Ui.Apps.DesktopPanel.updateWindows windowInfos
+                Composit.Shell.Apps.DesktopPanel.updateWindows windowInfos
 
             // Render frame
             renderFrame server
