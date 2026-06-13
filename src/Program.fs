@@ -54,6 +54,22 @@ module Native =
     [<DllImport("libc")>]
     extern int poll(nativeint fds, uint32 nfds, int timeout)
 
+    // SO_PEERCRED: read the connecting process's pid (to tag the Xwayland client).
+    [<DllImport("libc")>]
+    extern int getsockopt(int sockfd, int level, int optname, byte[] optval, int[] optlen)
+
+    // stat(2) — to read a DRM node's st_rdev (dev_t) for dmabuf-feedback main_device.
+    [<DllImport("libc", SetLastError = true)>]
+    extern int stat(string pathname, byte[] statbuf)
+
+    /// Peer pid of a connected unix socket, or 0 on failure. struct ucred = {pid;uid;gid}.
+    let peerPid (fd: int) : int =
+        let buf = Array.zeroCreate<byte> 12
+        let len = [| 12 |]
+        if getsockopt(fd, 1 (*SOL_SOCKET*), 17 (*SO_PEERCRED*), buf, len) = 0 then
+            System.BitConverter.ToInt32(buf, 0)
+        else 0
+
     // CMSG helpers for receiving file descriptors
     [<Struct; StructLayout(LayoutKind.Sequential)>]
     type Iovec =
@@ -92,24 +108,8 @@ type GrabMode =
     | AppWindowResizeGrab of window: Composit.Shell.Apps.AppWindow * startX: float * startY: float * origW: int * origH: int * edges: uint32
     | Wm2ButtonGrab of window: Composit.Shell.Apps.SceneWindow * startMs: int64 * deleteArmed: bool
 
-type Wm2MenuAction =
-    | Wm2MenuNew
-    | Wm2MenuRestoreWindow of id: int
-    | Wm2MenuExit
-
-type Wm2MenuItem = {
-    Label: string
-    Action: Wm2MenuAction
-    AlignRight: bool
-}
-
-type Wm2MenuState = {
-    X: int
-    Y: int
-    Width: int
-    EntryHeight: int
-    Items: Wm2MenuItem list
-}
+// wm2 menu model + geometry live in the WM-policy layer:
+open Composit.Wm.Wm2Menu
 
 type Server = {
     Loop: IoUringEventLoop
@@ -159,6 +159,13 @@ type Server = {
     mutable PanelWindow: AppWindow option
     /// Launcher popup, rendered on top of panel
     mutable LauncherWindow: AppWindow option
+    /// Notification-center popup, rendered on top of panel (right-aligned)
+    mutable NotifWindow: AppWindow option
+    /// The Wayland client that is Xwayland (tagged via SO_PEERCRED), so its
+    /// surfaces can be resolved from WL_SURFACE_ID for the X11 WM half.
+    mutable XwaylandClient: Client option
+    /// Synthetic toplevel Uid → the X11 window it represents (for close/focus bridging).
+    XwaylandToplevels: System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>
     /// Currently focused window (scene-level focus)
     mutable FocusedWindow: SceneWindow option
     /// Auto-placement offset for new windows
@@ -177,6 +184,7 @@ type Server = {
 and EncoderBackend =
     | GlNvenc of Composit.NvencEncoder.GlNvencPipeline
     | GpuNvenc of Composit.NvencEncoder.GpuEncoderPipeline
+    | IntelVaapi of Composit.VaapiEncoder.VaapiEncoder
     | CpuFfmpeg of Composit.Encoder.VideoEncoder
 
 /// Read message from client with possible file descriptors
@@ -549,12 +557,21 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
 /// Cached managed-array framebuffer per buffer to avoid native memory leak from UnmanagedMemoryManager
 let private managedFbCache = System.Collections.Generic.Dictionary<uint32, Framebuffer>()
 
+/// True while building the scene command list for the GPU backend (vs the software
+/// raster backend). When true, SHM client surfaces emit BlitTexture (a persistent GL
+/// texture uploaded once on commit) instead of Blit (CPU pixels re-uploaded each
+/// frame); the software path keeps using Blit since it has no GL context.
+let mutable private renderingForGpu = false
+
 /// Emit a Blit command for a client surface buffer onto a DrawContext
 let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: float32) =
     if buffer.Width > 0 && buffer.Height > 0 then
         // Skip if buffer data has been invalidated (buffer/pool destroyed)
         match buffer.Data with
-        | Some (ShmData(memory, _stride)) when memory.Length >= buffer.Width * buffer.Height * 4 ->
+        | Some (ShmData(memory, stride)) when renderingForGpu && buffer.GlTex2D <> 0u ->
+            // GPU path: draw the persistent texture uploaded once on commit (no copy).
+            ctx.Emit(BlitTexture(buffer.GlTex2D, vec2 (float x) (float y), buffer.Width, buffer.Height, 1.0))
+        | Some (ShmData(memory, stride)) when memory.Length >= stride * (buffer.Height - 1) + buffer.Width * 4 ->
             let fb =
                 match managedFbCache.TryGetValue(buffer.Id) with
                 | true, fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
@@ -562,11 +579,21 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
                     let fb = Framebuffer.create buffer.Width buffer.Height Color.black
                     managedFbCache.[buffer.Id] <- fb
                     fb
-            let byteCount = buffer.Width * buffer.Height * 4
-            let srcSpan = memory.Span.Slice(0, byteCount)
+            let rowBytes = buffer.Width * 4
+            let srcSpan = memory.Span
             let dstSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
-            srcSpan.CopyTo(dstSpan)
+            if stride = rowBytes then
+                srcSpan.Slice(0, rowBytes * buffer.Height).CopyTo(dstSpan)
+            else
+                for row in 0 .. buffer.Height - 1 do
+                    srcSpan.Slice(row * stride, rowBytes).CopyTo(dstSpan.Slice(row * rowBytes, rowBytes))
             ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
+        | Some (DmaBufGpu(_, Some texInfo)) ->
+            // Zero-copy GPU client buffer: the dmabuf was imported to an EGLImage /
+            // GL_TEXTURE_EXTERNAL_OES texture by importDmabufTextures (run with the GL
+            // context current before the scene is submitted). GPU path only — the
+            // software backend skips BlitExternalTexture.
+            ctx.Emit(BlitExternalTexture(texInfo.GlTextureId, vec2 (float x) (float y), buffer.Width, buffer.Height, 1.0))
         | _ when buffer.RawData <> 0n ->
             let fb =
                 match managedFbCache.TryGetValue(buffer.Id) with
@@ -575,10 +602,15 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
                     let fb = Framebuffer.create buffer.Width buffer.Height Color.black
                     managedFbCache.[buffer.Id] <- fb
                     fb
-            let byteCount = buffer.Width * buffer.Height * 4
-            let src = Span<byte>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> buffer.RawData), byteCount)
+            let rowBytes = buffer.Width * 4
+            let stride = if buffer.Stride > 0 then buffer.Stride else rowBytes
+            let src = Span<byte>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> buffer.RawData), stride * (buffer.Height - 1) + rowBytes)
             let dst = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
-            src.CopyTo(dst)
+            if stride = rowBytes then
+                src.CopyTo(dst)
+            else
+                for row in 0 .. buffer.Height - 1 do
+                    src.Slice(row * stride, rowBytes).CopyTo(dst.Slice(row * rowBytes, rowBytes))
             ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
         | _ -> () // Buffer data invalidated, skip rendering
 
@@ -2533,17 +2565,44 @@ let private cursorRgba (buf: WlBuffer) : byte[] option =
             Some out
         | _ -> None
 
-let private wm2MenuHeight (menu: Wm2MenuState) =
-    menu.EntryHeight * menu.Items.Length + 13
+/// Classic left-pointer arrow drawn when no client cursor surface is set
+/// (local DRM scanout has no client-side cursor like the web viewer does).
+/// 'X' = black outline, '.' = white fill, ' ' = transparent. Hotspot (0,0).
+let private fallbackCursorFb =
+    lazy (
+        let rows = [|
+            "X           "
+            "XX          "
+            "X.X         "
+            "X..X        "
+            "X...X       "
+            "X....X      "
+            "X.....X     "
+            "X......X    "
+            "X.......X   "
+            "X........X  "
+            "X.........X "
+            "X..........X"
+            "X......XXXXX"
+            "X...X..X    "
+            "X..X X..X   "
+            "X.X  X..X   "
+            "XX    X..X  "
+            "      X..X  "
+            "       XX   "
+        |]
+        let h = rows.Length
+        let w = rows.[0].Length
+        let fb = Framebuffer.create w h (Color.rgba 0uy 0uy 0uy 0uy)
+        let px = fb.Px.Span
+        for y in 0 .. h - 1 do
+            for x in 0 .. w - 1 do
+                match rows.[y].[x] with
+                | 'X' -> px.[y * w + x] <- 0xFF000000u
+                | '.' -> px.[y * w + x] <- 0xFFFFFFFFu
+                | _ -> ()
+        fb)
 
-let private wm2MenuSelectedIndex (menu: Wm2MenuState) (px: int) (py: int) =
-    let localX = px - menu.X
-    let localY = py - menu.Y - 9
-    if localX < 4 || localX > menu.Width - 4 || localY < 0 then
-        None
-    else
-        let index = localY / menu.EntryHeight
-        if index >= 0 && index < menu.Items.Length then Some index else None
 
 let private drawWm2MenuOverlayNode (ctx: DrawContext) (menu: Wm2MenuState) pointerX pointerY =
     if not menu.Items.IsEmpty then
@@ -2753,6 +2812,11 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         | Some launcher when launcher.Height > 0 -> [ SceneLauncher launcher ]
         | _ -> []
 
+    let notifNodes =
+        match server.NotifWindow with
+        | Some notif when notif.Height > 0 -> [ SceneLauncher notif ]
+        | _ -> []
+
     let menuNodes =
         match server.Wm2Menu with
         | Some menu when not menu.Items.IsEmpty ->
@@ -2769,9 +2833,11 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         | _ -> []
 
     let cursorNodes =
+        // Web viewers draw the cursor client-side, so composite it only when
+        // pixels go to a real display (DRM) or nothing streams at all.
         match server.WsServer with
-        | Some _ -> []
-        | None ->
+        | Some _ when server.DrmBackend.IsNone -> []
+        | _ ->
             match server.CompositorState.Cursor.Surface with
             | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
                 let cursorX = int server.PointerX - server.CompositorState.Cursor.HotspotX
@@ -2788,6 +2854,7 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         yield! layerSurfaceNodes server width height LayerShellLayer.Top
         yield! panelNodes
         yield! launcherNodes
+        yield! notifNodes
         yield! layerSurfaceNodes server width height LayerShellLayer.Overlay
         yield! menuNodes
         yield! dragNodes
@@ -2875,13 +2942,28 @@ let private renderSceneGraphNode (ctx: DrawContext) (server: Server) node =
         | Some buffer -> drawSurfaceToContext ctx buffer (float32 x) (float32 y)
         | None -> ()
     | SceneCursorFallback(x, y) ->
-        let r = rendererRect x y 8.0 8.0
-        ctx.Emit(FillRect(r, Color.white))
+        ctx.Emit(Blit(fallbackCursorFb.Value, vec2 x y, 1.0))
+
+/// Draw notification toasts stacked at the top-right, above the scene.
+let private drawToasts (ctx: DrawContext) (server: Server) =
+    if not (Composit.Applets.Toasts.isEmpty ()) then
+        let w = Composit.Applets.Toasts.width
+        let margin = 12
+        let x = server.ScreenWidth - w - margin
+        let mutable y = margin
+        for t in Composit.Applets.Toasts.activeToasts () do
+            let widget = Composit.Applets.Toasts.view t
+            let sz = Composit.Ui.Layout.measure widget (Composit.Ui.Layout.Constraints.loose (float w) infinity)
+            let h = int (ceil sz.Height)
+            let cmds = Composit.Ui.Render.buildCmds widget (float w) (float h)
+            ctx.Emit(Group(Matrix3x2.translate (float x) (float y), 1.0, cmds))
+            y <- y + h + 8
 
 let private renderDesktopSceneGraph (ctx: DrawContext) (server: Server) (graph: DesktopSceneGraph) =
     ctx.Clear(graph.ClearColor)
     for node in graph.NodesBackToFront do
         renderSceneGraphNode ctx server node
+    drawToasts ctx server
 
 let private syncRemoteCursorPresentation (server: Server) =
     match server.WsServer with
@@ -2940,7 +3022,15 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
             | None -> ()
         | None -> ()
     | None ->
-        renderDesktopScene ctx server width height
+        if Composit.Applets.LockScreen.Locked then
+            // Builtin lock curtain: themed dark fill + the centered lock widget,
+            // hiding the desktop entirely (input is withheld in dispatchKey).
+            ctx.Clear(Color.rgb 18uy 20uy 26uy)
+            let widget = Composit.Applets.LockScreen.view ()
+            let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
+            ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
+        else
+            renderDesktopScene ctx server width height
 
 /// Raster backend (created once, reused per frame)
 let mutable private rasterBackend : Backend option = None
@@ -2967,28 +3057,187 @@ let tryInitGpuBackend (w: int) (h: int) =
         eprintfn "[renderer] GPU backend unavailable, using raster: %s" ex.Message
         false
 
+/// The DRM render-node dev_t backing the GPU context (dmabuf-feedback main_device).
+let mutable private dmabufMainDevice : uint64 option = None
+
+/// Linux dev_t encoding (glibc makedev).
+let private makedev (major: uint32) (minor: uint32) : uint64 =
+    (uint64 (minor &&& 0xffu)) ||| ((uint64 (major &&& 0xfffu)) <<< 8)
+    ||| ((uint64 (minor &&& ~~~0xffu)) <<< 12) ||| ((uint64 (major &&& ~~~0xfffu)) <<< 32)
+
+/// dev_t (st_rdev) of a DRM device path; stat first, else parse /dev/dri/renderD<n>
+/// (DRM char devices are major 226).
+let private deviceIdOfPath (path: string) : uint64 option =
+    let viaStat =
+        try
+            let buf = Array.zeroCreate<byte> 144
+            if Native.stat(path, buf) = 0 then Some(System.BitConverter.ToUInt64(buf, 40)) else None  // st_rdev @ 40 (x86-64)
+        with _ -> None
+    match viaStat with
+    | Some _ -> viaStat
+    | None ->
+        let digits = path |> Seq.rev |> Seq.takeWhile System.Char.IsDigit |> Seq.rev |> System.String.Concat
+        match System.Int32.TryParse digits with
+        | true, minor -> Some(makedev 226u (uint32 minor))
+        | _ -> None
+
+/// Populate state.GpuContext from the live GL backend so client dmabufs can be
+/// imported (EGLImage), and discover the render node for dmabuf-feedback main_device.
+let setupGpuContext (server: Server) =
+    match gpuBackend with
+    | Some gpu ->
+        let display = gpu.EglDisplay()
+        let createImg = Composit.Egl.procAddress "eglCreateImageKHR"
+        let imgTarget = Composit.Egl.procAddress "glEGLImageTargetTexture2DOES"
+        if display <> 0n && createImg <> 0n && imgTarget <> 0n then
+            server.CompositorState.GpuContext <-
+                Some { EglDisplay = display; CreateImageKHR = createImg; ImageTargetTexture2D = imgTarget }
+            match Composit.Egl.drmDevicePath display with
+            | Some path ->
+                dmabufMainDevice <- deviceIdOfPath path
+                server.CompositorState.DmabufMainDevice <- dmabufMainDevice
+                printfn "[dmabuf] GPU import ready; render node %s (main_device=%A)" path dmabufMainDevice
+            | None ->
+                printfn "[dmabuf] GPU import ready, but no DRM render node (software EGL); dmabuf-feedback stays off"
+        else
+            printfn "[dmabuf] GPU import unavailable (eglCreateImageKHR=%b OES=%b)" (createImg <> 0n) (imgTarget <> 0n)
+    | None -> ()
+
+/// Create the GPU compositing backend on the DRM backend's GBM-bound EGL context.
+/// The scene is composited into the usual FBO texture (so NVENC/readback paths keep
+/// working) and Present() pushes it to the GBM surface for direct scanout.
+let tryInitGpuBackendOnEgl (egl: Composit.Egl.EglState) (w: int) (h: int) =
+    try
+        let rEgl : Renderer.Egl.EglContext =
+            { Display = egl.Display; Surface = egl.Surface; Context = egl.Context }
+        let gb = GlBackend.createPersistentOn rEgl w h
+        gpuBackend <- Some gb
+        printfn "[renderer] GPU compositing backend on DRM/GBM surface (%dx%d)" w h
+        true
+    with ex ->
+        eprintfn "[renderer] GPU backend on DRM EGL failed: %s" ex.Message
+        false
+
 /// Track whether the FBO was rendered but not read back to HeadlessFramebuffer
 let mutable private fbNeedsReadback = false
+/// One-shot guard for COMPOSIT_DUMP_GPU (debug GPU-framebuffer dump).
+let mutable private gpuDumped = false
 
 /// Render to headless framebuffer using renderer.
 /// When skipReadback=true (GPU encode path), renders to FBO but skips glReadPixels.
+/// Import any not-yet-imported client dmabuf buffers into GL textures (EGLImage →
+/// GL_TEXTURE_EXTERNAL_OES). MUST run with the GL/EGL context current (i.e. right
+/// after gpu.Backend.Init). The texture is cached on the WlBuffer; the same dmabuf
+/// fd backs the EGLImage, so the client's later frames update it without re-import.
+let private importDmabufTextures (server: Server) =
+    match server.CompositorState.GpuContext with
+    | None -> ()
+    | Some gpu ->
+        let mutable createImage = Unchecked.defaultof<Composit.Egl.EglCreateImageKHRDelegate>
+        let mutable imageTarget = Unchecked.defaultof<Composit.Egl.GlEGLImageTargetTexture2DOESDelegate>
+        let mutable haveDelegates = false
+        for KeyValue(_, buffer) in server.CompositorState.Buffers do
+            match buffer.Data with
+            | Some (DmaBufGpu(planes, None)) when buffer.Width > 0 && buffer.Height > 0 ->
+                if not haveDelegates then
+                    createImage <- System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Composit.Egl.EglCreateImageKHRDelegate>(gpu.CreateImageKHR)
+                    imageTarget <- System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Composit.Egl.GlEGLImageTargetTexture2DOESDelegate>(gpu.ImageTargetTexture2D)
+                    haveDelegates <- true
+                let planeInfos =
+                    planes |> List.map (fun p ->
+                        ({ Fd = p.Fd; Offset = p.Offset; Stride = p.Stride; Modifier = p.Modifier } : Composit.Egl.DmaBufPlaneInfo))
+                match Composit.Egl.createImageFromDmaBuf createImage gpu.EglDisplay buffer.Width buffer.Height buffer.Format planeInfos with
+                | Some image ->
+                    match Composit.Egl.createTextureFromImage imageTarget image with
+                    | Some texId ->
+                        buffer.Data <- Some (DmaBufGpu(planes, Some { GpuTextureInfo.EglImage = image; GlTextureId = texId; EglDisplay = gpu.EglDisplay }))
+                        printfn "[dmabuf] imported buffer %d -> GL texture %u (%dx%d)" buffer.Id texId buffer.Width buffer.Height
+                    | None -> printfn "[dmabuf] texture import failed for buffer %d" buffer.Id
+                | None -> printfn "[dmabuf] EGLImage import failed for buffer %d" buffer.Id
+            | _ -> ()
+
+/// Upload an SHM client buffer into its persistent GL_TEXTURE_2D. shm is BGRA, so we
+/// upload with format GL_BGRA directly from the mapped pool memory — no CPU copy when
+/// the stride is tight (the common case). MUST run with the GL context current.
+let private uploadShmToTexture (buffer: WlBuffer) (memory: System.Memory<byte>) (stride: int) =
+    let w = buffer.Width
+    let h = buffer.Height
+    let rowBytes = w * 4
+    if buffer.GlTex2D = 0u then
+        let tex = Array.zeroCreate<uint32> 1
+        Composit.Egl.Gles.glGenTextures(1, tex)
+        buffer.GlTex2D <- tex.[0]
+    Composit.Egl.Gles.glBindTexture(Composit.Egl.GL_TEXTURE_2D, buffer.GlTex2D)
+    Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_MIN_FILTER, Composit.Egl.GL_LINEAR)
+    Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_MAG_FILTER, Composit.Egl.GL_LINEAR)
+    Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_WRAP_S, Composit.Egl.GL_CLAMP_TO_EDGE)
+    Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_WRAP_T, Composit.Egl.GL_CLAMP_TO_EDGE)
+    if stride = rowBytes then
+        use mh = memory.Pin()
+        Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
+                                       Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE,
+                                       NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> mh.Pointer))
+    else
+        let packed = Array.zeroCreate<byte> (rowBytes * h)
+        let src = memory.Span
+        for row in 0 .. h - 1 do src.Slice(row * stride, rowBytes).CopyTo(System.Span<byte>(packed, row * rowBytes, rowBytes))
+        use ph = fixed packed
+        Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
+                                       Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE, NativePtr.toNativeInt ph)
+    buffer.GlTexDirty <- false
+
+/// GPU-path pre-pass (context current): delete textures from destroyed buffers, then
+/// (re)upload SHM client buffers that changed since last frame. Reused across frames —
+/// unchanged surfaces cost zero copies (vs the per-frame re-upload of the Blit path).
+let private uploadClientTextures (server: Server) =
+    let dead = Composit.Compositor.BufferCleanup.deadGlTextures
+    if dead.Count > 0 then
+        for t in dead do Composit.Egl.Gles.glDeleteTextures(1, [| t |])
+        dead.Clear()
+    for surface in server.CompositorState.Surfaces do
+        match surface.Current.Buffer with
+        | Some buffer ->
+            match buffer.Data with
+            | Some (ShmData(memory, stride))
+                when buffer.Width > 0 && buffer.Height > 0
+                     && (buffer.GlTexDirty || buffer.GlTex2D = 0u)
+                     && memory.Length >= stride * (buffer.Height - 1) + buffer.Width * 4 ->
+                uploadShmToTexture buffer memory stride
+            | _ -> ()
+        | None -> ()
+
 let renderToHeadless (server: Server) (skipReadback: bool) =
     match server.HeadlessFramebuffer with
     | Some fb ->
         let width = server.ScreenWidth
         let height = server.ScreenHeight
 
-        // Build scene as command list
-        let ctx = DrawContext()
-        renderScene ctx server width height
-        let cmds = ctx.ToCmds()
-
         match gpuBackend with
         | Some gpu ->
-            // GPU path: render via GL backend
+            // GPU path: context current, import client dmabufs + upload SHM textures,
+            // then build + submit.
             gpu.Backend.Init width height
-            gpu.Backend.Submit cmds
+            importDmabufTextures server
+            uploadClientTextures server
+            renderingForGpu <- true
+            let ctx = DrawContext()
+            renderScene ctx server width height
+            renderingForGpu <- false
+            gpu.Backend.Submit (ctx.ToCmds())
             gpu.Backend.Finish() |> ignore
+            // Debug: one-shot dump of the GPU-composited FBO (validates the zero-copy
+            // BlitTexture/dmabuf paths, which the software screenshot can't show). Reads
+            // the FBO back explicitly so it works even on the GL-direct NVENC path.
+            (match System.Environment.GetEnvironmentVariable "COMPOSIT_DUMP_GPU" with
+             | null | "" -> ()
+             | path when not gpuDumped
+                         && (server.CompositorState.Toplevels |> List.exists (fun tl -> tl.XdgSurface.Surface.Mapped)) ->
+                 gpuDumped <- true
+                 let r = gpu.Readback()
+                 let bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(r.Px.Span).ToArray()
+                 saveFramebufferAsPng path bytes width height
+                 printfn "[gpu-dump] saved GPU framebuffer to %s" path
+             | _ -> ())
             if skipReadback then
                 // GPU encode path: scene is in FBO texture, encoding grabs it via CUDA-GL interop
                 fbNeedsReadback <- true
@@ -3005,12 +3254,15 @@ let renderToHeadless (server: Server) (skipReadback: bool) =
         | None ->
             // Software path: render via raster backend directly into framebuffer
             fbNeedsReadback <- false
+            renderingForGpu <- false
+            let ctx = DrawContext()
+            renderScene ctx server width height
             let backend = getRasterBackend()
             use fbHandle = fixed fb
             let fbPtr = NativePtr.toNativeInt fbHandle
             let targetFb = Framebuffer.fromNative fbPtr width height
             backend.InitInto targetFb
-            backend.Submit cmds
+            backend.Submit (ctx.ToCmds())
             backend.Finish() |> ignore
     | None ->
         if server.FrameCount = 1UL then
@@ -3035,16 +3287,19 @@ let readbackIfNeeded (server: Server) =
 
 /// Composite surfaces to nativeint framebuffer using renderer
 let compositeSurfacesRenderer (server: Server) (fb: nativeint) (_fbStride: int) (fbWidth: int) (fbHeight: int) =
-    // Build scene as command list
-    let ctx = DrawContext()
-    renderScene ctx server fbWidth fbHeight
-    let cmds = ctx.ToCmds()
-
     match gpuBackend with
     | Some gpu ->
-        // GPU path
+        // GPU path: make the EGL context current, import any new client dmabufs into
+        // GL textures, THEN build the scene (so drawSurfaceToContext can emit their
+        // BlitExternalTexture), then submit.
         gpu.Backend.Init fbWidth fbHeight
-        gpu.Backend.Submit cmds
+        importDmabufTextures server
+        uploadClientTextures server
+        renderingForGpu <- true
+        let ctx = DrawContext()
+        renderScene ctx server fbWidth fbHeight
+        renderingForGpu <- false
+        gpu.Backend.Submit (ctx.ToCmds())
         gpu.Backend.Finish() |> ignore
         let resultFb = gpu.Readback()
         let srcSpan = resultFb.Px.Span
@@ -3053,10 +3308,13 @@ let compositeSurfacesRenderer (server: Server) (fb: nativeint) (_fbStride: int) 
         srcSpan.CopyTo(dstSpan)
     | None ->
         // Software path
+        renderingForGpu <- false
+        let ctx = DrawContext()
+        renderScene ctx server fbWidth fbHeight
         let backend = getRasterBackend()
         let targetFb = Framebuffer.fromNative fb fbWidth fbHeight
         backend.InitInto targetFb
-        backend.Submit cmds
+        backend.Submit (ctx.ToCmds())
         backend.Finish() |> ignore
 
 /// Render the current scene to a CPU framebuffer via the software raster backend
@@ -3068,6 +3326,7 @@ let screenshotToPng (server: Server) (path: string) =
     let width = server.ScreenWidth
     let height = server.ScreenHeight
     let fb = Array.zeroCreate<byte> (width * height * 4)
+    renderingForGpu <- false  // software backend: SHM surfaces must emit Blit, not BlitTexture
     let ctx = DrawContext()
     renderScene ctx server width height
     let cmds = ctx.ToCmds()
@@ -3451,6 +3710,20 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
                 | None -> ()
             | None -> ()
         | None -> ()
+    // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
+    // master without VT_PROCESS handling, so the kernel can't switch consoles under
+    // us — exiting (which drops master and lets fbcon restore) is the escape hatch.
+    if not consumed && pressed && server.DrmBackend.IsSome
+       && server.ModifiersDepressed &&& 4u <> 0u && server.ModifiersDepressed &&& 8u <> 0u
+       && ((keycode >= 59u && keycode <= 68u) || keycode = 87u || keycode = 88u) then
+        printfn "[input] Ctrl+Alt+Fn pressed — shutting down to release the VT"
+        server.Running <- false
+        consumed <- true
+    // Builtin lock screen: while up, every key feeds the lock (PIN / unlock) and
+    // never reaches apps. Ctrl+Alt+Fn above still escapes on the local DRM seat.
+    if not consumed && Composit.Applets.LockScreen.Locked then
+        if pressed then Composit.Applets.LockScreen.feedKey keycode
+        consumed <- true
     // key repeat (repeat ticks call deliverKey directly so they don't reset this)
     if not consumed && pressed then
         let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
@@ -3531,6 +3804,34 @@ let private dispatchDecoratedAppWindowClick (window: AppWindow) px py =
     | Some node -> dispatchAppWindowClick window node.ClientBounds.X node.ClientBounds.Y px py
     | None -> false
 
+/// Hit-test and dispatch a press against the always-on-top panel and its popups
+/// (launcher, notification center), which sit above the scene stack. Returns true
+/// if the press landed on the panel or an open popup, so the caller skips normal
+/// scene hit-testing (otherwise wm2 would open its root menu on a "miss"). A press
+/// outside everything closes any open popups but is NOT consumed. Shared by the
+/// local/hardware (PointerButton) and remote/streaming (MouseButton) input paths.
+let private tryHandlePanelClick (server: Server) (px: int) (py: int) (pressed: bool) : bool =
+    let inBounds (w: AppWindow) = px >= w.X && px < w.X + w.Width && py >= w.Y && py < w.Y + w.Height
+    let launcherHit = match server.LauncherWindow with Some lw when lw.Height > 0 -> inBounds lw | _ -> false
+    let notifHit = match server.NotifWindow with Some nw when nw.Height > 0 -> inBounds nw | _ -> false
+    let panelHit = match server.PanelWindow with Some p -> inBounds p | None -> false
+    if launcherHit && pressed then
+        match server.LauncherWindow with Some lw -> dispatchAppWindowClick lw lw.X lw.Y px py |> ignore | None -> ()
+    if notifHit && pressed then
+        match server.NotifWindow with Some nw -> dispatchAppWindowClick nw nw.X nw.Y px py |> ignore | None -> ()
+    if panelHit && pressed && not launcherHit && not notifHit then
+        match server.PanelWindow with
+        | Some panel ->
+            if dispatchAppWindowClick panel panel.X panel.Y px py then
+                // A panel button may have opened/closed a popup; force a redraw.
+                match server.LauncherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
+                match server.NotifWindow with Some nw -> nw.NeedsRedraw <- true | None -> ()
+        | None -> ()
+    if pressed && not panelHit && not launcherHit && not notifHit then
+        Composit.Shell.Apps.DesktopPanel.closeLauncher()
+        Composit.Shell.Apps.DesktopPanel.closeNotif()
+    panelHit || launcherHit || notifHit
+
 let private wm2WarpToWindow (server: Server) (sw: SceneWindow) =
     match sceneWindowGeometry sw with
     | Some (theme, geom) when theme.TabStyle = Composit.Shell.Theme.Wm2 ->
@@ -3599,17 +3900,11 @@ let private restoreHiddenWindow (server: Server) id =
         server.HiddenWindows <- server.HiddenWindows |> List.filter (fun existing -> SceneWindow.id existing <> id)
         wm2ActivateAndWarp server sw
 
+// Launch a client app through the DesktopPorts seam. The default port is the
+// docker-exec launcher (see Composit.Desktop.Ports); the Session layer can
+// override Ports.current to redirect spawning (e.g. a real app launcher).
 let private launchAppCommand (cmd: string) =
-    try
-        let psi = System.Diagnostics.ProcessStartInfo("docker")
-        psi.ArgumentList.Add("exec")
-        psi.ArgumentList.Add("-d")
-        psi.ArgumentList.Add("wayland-client-apps-1")
-        psi.ArgumentList.Add(cmd)
-        psi.UseShellExecute <- false
-        System.Diagnostics.Process.Start(psi) |> ignore
-    with ex ->
-        printfn "[launch] Failed to launch %s through docker: %s" cmd ex.Message
+    Composit.Desktop.Ports.current.SpawnClient cmd
 
 let private wm2OpenRootMenu (server: Server) x y =
     let hiddenItems =
@@ -3779,6 +4074,10 @@ let renderFrame (server: Server) =
 
     // Tick built-in app windows (updates clock, system stats, etc.)
     server.AppWindows.Tick()
+    Composit.Applets.Toasts.tick () |> ignore
+    Composit.Applets.LockScreen.tickAutoLock
+        (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) server.CompositorState.LastInputTime
+    DataExchange.pumpCaptures ()        // drain desktop→browser clipboard captures
 
     updateWm2ButtonGrab server
 
@@ -3800,47 +4099,43 @@ let renderFrame (server: Server) =
 
     match server.DrmBackend with
     | Some drm ->
-        // Render to DRM framebuffer via dumb buffer (more compatible than GBM)
-        for output in drm.Outputs do
-            if output.DumbPtr <> 0n && output.DumbFb <> 0u then
-                // Use dumb buffer - directly mapped, no GBM needed
-                if server.FrameCount = 1UL then
-                    printfn "[drm-debug] Using dumb buffer: ptr=%x pitch=%d FB=%d" (int64 output.DumbPtr) output.DumbPitch output.DumbFb
+        match drm.Egl, gpuBackend with
+        | Some _, Some gpu ->
+            // GLES-direct scanout: composite on the GPU into the FBO, copy to the
+            // GBM surface, swap, and page-flip the resulting buffer. No CPU readback.
+            for output in drm.Outputs do
+                if not output.WaitingForFlip then
+                    // Renders the scene into the GL FBO (skipReadback=true); screencopy
+                    // and CPU encoders pull pixels later via readbackIfNeeded.
+                    renderToHeadless server true
+                    // Blit FBO -> GBM window surface and eglSwapBuffers
+                    gpu.Present() |> ignore
+                    // Lock the new front buffer and mode-set/page-flip it
+                    if not (DrmBackend.presentGlFrame drm output) && server.FrameCount % 600UL = 1UL then
+                        printfn "[drm] presentGlFrame failed (frame %d)" server.FrameCount
 
-                compositeSurfacesRenderer server output.DumbPtr output.DumbPitch output.Mode.HDisplay output.Mode.VDisplay
+                    let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                    for (client, _, _) in server.Clients do
+                        sendFrameCallbacks client server.CompositorState time
+                        flushClient client
+        | _ ->
+            // CPU fallback: render to the dumb buffer and mode-set it
+            for output in drm.Outputs do
+                if output.DumbPtr <> 0n && output.DumbFb <> 0u then
+                    if server.FrameCount = 1UL then
+                        printfn "[drm-debug] Using dumb buffer: ptr=%x pitch=%d FB=%d" (int64 output.DumbPtr) output.DumbPitch output.DumbFb
 
-                // Debug: check first pixel after rendering
-                if server.FrameCount = 1UL then
-                    let pixel = NativePtr.read (NativePtr.ofNativeInt<uint32> output.DumbPtr)
-                    printfn "[drm-debug] First pixel after render: 0x%08X" pixel
+                    compositeSurfacesRenderer server output.DumbPtr output.DumbPitch output.Mode.HDisplay output.Mode.VDisplay
 
-                // Set CRTC to display the dumb buffer
-                let ret = DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.DumbFb output.Connector.Id output.Mode
-                if server.FrameCount = 1UL then
-                    printfn "[drm-debug] setModeSync (dumb) returned: %d" ret
+                    // Set CRTC to display the dumb buffer
+                    let ret = DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.DumbFb output.Connector.Id output.Mode
+                    if server.FrameCount = 1UL then
+                        printfn "[drm-debug] setModeSync (dumb) returned: %d" ret
 
-                let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                for (client, _, _) in server.Clients do
-                    sendFrameCallbacks client server.CompositorState time
-                    flushClient client
-            else
-                // Fallback to GBM if dumb buffer not available
-                match output.CurrentBo with
-                | Some bo ->
-                    match Gbm.GbmBo.map bo 0 0 output.Mode.HDisplay output.Mode.VDisplay (int Gbm.GbmTransfer.Write) with
-                    | Some (ptr, stride, mapData) ->
-                        compositeSurfacesRenderer server ptr stride output.Mode.HDisplay output.Mode.VDisplay
-                        Gbm.GbmBo.unmap bo mapData
-                        if output.CurrentFb <> 0u then
-                            DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.CurrentFb output.Connector.Id output.Mode |> ignore
-                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        for (client, _, _) in server.Clients do
-                            sendFrameCallbacks client server.CompositorState time
-                            if client.SendOffset > 0 then
-                                flushClient client
-                                client.SendOffset <- 0
-                    | None -> ()
-                | None -> ()
+                    let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+                    for (client, _, _) in server.Clients do
+                        sendFrameCallbacks client server.CompositorState time
+                        flushClient client
 
     | None ->
         // Headless mode - render to software buffer (skip readback if GPU NVENC will grab texture directly)
@@ -3954,6 +4249,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
     if server.CompositorState.SessionLock.IsSome then ()  // locked: withhold input from apps
     else
     match evt with
+    // Builtin lock curtain: swallow pointer/touch so clicks can't reach the
+    // desktop underneath. Keyboard still flows to dispatchKey (PIN / unlock).
+    | (PointerMotion _ | PointerButton _ | PointerScroll _ | TouchDown _ | TouchUp _ | TouchMotion _ | TouchFrame)
+        when Composit.Applets.LockScreen.Locked -> ()
     | DeviceAdded(name, hasKb, hasPtr) ->
         printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
 
@@ -4272,6 +4571,10 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     flushClient client
                 | None -> ()
 
+        // The panel and its popups (launcher / notification center) sit above the
+        // scene stack and aren't in the scene hit-test; handle them first.
+        if tryHandlePanelClick server px py pressed then () else
+
         // Hit test unified scene stack
         let sceneHit = hitTestScene server server.PointerX server.PointerY
 
@@ -4471,6 +4774,70 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             flushClient client
 
 /// Process remote input messages from web or native remote desktop clients.
+/// Dispose the current encoder and recreate it at (w, h) — same backend type —
+/// then re-wire WebRTC bitrate/keyframe control to the new instance. Best-effort.
+let private recreateEncoder (server: Server) (w: int) (h: int) =
+    let kind = server.Encoder
+    (match kind with
+     | Some (GpuNvenc p) -> (try Composit.NvencEncoder.destroyGpuPipeline p with _ -> ())
+     | Some (IntelVaapi e) -> (try (e :> System.IDisposable).Dispose() with _ -> ())
+     | Some (CpuFfmpeg e) -> (try (e :> System.IDisposable).Dispose() with _ -> ())
+     | Some (GlNvenc _) | None -> ())   // GlNvenc reads the GL FBO texture; recreate below
+    let newEnc =
+        match kind with
+        | Some (GlNvenc _) ->
+            (match gpuBackend with
+             | Some gpu -> (try Some (GlNvenc(Composit.NvencEncoder.createGlNvencPipeline w h 10_000_000 (gpu.GetFlippedTexture()))) with ex -> printfn "[resize] GL-NVENC recreate failed: %s" ex.Message; None)
+             | None -> None)
+        | Some (GpuNvenc _) -> (try Some (GpuNvenc(Composit.NvencEncoder.createGpuPipeline w h 10_000_000)) with _ -> None)
+        | Some (IntelVaapi _) -> Composit.VaapiEncoder.tryCreate w h 10_000_000L |> Option.map IntelVaapi
+        | Some (CpuFfmpeg _) -> (try Some (CpuFfmpeg(new Composit.Encoder.VideoEncoder(w, h, 10_000_000L, false))) with _ -> None)
+        | None -> None
+    server.Encoder <- newEnc
+    match server.WebRtcSender, newEnc with
+    | Some sender, Some enc ->
+        let setBitrate, reqKeyframe =
+            match enc with
+            | GlNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
+            | GpuNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
+            | IntelVaapi e -> (fun bps -> e.SetBitrate bps), (fun () -> e.RequestKeyframe())
+            | CpuFfmpeg e -> (fun (_: int) -> ()), (fun () -> e.RequestKeyframe())
+        sender.SetBitrate <- setBitrate
+        sender.RequestKeyframe <- reqKeyframe
+    | _ -> ()
+
+/// Resize the virtual output to (w, h): render target, GL backend, encoder, and
+/// re-emit the advertised wl_output mode so clients relayout. Drives "dynamic
+/// resolution" (client picks its viewport size).
+let resizeOutput (server: Server) (newW: int) (newH: int) =
+    let w = max 320 (min 7680 (newW &&& ~~~1))   // clamp + even dims (encoders prefer it)
+    let h = max 240 (min 4320 (newH &&& ~~~1))
+    if w <> server.ScreenWidth || h <> server.ScreenHeight then
+        printfn "[resize] output %dx%d -> %dx%d" server.ScreenWidth server.ScreenHeight w h
+        server.ScreenWidth <- w
+        server.ScreenHeight <- h
+        server.CompositorState.ScreenWidth <- w
+        server.CompositorState.ScreenHeight <- h
+        server.HeadlessFramebuffer <- Some(Array.zeroCreate<byte> (w * h * 4))
+        (match gpuBackend with
+         | Some _ -> gpuBackend <- None; tryInitGpuBackend w h |> ignore   // recreate the GL pbuffer
+         | None -> ())
+        recreateEncoder server w h
+        // Re-emit wl_output.mode to every client's wl_output so apps relayout.
+        for (client, _, _) in server.Clients do
+            let outputs =
+                client.Objects |> Map.toSeq
+                |> Seq.choose (fun (id, o) -> match o with OutputObj _ -> Some id | _ -> None) |> Seq.toList
+            if not outputs.IsEmpty then
+                let mutable off = client.SendOffset
+                for oid in outputs do
+                    off <- Seat.OutputEvents.mode client.SendBuffer off oid 3u w h 60000
+                    off <- Seat.OutputEvents.donev client.SendBuffer off oid
+                client.SendOffset <- off
+                flushClient client
+        // Panel spans the new width.
+        match server.PanelWindow with Some p -> p.Width <- w; p.NeedsRedraw <- true | None -> ()
+
 let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
     if messages.IsEmpty then ()
     elif server.CompositorState.SessionLock.IsSome then markInput server  // locked: withhold remote input
@@ -4479,6 +4846,19 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
         for msg in messages do
             let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
             match msg with
+            // Builtin lock curtain: swallow every remote message except keystrokes
+            // (which flow to dispatchKey so the PIN/unlock can be entered).
+            | m when Composit.Applets.LockScreen.Locked
+                     && (match m with Composit.Streaming.KeyDown _ | Composit.Streaming.KeyUp _ -> false | _ -> true) -> ()
+            | Composit.Streaming.SetClipboard text ->
+                // browser→desktop: make browser-copied text the Wayland selection
+                DataExchange.setExternalClipboard server.CompositorState text
+            | Composit.Streaming.SetResolution(w, h) ->
+                // dynamic resolution: the client's viewport drives the output size
+                resizeOutput server w h
+            | Composit.Streaming.FileBegin(id, name, size) -> Composit.FileDrop.fileBegin id name size
+            | Composit.Streaming.FileChunk(id, bytes) -> Composit.FileDrop.fileChunk id bytes
+            | Composit.Streaming.FileEnd id -> Composit.FileDrop.fileEnd id
             | Composit.Streaming.MouseMove(x, y) when DataExchange.isDragGrabbing server.CompositorState ->
                 // Drag in progress: move the pointer and route to the data device.
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
@@ -4690,40 +5070,9 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                             flushClient client
                         | None -> ()
 
-                // Check launcher popup first (on top of panel)
-                let launcherHit =
-                    match server.LauncherWindow with
-                    | Some lw when lw.Height > 0 ->
-                        px >= lw.X && px < lw.X + lw.Width &&
-                        py >= lw.Y && py < lw.Y + lw.Height
-                    | _ -> false
-
-                if launcherHit && pressed then
-                    match server.LauncherWindow with
-                    | Some lw -> dispatchAppWindowClick lw lw.X lw.Y px py |> ignore
-                    | None -> ()
-
-                // Check panel (absorbs clicks, no focus change)
-                let panelHit =
-                    match server.PanelWindow with
-                    | Some panel ->
-                        px >= panel.X && px < panel.X + panel.Width &&
-                        py >= panel.Y && py < panel.Y + panel.Height
-                    | None -> false
-
-                if panelHit && pressed && not launcherHit then
-                    match server.PanelWindow with
-                    | Some panel ->
-                        if dispatchAppWindowClick panel panel.X panel.Y px py then
-                            // Panel toggle may have opened/closed launcher.
-                            match server.LauncherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
-                    | None -> ()
-
-                // Close launcher if clicking outside both panel and launcher
-                if pressed && not panelHit && not launcherHit then
-                    Composit.Shell.Apps.DesktopPanel.closeLauncher()
-
-                if not panelHit && not launcherHit then
+                // The panel and its popups (launcher / notification center) sit
+                // above the scene stack; handle them before window hit-testing.
+                if not (tryHandlePanelClick server px py pressed) then
                     // Hit test unified scene stack
                     let sceneHit = hitTestScene server server.PointerX server.PointerY
 
@@ -4934,9 +5283,17 @@ let handleNewClient (server: Server) (clientFd: int) =
     server.Clients <- (client, clientFd, Some eventSource) :: server.Clients
     server.CompositorState.Clients <- client :: server.CompositorState.Clients
 
-/// Main entry point
-[<EntryPoint>]
-let main argv =
+    // Tag the Xwayland client so WL_SURFACE_ID can be resolved to its surfaces.
+    match Composit.Xwayland.Proc with
+    | Some p when (try Native.peerPid clientFd = p.Id with _ -> false) ->
+        server.XwaylandClient <- Some client
+        printfn "[server] client fd=%d is Xwayland (pid %d)" clientFd p.Id
+    | _ -> ()
+
+/// Compositor entry. `sessionInit` is invoked once the io_uring event loop
+/// exists, letting the (D-Bus-aware) Session layer hook in without the core
+/// ever referencing D-Bus. Standalone callers pass `ignore`.
+let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> unit) =
     printfn "==================================="
     printfn "  Composit - F# Wayland Compositor"
     printfn "==================================="
@@ -4969,6 +5326,22 @@ let main argv =
                     printfn "Warning: No publish directory found. Run 'dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
                     None)
         Composit.QemuTest.Runner.runTest compositorPath useEgl
+        0
+    elif argv |> Array.contains "--qemu-drm-test" then
+        printfn "Running QEMU DRM scanout test..."
+        let compositorPath =
+            argv |> Array.tryFindIndex ((=) "--compositor")
+            |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+            |> Option.orElseWith (fun () ->
+                let muslDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish-musl")
+                if System.IO.Directory.Exists(muslDir) &&
+                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Composit")) then
+                    printfn "Auto-detected musl publish directory: %s" muslDir
+                    Some muslDir
+                else
+                    printfn "No publish-musl directory. Run 'dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
+                    None)
+        Composit.QemuTest.Runner.runDrmTest compositorPath
         0
     else
 
@@ -5043,6 +5416,23 @@ let main argv =
                 match LibinputContext.CreateUdev("seat0") with
                 | Some ctx ->
                     printfn "[init] Libinput initialized (fd=%d)" ctx.Fd
+                    // Drain the initial DeviceAdded burst now so we can detect the
+                    // zero-devices case (evdev nodes unreadable, e.g. missing ACLs).
+                    ctx.Dispatch() |> ignore
+                    let mutable draining = true
+                    while draining do
+                        match ctx.GetEvent() with
+                        | Some (DeviceAdded(name, hasKb, hasPtr)) ->
+                            printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
+                        | Some _ -> ()
+                        | None -> draining <- false
+                    if ctx.DeviceCount = 0 && drmBackend.IsSome then
+                        // A local display with no input devices is an unrecoverable
+                        // lockout (no way to type, click, or Ctrl+Alt+Fn out) — bail
+                        // out before taking over the screen.
+                        eprintfn "[init] FATAL: libinput found no input devices (check /dev/input ACLs) — refusing to run on a local display without input"
+                        DrmBackend.destroy drmBackend.Value
+                        exit 1
                     Some ctx
                 | None ->
                     printfn "[init] Libinput failed (may need root/input group)"
@@ -5054,14 +5444,23 @@ let main argv =
             | Some drm when drm.Outputs.Length > 0 ->
                 drm.Outputs.[0].Mode.HDisplay, drm.Outputs.[0].Mode.VDisplay
             | _ -> 1920, 1080
+        // --resolution WxH overrides the initial output size (headless/streaming).
+        let screenW, screenH =
+            match argValue argv "--resolution" with
+            | Some r ->
+                match r.ToLowerInvariant().Split('x') with
+                | [| ws; hs |] ->
+                    match System.Int32.TryParse ws, System.Int32.TryParse hs with
+                    | (true, w), (true, h) when w >= 320 && h >= 240 -> w, h
+                    | _ -> screenW, screenH
+                | _ -> screenW, screenH
+            | None -> screenW, screenH
 
-        // Allocate headless framebuffer if not using DRM
+        // CPU-side framebuffer: the render target in headless raster mode, and the
+        // readback destination for screencopy/screenshots/CPU encoders in GL modes.
         let headlessFb =
-            if drmBackend.IsNone then
-                printfn "[init] Allocating headless framebuffer (%dx%d)" screenW screenH
-                Some (Array.zeroCreate<byte> (screenW * screenH * 4))
-            else
-                None
+            printfn "[init] Allocating screen framebuffer (%dx%d)" screenW screenH
+            Some (Array.zeroCreate<byte> (screenW * screenH * 4))
 
         // fbdev support (not implemented yet - virtio-gpu GBM path has issues)
         let fbdevFd, fbdevPtr = -1, None
@@ -5109,6 +5508,9 @@ let main argv =
             Wm2CursorOverride = None
             PanelWindow = None
             LauncherWindow = None
+            NotifWindow = None
+            XwaylandClient = None
+            XwaylandToplevels = System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>()
             FocusedWindow = None
             NextPlacementX = 100
             NextPlacementY = 100
@@ -5122,9 +5524,19 @@ let main argv =
         WindowDecorations.syncFromTheme()
         printfn "[init] Theme: %s" ((Composit.Shell.Theme.currentUiTheme()).Name)
 
-        // Try to initialize GPU compositing backend
-        if headless then
+        // Try to initialize GPU compositing backend.
+        // - DRM with EGL: GL backend lives on the GBM-bound context (direct scanout)
+        // - no DRM (headless or DRM failed): GL backend on its own pbuffer context
+        match drmBackend with
+        | Some drm when drm.Egl.IsSome ->
+            if not (tryInitGpuBackendOnEgl drm.Egl.Value screenW screenH) then
+                printfn "[init] WARNING: DRM EGL present but GL backend failed; display will be blank"
+        | Some _ -> ()  // DRM dumb-buffer fallback renders on the CPU
+        | None ->
             tryInitGpuBackend screenW screenH |> ignore
+
+        // Wire dmabuf import (GpuContext) + discover the render node for dmabuf-feedback.
+        setupGpuContext server
 
         // Add built-in app windows
         let panelH = if noPanel then 0 else 36
@@ -5135,6 +5547,9 @@ let main argv =
             let launcher = createLauncherPopup()
             server.AppWindows.AddWindow(launcher)
             server.LauncherWindow <- Some launcher
+            let notif = createNotifPopup screenW
+            server.AppWindows.AddWindow(notif)
+            server.NotifWindow <- Some notif
         // Positions are outer-frame origin (same convention as Wayland toplevels)
         let clockWin = createClockWindow 50 (panelH + 10)
         let sysMonWin = createSystemMonitorWindow 50 (panelH + 180)
@@ -5147,14 +5562,17 @@ let main argv =
                 win
             else
                 { win with Title = demoTitle }
+        let settingsWin = createSystemSettingsWindow 560 (panelH + 250)
         server.AppWindows.AddWindow(clockWin)
         server.AppWindows.AddWindow(sysMonWin)
         server.AppWindows.AddWindow(aboutWin)
         server.AppWindows.AddWindow(prefsWin)
         server.AppWindows.AddWindow(beosWin)
+        server.AppWindows.AddWindow(settingsWin)
 
         // Build initial SceneStack (first = front/top, excluding Panel)
         server.SceneStack <- [
+            BuiltinWindow settingsWin
             BuiltinWindow beosWin
             BuiltinWindow prefsWin
             BuiltinWindow aboutWin
@@ -5187,6 +5605,39 @@ let main argv =
                     flushClient client
                 | None -> ()
             | _ -> ()
+
+        Composit.Shell.Apps.DesktopPanel.onExit <- fun () ->
+            printfn "[session] exit requested from menu"
+            server.Running <- false
+
+        Composit.Shell.Apps.DesktopPanel.onLock <- fun () ->
+            printfn "[session] lock requested from menu"
+            // Raise the builtin lock curtain immediately, and also tell logind so
+            // the session is marked locked (and `loginctl unlock-session` works).
+            Composit.Applets.LockScreen.lock ()
+            try System.Diagnostics.Process.Start("loginctl", "lock-session") |> ignore with _ -> ()
+
+        // Push captured selection text to web clients (desktop→browser clipboard).
+        DataExchange.onClipboardText <- fun text ->
+            printfn "[clipboard] → browser (%d chars): %s" text.Length (text.Substring(0, min 60 text.Length))
+            match server.WsServer with
+            | Some ws -> ws.SendClipboard text
+            | None -> ()
+
+        // Let the session's portal Screenshot backend capture our framebuffer.
+        Composit.Desktop.Ports.captureScreenshot <- fun path ->
+            try screenshotToPng server path; true
+            with ex -> printfn "[screenshot] capture failed: %s" ex.Message; false
+
+        // File-drop relay: browser-dropped files are forwarded over a unix socket
+        // to a session-user agent that writes them to disk (keeps the compositor
+        // out of the apps' filesystem).
+        Composit.FileDrop.start ()
+
+        // Hand the event loop to the session layer (injected by the entry
+        // point). The core stays free of any D-Bus reference; standalone runs
+        // pass `ignore`.
+        sessionInit loop
 
         // Initialize video encoder and WebSocket server if streaming is requested
         match wsPort with
@@ -5226,6 +5677,10 @@ let main argv =
                     sender.OnInput <- ws.InjectInput             // viewer input via DataChannel
                     server.WebRtcSender <- Some sender
                     printfn "[init] WebRTC sender on UDP port %d" webrtcPort
+                    // Desktop audio → Opus → WebRTC audio track (opt-in). Capture+
+                    // encode is validated; delivery needs the SDP audio m-line.
+                    if argv |> Array.contains "--audio" then
+                        Composit.AudioCapture.start (fun opus -> sender.SendAudioFrame opus) |> ignore
                 with ex ->
                     printfn "[init] Failed to start WebRTC sender: %s" ex.Message
             with ex ->
@@ -5253,10 +5708,16 @@ let main argv =
                 with ex ->
                     printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
             else
-                // Try encoders in order: GL-direct NVENC (zero-copy) → CUDA NVENC → CPU FFmpeg
+                // Try encoders in order: GL-direct NVENC (zero-copy) → CUDA NVENC → VAAPI → CPU FFmpeg.
+                // COMPOSIT_ENCODER=nvenc|vaapi|cpu skips the others (testing/override).
+                let preferredEncoder =
+                    match System.Environment.GetEnvironmentVariable("COMPOSIT_ENCODER") with
+                    | null -> ""
+                    | s -> s.ToLowerInvariant()
+                let allowed name = preferredEncoder = "" || preferredEncoder = name
                 let mutable encoderSet = false
                 // 1. Try GL-direct NVENC (zero-copy, no CUDA)
-                match gpuBackend with
+                match (if allowed "nvenc" then gpuBackend else None) with
                 | Some gpu ->
                     try
                         // Register the Y-flipped texture (GL FBO is bottom-up, NVENC reads top-down)
@@ -5269,7 +5730,7 @@ let main argv =
                         printfn "[init] GL-direct NVENC unavailable: %s, trying CUDA path..." ex.Message
                 | None -> ()
                 // 2. Fall back to CUDA NVENC
-                if not encoderSet then
+                if not encoderSet && allowed "nvenc" then
                     try
                         let pipeline = Composit.NvencEncoder.createGpuPipeline screenW screenH 10_000_000
                         server.Encoder <- Some (GpuNvenc pipeline)
@@ -5277,7 +5738,16 @@ let main argv =
                         printfn "[init] GPU encoder (NVENC/CUDA) initialized (%dx%d)" screenW screenH
                     with ex ->
                         printfn "[init] NVENC unavailable: %s, trying FFmpeg..." ex.Message
-                // 3. Fall back to CPU FFmpeg
+                // 3. Try Intel VAAPI (hardware H.264 on the iGPU)
+                if not encoderSet && allowed "vaapi" then
+                    match Composit.VaapiEncoder.tryCreate screenW screenH 10_000_000L with
+                    | Some encoder ->
+                        server.Encoder <- Some (IntelVaapi encoder)
+                        encoderSet <- true
+                        printfn "[init] Intel VAAPI encoder initialized (%dx%d)" screenW screenH
+                    | None ->
+                        printfn "[init] VAAPI unavailable, trying CPU FFmpeg..."
+                // 4. Fall back to CPU FFmpeg
                 if not encoderSet then
                     try
                         let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 10_000_000L, false)
@@ -5293,6 +5763,7 @@ let main argv =
                 match enc with
                 | GlNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
                 | GpuNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
+                | IntelVaapi e -> (fun bps -> e.SetBitrate bps), (fun () -> e.RequestKeyframe())
                 | CpuFfmpeg e -> (fun (_: int) -> ()), (fun () -> e.RequestKeyframe())
             sender.SetBitrate <- setBitrate
             sender.RequestKeyframe <- reqKeyframe
@@ -5501,11 +5972,70 @@ let main argv =
         // Set environment
         Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
 
+        // XWayland: launch the server, and wire the X11 WM half so managed X
+        // windows become ordinary scene toplevels around their wl_surfaces.
+        if argv |> Array.contains "--xwayland" then
+            Composit.Xwayland.start () |> ignore
+
+            // Resolve an X window's wl_surface: by xwayland_shell_v1 serial (preferred),
+            // else by the legacy WL_SURFACE_ID object id in the Xwayland client.
+            let resolveXSurface (xw: Composit.XwaylandWm.X11Window) : WlSurface option =
+                match (if xw.Serial <> 0UL then
+                         match server.CompositorState.XwaylandSurfaceSerials.TryGetValue xw.Serial with
+                         | true, s -> Some s | _ -> None
+                       else None) with
+                | Some s -> Some s
+                | None ->
+                    if xw.SurfaceId <> 0u then
+                        match server.XwaylandClient with
+                        | Some c -> match c.Objects.TryFind xw.SurfaceId with Some (Surface s) -> Some s | _ -> None
+                        | None -> None
+                    else None
+
+            // Turn a resolved X window into a scene toplevel. Idempotent (skips if already
+            // mapped) and order-independent: called from onAssociated (X side ready) and
+            // OnXwaylandSerial (Wayland side just delivered the serial).
+            let tryMapX11 (xw: Composit.XwaylandWm.X11Window) =
+                let already = server.XwaylandToplevels.Values |> Seq.exists (fun v -> obj.ReferenceEquals(v, xw))
+                if not already then
+                    match resolveXSurface xw with
+                    | Some s ->
+                        let tl = Composit.Compositor.Handlers.createX11Toplevel
+                                    server.CompositorState s xw.X xw.Y xw.Width xw.Height xw.Title
+                        server.XwaylandToplevels.[tl.Uid] <- xw
+                        printfn "[xwm] mapped X11 window 0x%x as toplevel uid=%d (%dx%d)" xw.Window tl.Uid tl.Width tl.Height
+                    | None -> ()  // surface not resolvable yet; OnXwaylandSerial will retry
+
+            Composit.XwaylandWm.onAssociated <- tryMapX11
+            // When set_serial arrives on the Wayland side, complete any pending X-side match.
+            server.CompositorState.OnXwaylandSerial <- fun serial ->
+                match Composit.XwaylandWm.bySerial serial with
+                | Some xw when xw.Mapped -> tryMapX11 xw
+                | _ -> ()
+
+            Composit.XwaylandWm.onUnmap <- fun xw ->
+                let uids = [ for kv in server.XwaylandToplevels do if obj.ReferenceEquals(kv.Value, xw) then yield kv.Key ]
+                for uid in uids do server.XwaylandToplevels.Remove uid |> ignore
+                match resolveXSurface xw with Some s -> s.Mapped <- false | None -> ()
+                server.CompositorState.Toplevels <-
+                    server.CompositorState.Toplevels |> List.filter (fun t -> not (List.contains t.Uid uids))
+
+            Composit.XwaylandWm.onTitle <- fun xw ->
+                for kv in server.XwaylandToplevels do
+                    if obj.ReferenceEquals(kv.Value, xw) then
+                        match server.CompositorState.Toplevels |> List.tryFind (fun t -> t.Uid = kv.Key) with
+                        | Some t -> t.Title <- xw.Title
+                        | None -> ()
+
         printfn ""
         printfn "[compositor] Running!"
         printfn "[compositor] WAYLAND_DISPLAY=%s" socketName
         if server.UseDrm then
-            printfn "[compositor] Mode: DRM (real display)"
+            match server.DrmBackend with
+            | Some drm when drm.Egl.IsSome ->
+                printfn "[compositor] Mode: DRM (real display, GLES-direct scanout)"
+            | _ ->
+                printfn "[compositor] Mode: DRM (real display, CPU dumb buffer)"
         else
             printfn "[compositor] Mode: Headless"
         match testControlPort with
@@ -5517,6 +6047,7 @@ let main argv =
             match server.Encoder with
             | Some (GlNvenc _) -> printfn "[compositor] Video encoder: NVENC (GL-direct, zero-copy)"
             | Some (GpuNvenc _) -> printfn "[compositor] Video encoder: NVENC (CUDA)"
+            | Some (IntelVaapi enc) -> printfn "[compositor] Video encoder: h264_vaapi (Intel, %s)" enc.Device
             | Some (CpuFfmpeg enc) -> printfn "[compositor] Video encoder: %s (CPU)" enc.CodecName
             | None -> ()
         | None -> ()
@@ -5534,6 +6065,15 @@ let main argv =
             server.Running <- false
         )
 
+        // SIGTERM (systemd stop): exit the main loop so cleanup runs - in DRM mode
+        // that restores the VT to text mode and releases the display.
+        let sigterm =
+            PosixSignalRegistration.Create(PosixSignal.SIGTERM, fun ctx ->
+                ctx.Cancel <- true
+                printfn "[compositor] SIGTERM received, shutting down..."
+                server.Running <- false)
+        ignore sigterm
+
         // Listen for client connections
         wlDisplay.AddClientConnectedHandler(fun fd ->
             handleNewClient server fd
@@ -5549,6 +6089,19 @@ let main argv =
             printfn "[init] Libinput added to event loop"
         | None -> ()
 
+        // Add DRM fd to event loop for page-flip completion events (GL scanout path)
+        match server.DrmBackend with
+        | Some drm when drm.Egl.IsSome ->
+            server.Loop.AddFd(drm.DrmFd, EventLoop.PollFlags.In, fun (_, flags, _) ->
+                if flags.HasFlag(EventLoop.PollFlags.In) then
+                    Composit.Drm.DrmEvents.handleEvents drm.DrmFd (fun _seq _tvSec _tvUsec _userData ->
+                        for output in drm.Outputs do
+                            if output.WaitingForFlip then
+                                DrmBackend.handlePageFlipComplete output)
+            ) |> ignore
+            printfn "[init] DRM page-flip events added to event loop"
+        | _ -> ()
+
         // Start accepting connections
         wlDisplay.Start()
 
@@ -5556,9 +6109,18 @@ let main argv =
         let frameTime = 1000 / 60  // 60 fps target
         let mutable screenshotSaved = false
         let mutable loopCount = 0UL
+        let mutable xwmAttempted = false
         while server.Running do
             // Poll for events - this handles client connections and data via io_uring callbacks
             loop.Dispatch(frameTime) |> ignore
+
+            // Bring up the X11 WM half once Xwayland is ready (one-shot; connecting
+            // earlier would block on the X setup before Xwayland has sent it).
+            if not xwmAttempted && Composit.Xwayland.Ready then
+                xwmAttempted <- true
+                Composit.XwaylandWm.Trace <- (System.Environment.GetEnvironmentVariable "COMPOSIT_XWM_TRACE" = "1")
+                Composit.XwaylandWm.start loop Composit.Xwayland.WmFd |> ignore
+            Composit.XwaylandWm.pump ()
 
             // Process display events (new clients)
             wlDisplay.FlushClients()
@@ -5694,14 +6256,29 @@ let main argv =
                             sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
                     | None ->
                         // Fallback: CPU readback → CUDA kernel → NVENC
+                        readbackIfNeeded server  // GL render modes leave the frame in the FBO
                         match server.HeadlessFramebuffer with
                         | Some fb ->
                             let nalData = Composit.NvencEncoder.encodeWithCuda pipeline fb
                             if nalData.Length > 0 then
                                 sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
                         | None -> ()
+                | IntelVaapi encoder ->
+                    // Intel hardware path: BGRA from framebuffer → VA surface → H.264
+                    readbackIfNeeded server  // GL render modes leave the frame in the FBO
+                    match server.HeadlessFramebuffer with
+                    | Some fb ->
+                        let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
+                        let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
+                        if requestedKeyframe || allKeyframes then
+                            encoder.RequestKeyframe()
+                        let nalData = encoder.Encode(fb)
+                        if nalData.Length > 0 then
+                            sendVideo nalData encoder.LastFrameWasKeyframe
+                    | None -> ()
                 | CpuFfmpeg encoder ->
                     // CPU path: encode from headless framebuffer
+                    readbackIfNeeded server  // GL render modes leave the frame in the FBO
                     match server.HeadlessFramebuffer with
                     | Some fb ->
                         let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
@@ -5760,6 +6337,7 @@ let main argv =
         match server.Encoder with
         | Some (GlNvenc pipeline) -> Composit.NvencEncoder.destroyGlNvencPipeline pipeline
         | Some (GpuNvenc pipeline) -> Composit.NvencEncoder.destroyGpuPipeline pipeline
+        | Some (IntelVaapi enc) -> (enc :> IDisposable).Dispose()
         | Some (CpuFfmpeg enc) -> (enc :> IDisposable).Dispose()
         | None -> ()
 

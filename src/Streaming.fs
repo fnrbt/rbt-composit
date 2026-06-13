@@ -17,6 +17,11 @@ type InputMessage =
     | KeyDown of scancode: uint32
     | KeyUp of scancode: uint32
     | Scroll of dx: int * dy: int
+    | SetClipboard of text: string
+    | SetResolution of width: int * height: int
+    | FileBegin of id: uint32 * name: string * size: int
+    | FileChunk of id: uint32 * data: byte[]
+    | FileEnd of id: uint32
 
 /// Receiver report from client (bandwidth feedback)
 type ReceiverReport = {
@@ -50,6 +55,16 @@ module InputType =
     let KeyUp = 4uy
     [<Literal>]
     let Scroll = 5uy
+    [<Literal>]
+    let SetClipboard = 9uy
+    [<Literal>]
+    let SetResolution = 10uy
+    [<Literal>]
+    let FileBegin = 11uy
+    [<Literal>]
+    let FileChunk = 12uy
+    [<Literal>]
+    let FileEnd = 13uy
     [<Literal>]
     let ReceiverReport = 0xFFuy
 
@@ -95,6 +110,32 @@ let parseInputMessage (data: byte[]) (len: int) : InputMessage option =
             let dx = int (BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(1, 2)))
             let dy = int (BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(3, 2)))
             Some (Scroll(dx, dy))
+        | InputType.SetClipboard when len >= 5 ->
+            // [0x09, len:u32le, utf8 text]
+            let tlen = int (BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1, 4)))
+            if tlen >= 0 && len >= 5 + tlen then
+                Some (SetClipboard(System.Text.Encoding.UTF8.GetString(data, 5, tlen)))
+            else None
+        | InputType.SetResolution when len >= 5 ->
+            // [0x0A, w:u16le, h:u16le]
+            let w = int (BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(1, 2)))
+            let h = int (BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(3, 2)))
+            Some (SetResolution(w, h))
+        | InputType.FileBegin when len >= 11 ->
+            // [0x0B, id:u32le, nameLen:u16le, name(utf8), size:u32le]
+            let id = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1, 4))
+            let nameLen = int (BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(5, 2)))
+            if len >= 11 + nameLen then
+                let name = System.Text.Encoding.UTF8.GetString(data, 7, nameLen)
+                let size = int (BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(7 + nameLen, 4)))
+                Some (FileBegin(id, name, size))
+            else None
+        | InputType.FileChunk when len >= 5 ->
+            // [0x0C, id:u32le, bytes…]
+            let id = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1, 4))
+            Some (FileChunk(id, data.[5 .. len - 1]))
+        | InputType.FileEnd when len >= 5 ->
+            Some (FileEnd(BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1, 4))))
         | _ -> None
 
 /// Parse a receiver report from raw bytes

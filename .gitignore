@@ -12,3 +12,4 @@ wlroots/
 *.swp
 *~
 *.log
+tools/x11-testwin

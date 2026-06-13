@@ -466,6 +466,17 @@ function handleBinaryMessage(data) {
     return;
   }
 
+  if (msgType === 0x09 && data.length >= 5) {
+    // Clipboard from the desktop → write to the browser clipboard.
+    const tlen = data[1] | (data[2] << 8) | (data[3] << 16) | (data[4] << 24);
+    const text = new TextDecoder().decode(data.subarray(5, 5 + tlen));
+    lastRemoteClipboard = text;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    return;
+  }
+
   if (msgType !== 0x00 || data.length < 6) return; // Only handle video messages
   if (usingBitmapFallback) return;
   videoMessageTotal++;
@@ -590,6 +601,31 @@ function sendInput(data) {
   ws.send(data);
   inputSentCount++;
 }
+
+// Clipboard: track the last text the desktop pushed (to avoid echoing it back).
+let lastRemoteClipboard = '';
+
+// Browser→desktop: send local clipboard text so remote apps can paste it.
+// Wire: [0x09, len:u32le, utf8].
+function sendClipboard(text) {
+  if (!text || text === lastRemoteClipboard) return;
+  const tb = new TextEncoder().encode(text);
+  const buf = new Uint8Array(5 + tb.length);
+  buf[0] = 0x09;
+  buf[1] = tb.length & 0xFF;
+  buf[2] = (tb.length >> 8) & 0xFF;
+  buf[3] = (tb.length >> 16) & 0xFF;
+  buf[4] = (tb.length >> 24) & 0xFF;
+  buf.set(tb, 5);
+  sendInput(buf.buffer);
+}
+
+// Sync the local clipboard to the desktop when the user pastes over the canvas
+// (the forwarded Ctrl+V keystroke then makes the focused app paste it).
+document.addEventListener('paste', (e) => {
+  const text = (e.clipboardData || window.clipboardData).getData('text');
+  if (text) sendClipboard(text);
+});
 
 // Mouse move (absolute coordinates)
 function sendMouseMove(x, y) {

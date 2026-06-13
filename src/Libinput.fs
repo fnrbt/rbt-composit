@@ -74,11 +74,13 @@ type LibinputInterface =
 // ============================================================================
 
 module Native =
+    // libinput holds onto the interface pointer for the context's lifetime, so it
+    // must point at memory that outlives the call (NOT a byref to a local struct).
     [<DllImport("libinput.so.10", EntryPoint = "libinput_udev_create_context")>]
-    extern nativeint libinput_udev_create_context(LibinputInterface& iface, nativeint userData, nativeint udev)
+    extern nativeint libinput_udev_create_context(nativeint iface, nativeint userData, nativeint udev)
 
     [<DllImport("libinput.so.10", EntryPoint = "libinput_path_create_context")>]
-    extern nativeint libinput_path_create_context(LibinputInterface& iface, nativeint userData)
+    extern nativeint libinput_path_create_context(nativeint iface, nativeint userData)
 
     [<DllImport("libinput.so.10", EntryPoint = "libinput_path_add_device")>]
     extern nativeint libinput_path_add_device(nativeint ctx, string path)
@@ -137,6 +139,12 @@ module Native =
 
     [<DllImport("libinput.so.10", EntryPoint = "libinput_device_led_update")>]
     extern void libinput_device_led_update(nativeint device, uint32 leds)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_device_config_tap_get_finger_count")>]
+    extern int libinput_device_config_tap_get_finger_count(nativeint device)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_device_config_tap_set_enabled")>]
+    extern int libinput_device_config_tap_set_enabled(nativeint device, int enabled)
 
     // Keyboard events
     [<DllImport("libinput.so.10", EntryPoint = "libinput_event_get_keyboard_event")>]
@@ -308,6 +316,10 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
     // Static open/close callbacks (must be kept alive)
     static let mutable staticOpenCallback: OpenRestrictedDelegate = null
     static let mutable staticCloseCallback: CloseRestrictedDelegate = null
+    // Unmanaged libinput_interface struct; libinput dereferences it for the whole
+    // context lifetime (including device close during libinput_unref), so it is
+    // allocated once and never freed.
+    static let mutable staticIfacePtr: nativeint = 0n
 
     static let openRestricted (path: string) (flags: int) (userData: nativeint) : int =
         let fd = Native.libc_open(path, flags ||| Native.O_CLOEXEC)
@@ -316,6 +328,16 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
     static let closeRestricted (fd: int) (userData: nativeint) : unit =
         Native.libc_close(fd) |> ignore
 
+    static member private EnsureIface() : nativeint =
+        if staticIfacePtr = 0n then
+            staticOpenCallback <- OpenRestrictedDelegate(openRestricted)
+            staticCloseCallback <- CloseRestrictedDelegate(closeRestricted)
+            let p = Marshal.AllocHGlobal(2 * IntPtr.Size)
+            Marshal.WriteIntPtr(p, 0, Marshal.GetFunctionPointerForDelegate(staticOpenCallback))
+            Marshal.WriteIntPtr(p, IntPtr.Size, Marshal.GetFunctionPointerForDelegate(staticCloseCallback))
+            staticIfacePtr <- p
+        staticIfacePtr
+
     /// Create libinput context using udev (auto-detects devices)
     static member CreateUdev(seatName: string) =
         try
@@ -323,15 +345,7 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
             if udev = 0n then
                 None
             else
-                // Create delegates and prevent GC
-                staticOpenCallback <- OpenRestrictedDelegate(openRestricted)
-                staticCloseCallback <- CloseRestrictedDelegate(closeRestricted)
-
-                let mutable iface = LibinputInterface()
-                iface.open_restricted <- Marshal.GetFunctionPointerForDelegate(staticOpenCallback)
-                iface.close_restricted <- Marshal.GetFunctionPointerForDelegate(staticCloseCallback)
-
-                let ctx = Native.libinput_udev_create_context(&iface, 0n, udev)
+                let ctx = Native.libinput_udev_create_context(LibinputContext.EnsureIface(), 0n, udev)
                 if ctx = 0n then
                     Native.udev_unref(udev) |> ignore
                     None
@@ -349,14 +363,7 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
 
     /// Create libinput context using path (manual device specification)
     static member CreatePath() =
-        staticOpenCallback <- OpenRestrictedDelegate(openRestricted)
-        staticCloseCallback <- CloseRestrictedDelegate(closeRestricted)
-
-        let mutable iface = LibinputInterface()
-        iface.open_restricted <- Marshal.GetFunctionPointerForDelegate(staticOpenCallback)
-        iface.close_restricted <- Marshal.GetFunctionPointerForDelegate(staticCloseCallback)
-
-        let ctx = Native.libinput_path_create_context(&iface, 0n)
+        let ctx = Native.libinput_path_create_context(LibinputContext.EnsureIface(), 0n)
         if ctx = 0n then
             None
         else
@@ -369,6 +376,9 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
 
     /// Get the file descriptor for event loop integration
     member _.Fd = Native.libinput_get_fd(ctx)
+
+    /// Number of devices seen so far (populated as DeviceAdded events are drained)
+    member _.DeviceCount = devices.Count
 
     /// Dispatch pending events (call after fd is readable)
     member _.Dispatch() =
@@ -398,6 +408,10 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
                     }
                     devices.[devPtr] <- dev
                     Native.libinput_device_ref(devPtr) |> ignore
+
+                    // Touchpads default to tap-to-click off; turn it on
+                    if Native.libinput_device_config_tap_get_finger_count(devPtr) > 0 then
+                        Native.libinput_device_config_tap_set_enabled(devPtr, 1) |> ignore
 
                     Some (DeviceAdded(name, hasKb, hasPtr))
 

@@ -156,7 +156,12 @@ type DrmOutputState = {
     mutable CurrentFb: uint32
     mutable NextFb: uint32
     mutable WaitingForFlip: bool
-    // Dumb buffer for CPU rendering (alternative to GBM)
+    /// First successful frame does a full mode set; later frames page flip
+    mutable ModeSet: bool
+    /// DRM framebuffer ID per GBM BO (the surface's swapchain BOs cycle, so
+    /// AddFB2 once per BO instead of add/remove every frame)
+    FbCache: System.Collections.Generic.Dictionary<nativeint, uint32>
+    // Dumb buffer for CPU rendering (fallback when EGL is unavailable)
     mutable DumbHandle: uint32
     mutable DumbPitch: int
     mutable DumbSize: uint64
@@ -172,6 +177,10 @@ type DrmBackendState = {
     DrmFd: int
     GbmDevice: GbmDevice
     Outputs: DrmOutputState list
+    /// EGL context on the GBM surface (Some = GLES-direct scanout, None = dumb-buffer CPU path)
+    mutable Egl: Composit.Egl.EglState option
+    /// Controlling-terminal fd kept open to restore KD_TEXT on shutdown (-1 if not a VT)
+    mutable TtyFd: int
     mutable Running: bool
     FrameSignal: WlSignal<DrmOutputState>
 }
@@ -402,7 +411,9 @@ module DrmBackendImpl =
         finally
             Marshal.FreeHGlobal(modePtr)
 
-    /// Initialize a DRM output
+    /// Initialize a DRM output: create the GBM swapchain surface. The first frame
+    /// (GL path via presentGlFrame, or the dumb-buffer fallback set up in tryCreate)
+    /// performs the initial mode set.
     let initOutput (drmFd: int) (gbm: GbmDevice) (connId: uint32) (crtcId: uint32) (mode: DrmMode) =
         printfn "[drm] Initializing output: %dx%d@%dHz on connector %d, crtc %d"
             mode.HDisplay mode.VDisplay (mode.VRefresh / 1000) connId crtcId
@@ -413,91 +424,102 @@ module DrmBackendImpl =
             printfn "[drm] Failed to create GBM surface"
             None
         | Some surface ->
-            // Get first buffer
-            match GbmBo.create gbm mode.HDisplay mode.VDisplay DrmFormat.XRGB8888 (int (GbmUsage.Scanout ||| GbmUsage.Write)) with
-            | None ->
-                printfn "[drm] Failed to create GBM buffer"
-                GbmSurface.destroy surface
-                None
-            | Some bo ->
-                // Create framebuffer
-                match createFbFromBo drmFd bo with
-                | None ->
-                    printfn "[drm] Failed to create framebuffer"
-                    GbmBo.destroy bo
-                    GbmSurface.destroy surface
-                    None
-                | Some fbId ->
-                    // Set mode
-                    let ret = setCrtcMode drmFd crtcId fbId connId mode
-                    if ret <> 0 then
-                        printfn "[drm] Failed to set mode: %d" ret
-                        drmModeRmFB(drmFd, fbId) |> ignore
-                        GbmBo.destroy bo
-                        GbmSurface.destroy surface
-                        None
-                    else
-                        printfn "[drm] Mode set successfully"
-                        // Also create a dumb buffer for CPU rendering (more compatible)
-                        let dumbHandle, dumbPitch, dumbSize, dumbPtr, dumbFb =
-                            match createDumbBuffer drmFd mode.HDisplay mode.VDisplay with
-                            | Some (h, p, s, ptr, fb) -> h, p, s, ptr, fb
-                            | None -> 0u, 0, 0UL, 0n, 0u
-                        Some {
-                            Connector = {
-                                Id = connId
-                                ConnectorType = ConnectorType.Unknown
-                                TypeId = 0
-                                Status = ConnectorStatus.Connected
-                                PossibleCrtcs = 0xFFFFFFFFu
-                                Modes = [mode]
-                                PhyWidth = 0
-                                PhyHeight = 0
-                                Edid = None
-                                Props = Props.connectorProps
-                                Crtc = None
-                            }
-                            Crtc = {
-                                Id = crtcId
-                                Index = 0
-                                Props = Props.crtcProps
-                                Primary = None
-                                Cursor = None
-                                ModeId = 0u
-                                GammaLut = 0u
-                                Active = true
-                            }
-                            Mode = mode
-                            GbmSurface = surface
-                            CurrentBo = Some bo
-                            NextBo = None
-                            CurrentFb = fbId
-                            NextFb = 0u
-                            WaitingForFlip = false
-                            DumbHandle = dumbHandle
-                            DumbPitch = dumbPitch
-                            DumbSize = dumbSize
-                            DumbPtr = dumbPtr
-                            DumbFb = dumbFb
-                        }
+            Some {
+                Connector = {
+                    Id = connId
+                    ConnectorType = ConnectorType.Unknown
+                    TypeId = 0
+                    Status = ConnectorStatus.Connected
+                    PossibleCrtcs = 0xFFFFFFFFu
+                    Modes = [mode]
+                    PhyWidth = 0
+                    PhyHeight = 0
+                    Edid = None
+                    Props = Props.connectorProps
+                    Crtc = None
+                }
+                Crtc = {
+                    Id = crtcId
+                    Index = 0
+                    Props = Props.crtcProps
+                    Primary = None
+                    Cursor = None
+                    ModeId = 0u
+                    GammaLut = 0u
+                    Active = true
+                }
+                Mode = mode
+                GbmSurface = surface
+                CurrentBo = None
+                NextBo = None
+                CurrentFb = 0u
+                NextFb = 0u
+                WaitingForFlip = false
+                ModeSet = false
+                FbCache = System.Collections.Generic.Dictionary<nativeint, uint32>()
+                DumbHandle = 0u
+                DumbPitch = 0
+                DumbSize = 0UL
+                DumbPtr = 0n
+                DumbFb = 0u
+            }
 
-/// Open DRM backend
+/// Put the controlling terminal into graphics mode so the console (text,
+/// cursor blink, kernel messages) stops drawing over our scanout buffer.
+/// Returns the tty fd to restore on shutdown, or -1 when not on a VT.
+let private setupVt () : int =
+    let fd = Drm.Native.openFile("/dev/tty", 2 (* O_RDWR *))
+    if fd < 0 then -1
+    else
+        if Native.ioctl_int(fd, Native.KDSETMODE, Native.KD_GRAPHICS) = 0 then
+            printfn "[drm] VT switched to graphics mode"
+            fd
+        else
+            // Not a virtual console (e.g. launched over ssh) - that's fine
+            Drm.Native.close(fd) |> ignore
+            -1
+
+let private restoreVt (ttyFd: int) =
+    if ttyFd >= 0 then
+        Native.ioctl_int(ttyFd, Native.KDSETMODE, Native.KD_TEXT) |> ignore
+        Drm.Native.close(ttyFd) |> ignore
+
+/// Open DRM backend: picks the first card with a connected output we can master,
+/// sets up the GBM swapchain and tries to bring up EGL/GLES on it. Falls back to
+/// a CPU-rendered dumb buffer when EGL is unavailable.
 let tryCreate () : DrmBackendState option =
     let devices = DrmBackendImpl.findDrmDevices()
     if devices.IsEmpty then
         printfn "[drm] No DRM devices found"
         None
     else
-        let devicePath = devices.Head
-        printfn "[drm] Opening %s" devicePath
+        // Try each card until one has a connected output and grants us DRM master
+        let tryDevice (devicePath: string) =
+            match DrmDevice.tryOpen devicePath with
+            | None -> None
+            | Some dev ->
+                if Drm.Native.drmIsMaster(dev.Fd) = 0 && Drm.Native.drmSetMaster(dev.Fd) <> 0 then
+                    printfn "[drm] %s: another process is DRM master, skipping" devicePath
+                    DrmDevice.close dev
+                    None
+                else
+                    let connected =
+                        DrmBackendImpl.scanConnectors dev.Fd
+                        |> List.filter (fun (_, _, _, status, modes, _) ->
+                            status = ConnectorStatus.Connected && not modes.IsEmpty)
+                    if connected.IsEmpty then
+                        printfn "[drm] %s: no connected outputs" devicePath
+                        DrmDevice.close dev
+                        None
+                    else
+                        printfn "[drm] Using %s: %s (atomic=%b)" devicePath dev.Name dev.UseAtomic
+                        Some (dev, connected)
 
-        match DrmDevice.tryOpen devicePath with
+        match devices |> List.tryPick tryDevice with
         | None ->
-            printfn "[drm] Failed to open DRM device"
+            printfn "[drm] No usable DRM device (no connected outputs or no master)"
             None
-        | Some dev ->
-            printfn "[drm] Opened DRM device: %s (atomic=%b)" dev.Name dev.UseAtomic
-
+        | Some (dev, connected) ->
             // Create GBM device
             match GbmDevice.create dev.Fd with
             | None ->
@@ -505,58 +527,67 @@ let tryCreate () : DrmBackendState option =
                 DrmDevice.close dev
                 None
             | Some gbm ->
-                printfn "[drm] Created GBM device"
-
-                // Scan for connected outputs
-                let connectors = DrmBackendImpl.scanConnectors dev.Fd
                 let crtcs = DrmBackendImpl.getCrtcIds dev.Fd
 
-                printfn "[drm] Found %d connectors, %d CRTCs" connectors.Length crtcs.Length
+                // Initialize first connected output
+                let (connId, connType, typeId, _, modes, _possibleCrtcs) = connected.Head
+                let preferredMode =
+                    modes
+                    |> List.tryFind (fun m -> m.Type &&& DrmMode.Type.PREFERRED <> 0u)
+                    |> Option.defaultValue modes.Head
 
-                // Find connected connectors with modes
-                let connected =
-                    connectors
-                    |> List.filter (fun (_, _, _, status, modes, _) ->
-                        status = ConnectorStatus.Connected && not modes.IsEmpty)
+                printfn "[drm] Using connector %d (%A-%d) with mode %s"
+                    connId connType typeId preferredMode.Name
 
-                if connected.IsEmpty then
-                    printfn "[drm] No connected outputs with modes"
+                let crtcId = crtcs |> List.tryHead |> Option.defaultValue 0u
+
+                if crtcId = 0u then
+                    printfn "[drm] No CRTC available"
                     GbmDevice.destroy gbm
                     DrmDevice.close dev
                     None
                 else
-                    // Initialize first connected output
-                    let (connId, connType, typeId, _, modes, possibleCrtcs) = connected.Head
-                    let preferredMode =
-                        modes
-                        |> List.tryFind (fun m -> m.Type &&& DrmMode.Type.PREFERRED <> 0u)
-                        |> Option.defaultValue modes.Head
-
-                    printfn "[drm] Using connector %d (%A-%d) with mode %s"
-                        connId connType typeId preferredMode.Name
-
-                    // Find available CRTC
-                    let crtcId =
-                        crtcs
-                        |> List.tryHead
-                        |> Option.defaultValue 0u
-
-                    if crtcId = 0u then
-                        printfn "[drm] No CRTC available"
+                    match DrmBackendImpl.initOutput dev.Fd gbm connId crtcId preferredMode with
+                    | None ->
                         GbmDevice.destroy gbm
                         DrmDevice.close dev
                         None
-                    else
-                        match DrmBackendImpl.initOutput dev.Fd gbm connId crtcId preferredMode with
+                    | Some output ->
+                        // Try GLES on the GBM surface (direct GPU scanout)
+                        let egl =
+                            Composit.Egl.initFromGbm gbm.Handle output.GbmSurface.Handle
+                                preferredMode.HDisplay preferredMode.VDisplay
+                        match egl with
+                        | Some _ ->
+                            printfn "[drm] GLES-direct scanout enabled (GBM + EGL)"
                         | None ->
+                            // CPU fallback: dumb buffer, mode set immediately
+                            printfn "[drm] EGL unavailable, falling back to CPU dumb-buffer rendering"
+                            match DrmBackendImpl.createDumbBuffer dev.Fd preferredMode.HDisplay preferredMode.VDisplay with
+                            | Some (h, p, s, ptr, fb) ->
+                                output.DumbHandle <- h
+                                output.DumbPitch <- p
+                                output.DumbSize <- s
+                                output.DumbPtr <- ptr
+                                output.DumbFb <- fb
+                                let ret = DrmBackendImpl.setCrtcMode dev.Fd crtcId fb connId preferredMode
+                                if ret <> 0 then printfn "[drm] Initial mode set (dumb) failed: %d" ret
+                                else output.ModeSet <- true
+                            | None ->
+                                printfn "[drm] Dumb buffer creation failed too; no way to display"
+
+                        if egl.IsNone && output.DumbPtr = 0n then
+                            GbmSurface.destroy output.GbmSurface
                             GbmDevice.destroy gbm
                             DrmDevice.close dev
                             None
-                        | Some output ->
+                        else
                             Some {
                                 DrmFd = dev.Fd
                                 GbmDevice = gbm
                                 Outputs = [output]
+                                Egl = egl
+                                TtyFd = setupVt ()
                                 Running = true
                                 FrameSignal = WlSignal()
                             }
@@ -578,50 +609,68 @@ let renderSolidColor (state: DrmBackendState) (output: DrmOutputState) (r: byte)
                     NativePtr.set (NativePtr.ofNativeInt<uint32> rowPtr) x pixel
             GbmBo.unmap bo mapData
 
-/// Swap buffers and present to display (synchronous using mode set)
-/// Call this AFTER eglSwapBuffers to present the rendered frame
-let swapBuffers (state: DrmBackendState) (output: DrmOutputState) =
-    // Lock the front buffer from GBM surface (EGL already rendered to it)
+/// Get (or create and cache) the DRM framebuffer for a GBM BO.
+let private fbForBo (state: DrmBackendState) (output: DrmOutputState) (bo: GbmBo) : uint32 option =
+    match output.FbCache.TryGetValue bo.Handle with
+    | true, fb -> Some fb
+    | _ ->
+        match DrmBackendImpl.createFbFromBo state.DrmFd bo with
+        | Some fb ->
+            output.FbCache.[bo.Handle] <- fb
+            Some fb
+        | None -> None
+
+/// Present the frame just rendered into the GBM surface. Call AFTER eglSwapBuffers.
+/// First frame does a blocking mode set; later frames request an async page flip
+/// (completion arrives on the DRM fd; call handlePageFlipComplete from the event loop).
+let presentGlFrame (state: DrmBackendState) (output: DrmOutputState) : bool =
     match GbmSurface.lockFrontBuffer output.GbmSurface with
     | None ->
         printfn "[drm] Failed to lock front buffer"
         false
     | Some newBo ->
-        match DrmBackendImpl.createFbFromBo state.DrmFd newBo with
+        match fbForBo state output newBo with
         | None ->
             printfn "[drm] Failed to create FB from locked buffer"
             GbmSurface.releaseBuffer output.GbmSurface newBo
             false
         | Some newFbId ->
-            // Use synchronous mode set instead of async page flip for reliable display
-            let ret = DrmBackendImpl.setModeSync state.DrmFd output.Crtc.Id newFbId
-                        output.Connector.Id output.Mode
-            if ret = 0 then
-                // Clean up old buffer
-                match output.CurrentBo with
-                | Some oldBo ->
-                    if output.CurrentFb <> 0u then
-                        Drm.Native.drmModeRmFB(state.DrmFd, output.CurrentFb) |> ignore
-                    GbmSurface.releaseBuffer output.GbmSurface oldBo
-                | None -> ()
-                // Set new as current
-                output.CurrentBo <- Some newBo
-                output.CurrentFb <- newFbId
-                true
+            if not output.ModeSet then
+                let ret = DrmBackendImpl.setCrtcMode state.DrmFd output.Crtc.Id newFbId
+                            output.Connector.Id output.Mode
+                if ret = 0 then
+                    printfn "[drm] Mode set on first GL frame (FB %d)" newFbId
+                    output.ModeSet <- true
+                    output.CurrentBo <- Some newBo
+                    output.CurrentFb <- newFbId
+                    true
+                else
+                    printfn "[drm] Initial mode set failed: %d" ret
+                    GbmSurface.releaseBuffer output.GbmSurface newBo
+                    false
             else
-                printfn "[drm] Mode set failed: %d" ret
-                Drm.Native.drmModeRmFB(state.DrmFd, newFbId) |> ignore
-                GbmSurface.releaseBuffer output.GbmSurface newBo
-                false
+                let ret = DrmBackendImpl.pageFlip state.DrmFd output.Crtc.Id newFbId
+                if ret = 0 then
+                    output.NextBo <- Some newBo
+                    output.NextFb <- newFbId
+                    output.WaitingForFlip <- true
+                    true
+                else
+                    // Page flip rejected (driver quirk) - blocking mode set keeps us going
+                    DrmBackendImpl.setModeSync state.DrmFd output.Crtc.Id newFbId
+                        output.Connector.Id output.Mode |> ignore
+                    match output.CurrentBo with
+                    | Some oldBo -> GbmSurface.releaseBuffer output.GbmSurface oldBo
+                    | None -> ()
+                    output.CurrentBo <- Some newBo
+                    output.CurrentFb <- newFbId
+                    true
 
-/// Handle page flip completion
-let onPageFlipComplete (drmFd: int) (output: DrmOutputState) =
-    // Release old buffer back to GBM surface
+/// Handle page flip completion: the new buffer is now scanned out, so the old
+/// one can go back into the GBM surface's swapchain. FBs stay cached per-BO.
+let handlePageFlipComplete (output: DrmOutputState) =
     match output.CurrentBo with
-    | Some oldBo ->
-        if output.CurrentFb <> 0u then
-            Drm.Native.drmModeRmFB(drmFd, output.CurrentFb) |> ignore
-        GbmSurface.releaseBuffer output.GbmSurface oldBo
+    | Some oldBo -> GbmSurface.releaseBuffer output.GbmSurface oldBo
     | None -> ()
 
     // Promote next to current
@@ -633,21 +682,27 @@ let onPageFlipComplete (drmFd: int) (output: DrmOutputState) =
 
 /// Destroy backend
 let destroy (state: DrmBackendState) =
+    // Tear down EGL before releasing the GBM surface it was created on
+    match state.Egl with
+    | Some egl -> Composit.Egl.cleanup egl
+    | None -> ()
+    state.Egl <- None
+
     for output in state.Outputs do
         // Release any locked buffers back to surface before destroying
         match output.CurrentBo with
-        | Some bo ->
-            if output.CurrentFb <> 0u then
-                Drm.Native.drmModeRmFB(state.DrmFd, output.CurrentFb) |> ignore
-            GbmSurface.releaseBuffer output.GbmSurface bo
+        | Some bo -> GbmSurface.releaseBuffer output.GbmSurface bo
         | None -> ()
         match output.NextBo with
-        | Some bo ->
-            if output.NextFb <> 0u then
-                Drm.Native.drmModeRmFB(state.DrmFd, output.NextFb) |> ignore
-            GbmSurface.releaseBuffer output.GbmSurface bo
+        | Some bo -> GbmSurface.releaseBuffer output.GbmSurface bo
         | None -> ()
+        for KeyValue(_, fb) in output.FbCache do
+            Drm.Native.drmModeRmFB(state.DrmFd, fb) |> ignore
+        output.FbCache.Clear()
+        if output.DumbFb <> 0u then
+            Drm.Native.drmModeRmFB(state.DrmFd, output.DumbFb) |> ignore
         GbmSurface.destroy output.GbmSurface
 
     GbmDevice.destroy state.GbmDevice
+    restoreVt state.TtyFd
     Drm.Native.close(state.DrmFd) |> ignore

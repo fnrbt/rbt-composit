@@ -705,6 +705,15 @@ module Native =
     [<DllImport("libdrm.so.2", EntryPoint = "drmHandleEvent")>]
     extern int drmHandleEvent(int fd, nativeint evctx)
 
+    [<DllImport("libdrm.so.2", EntryPoint = "drmIsMaster")>]
+    extern int drmIsMaster(int fd)
+
+    [<DllImport("libdrm.so.2", EntryPoint = "drmSetMaster")>]
+    extern int drmSetMaster(int fd)
+
+    [<DllImport("libdrm.so.2", EntryPoint = "drmDropMaster")>]
+    extern int drmDropMaster(int fd)
+
     [<DllImport("libdrm.so.2", EntryPoint = "drmPrimeFDToHandle")>]
     extern int drmPrimeFDToHandle(int fd, int primeFd, uint32& handle)
 

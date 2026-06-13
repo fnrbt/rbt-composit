@@ -1,0 +1,90 @@
+/// Composit.Session — the in-process desktop session layer.
+///
+/// Runs INSIDE the compositor process, on the compositor's own io_uring event
+/// loop, and wires the freedesktop services (Composit.Freedesktop, over our
+/// Composit.Dbus) into the compositor through Composit.Desktop.Ports. This is
+/// the "desktop component" that drives the compositor core: portals/session-
+/// lock/idle/notifications all have to live in-process (a separate process
+/// could only talk to the compositor as a Wayland client), so they hang off
+/// the same loop here.
+///
+/// Everything is best-effort: if a bus is unreachable the compositor keeps
+/// running standalone (the Ports defaults apply).
+module Composit.Session
+
+open Composit.EventLoop
+open Composit.Dbus.Connection
+open Composit.Freedesktop
+
+/// How the compositor wants to be notified of session events. The compositor
+/// provides these; Session translates D-Bus traffic into them.
+type SessionConfig =
+    { OnNotification: Notifications.Notification -> unit
+      OnLock: unit -> unit
+      OnUnlock: unit -> unit
+      OnPrepareForSleep: bool -> unit }
+
+// Keep connections alive for the process lifetime.
+let mutable private conns: DbusConnection list = []
+
+/// Bring up the session: notifications on the session bus, logind signals on
+/// the system bus, both serviced by `loop`.
+let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
+    // --- session bus: org.freedesktop.Notifications service ---
+    try
+        let session = DbusConnection.ConnectSession()
+        match session.RequestName(Notifications.Name) with
+        | Ok 1u -> printfn "[session] owning %s" Notifications.Name
+        | Ok code -> printfn "[session] %s: not primary owner (code %d)" Notifications.Name code
+        | Error e -> printfn "[session] RequestName failed: %s" e
+        // Server registers its Export handler; it fires once we go async.
+        Notifications.Server(session, cfg.OnNotification) |> ignore
+        // xdg-desktop-portal Screenshot backend (captures the compositor frame).
+        (match session.RequestName(Portal.BusName) with
+         | Ok _ -> ()
+         | Error e -> printfn "[session] portal name: %s" e)
+        Portal.Server(session, fun () ->
+            let path = sprintf "/tmp/composit-portal-%d.png" (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+            if Composit.Desktop.Ports.captureScreenshot path then Some path else None) |> ignore
+        printfn "[session] portal Screenshot backend ready"
+        session.Start(loop)
+        conns <- session :: conns
+        printfn "[session] notifications service ready"
+    with ex ->
+        printfn "[session] session bus unavailable: %s" ex.Message
+
+    // --- system bus: logind (lock / unlock / suspend) ---
+    try
+        let system = DbusConnection.ConnectSystem()
+        Login1.onLock system cfg.OnLock
+        Login1.onUnlock system cfg.OnUnlock
+        Login1.onPrepareForSleep system cfg.OnPrepareForSleep
+
+        // Populate the System Settings applet's state from NetworkManager/UPower
+        // (best-effort; before going async so we can use the blocking calls).
+        (try
+            let nm = NetworkManager.status system
+            Composit.Applets.SystemState.NetworkState <- NetworkManager.stateText nm.State
+            Composit.Applets.SystemState.PrimaryKind <- nm.PrimaryType
+            Composit.Applets.SystemState.Connections <-
+                nm.Active |> List.map (fun a -> ({ Name = a.Id; Kind = a.Type }: Composit.Applets.SystemState.NetConn))
+            printfn "[session] network: %s (%s), %d active" (NetworkManager.stateText nm.State) nm.PrimaryType nm.Active.Length
+         with ex -> printfn "[session] NetworkManager query failed: %s" ex.Message)
+        (try
+            let bat = UPower.battery system
+            if bat.Present then
+                Composit.Applets.SystemState.Battery <- Some(bat.Percent, UPower.stateText bat.State)
+                printfn "[session] battery: %d%% (%s)" bat.Percent (UPower.stateText bat.State)
+         with ex -> printfn "[session] UPower query failed: %s" ex.Message)
+
+        system.Start(loop)
+        conns <- system :: conns
+        // Power menu → logind.
+        Composit.Shell.Apps.DesktopPanel.onSuspend <- fun () -> Login1.suspend system
+        Composit.Shell.Apps.DesktopPanel.onReboot <- fun () -> Login1.reboot system
+        Composit.Shell.Apps.DesktopPanel.onPowerOff <- fun () -> Login1.powerOff system
+        printfn "[session] logind signals subscribed"
+    with ex ->
+        printfn "[session] logind unavailable: %s" ex.Message
+
+    printfn "[session] desktop session initialized"

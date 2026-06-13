@@ -59,3 +59,165 @@ int composit_scale_bgra_to_nv12(struct SwsContext *sws,
                                  int height, AVFrame *nv12_frame) {
     return composit_scale_bgra_to_frame(sws, bgra_data, bgra_stride, height, nv12_frame);
 }
+
+// ============================================================================
+// VAAPI H.264 encoder (Intel GPUs)
+//
+// Self-contained: owns the hwdevice/hwframes contexts, the BGRA->NV12 scaler
+// and the upload to the VA surface. The F# side only moves BGRA bytes in and
+// Annex B NALs out. hw_frames_ctx plumbing is much easier here than through
+// P/Invoke accessors.
+// ============================================================================
+
+#include <libavutil/hwcontext.h>
+
+typedef struct CompositVaapiEncoder {
+    AVBufferRef *hw_device;
+    AVBufferRef *hw_frames;
+    AVCodecContext *ctx;
+    struct SwsContext *sws;
+    AVFrame *sw_frame;   // NV12 in system memory
+    AVFrame *hw_frame;   // VAAPI surface
+    AVPacket *pkt;
+    int width, height;
+    int64_t pts;
+    int64_t bitrate;
+} CompositVaapiEncoder;
+
+void composit_vaapi_close(CompositVaapiEncoder *e) {
+    if (!e) return;
+    if (e->pkt) av_packet_free(&e->pkt);
+    if (e->sw_frame) av_frame_free(&e->sw_frame);
+    if (e->hw_frame) av_frame_free(&e->hw_frame);
+    if (e->ctx) avcodec_free_context(&e->ctx);
+    if (e->sws) sws_freeContext(e->sws);
+    if (e->hw_frames) av_buffer_unref(&e->hw_frames);
+    if (e->hw_device) av_buffer_unref(&e->hw_device);
+    av_free(e);
+}
+
+// Open an H.264 VAAPI encoder on the given DRM render node.
+// Returns NULL on any failure (no Intel GPU, no encode support, ...).
+CompositVaapiEncoder *composit_vaapi_open(const char *device,
+                                          int width, int height,
+                                          int64_t bitrate, int fps) {
+    CompositVaapiEncoder *e = av_mallocz(sizeof(*e));
+    if (!e) return NULL;
+    e->width = width;
+    e->height = height;
+    e->bitrate = bitrate;
+
+    int ret = av_hwdevice_ctx_create(&e->hw_device, AV_HWDEVICE_TYPE_VAAPI,
+                                     device, NULL, 0);
+    if (ret < 0) goto fail;
+
+    e->hw_frames = av_hwframe_ctx_alloc(e->hw_device);
+    if (!e->hw_frames) goto fail;
+    AVHWFramesContext *fc = (AVHWFramesContext *)e->hw_frames->data;
+    fc->format = AV_PIX_FMT_VAAPI;
+    fc->sw_format = AV_PIX_FMT_NV12;
+    fc->width = width;
+    fc->height = height;
+    fc->initial_pool_size = 4;
+    ret = av_hwframe_ctx_init(e->hw_frames);
+    if (ret < 0) goto fail;
+
+    const AVCodec *codec = avcodec_find_encoder_by_name("h264_vaapi");
+    if (!codec) goto fail;
+    e->ctx = avcodec_alloc_context3(codec);
+    if (!e->ctx) goto fail;
+
+    e->ctx->width = width;
+    e->ctx->height = height;
+    e->ctx->pix_fmt = AV_PIX_FMT_VAAPI;
+    e->ctx->time_base = (AVRational){1, fps};
+    e->ctx->framerate = (AVRational){fps, 1};
+    e->ctx->bit_rate = bitrate;
+    e->ctx->rc_max_rate = bitrate;
+    e->ctx->gop_size = 240;            // PLI/keyframe requests drive real IDRs
+    e->ctx->max_b_frames = 0;          // no reordering latency
+    e->ctx->hw_frames_ctx = av_buffer_ref(e->hw_frames);
+    if (!e->ctx->hw_frames_ctx) goto fail;
+
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "rc_mode", "CBR", 0);
+    av_dict_set(&opts, "async_depth", "1", 0);   // encode-as-you-go, lowest latency
+    ret = avcodec_open2(e->ctx, codec, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) goto fail;
+
+    e->sw_frame = av_frame_alloc();
+    e->hw_frame = av_frame_alloc();
+    e->pkt = av_packet_alloc();
+    if (!e->sw_frame || !e->hw_frame || !e->pkt) goto fail;
+
+    e->sw_frame->width = width;
+    e->sw_frame->height = height;
+    e->sw_frame->format = AV_PIX_FMT_NV12;
+    ret = av_frame_get_buffer(e->sw_frame, 0);
+    if (ret < 0) goto fail;
+
+    ret = av_hwframe_get_buffer(e->hw_frames, e->hw_frame, 0);
+    if (ret < 0) goto fail;
+
+    e->sws = sws_getContext(width, height, AV_PIX_FMT_BGRA,
+                            width, height, AV_PIX_FMT_NV12,
+                            SWS_BILINEAR, NULL, NULL, NULL);
+    if (!e->sws) goto fail;
+
+    return e;
+
+fail:
+    composit_vaapi_close(e);
+    return NULL;
+}
+
+// Encode one BGRA frame.
+// Returns >0 with *out_data/*out_size set when a packet is ready (valid until
+// the next call), 0 when the encoder needs more input, <0 on error.
+int composit_vaapi_encode(CompositVaapiEncoder *e,
+                          const uint8_t *bgra, int bgra_stride, int force_key,
+                          uint8_t **out_data, int *out_size, int *out_is_key) {
+    if (!e) return -1;
+
+    int ret = av_frame_make_writable(e->sw_frame);
+    if (ret < 0) return ret;
+
+    const uint8_t *src_data[1] = { bgra };
+    int src_strides[1] = { bgra_stride };
+    ret = sws_scale(e->sws, src_data, src_strides, 0, e->height,
+                    e->sw_frame->data, e->sw_frame->linesize);
+    if (ret <= 0) return -1;
+
+    // Upload NV12 to the VA surface
+    ret = av_hwframe_transfer_data(e->hw_frame, e->sw_frame, 0);
+    if (ret < 0) return ret;
+
+    e->hw_frame->pts = e->pts++;
+    e->hw_frame->pict_type = force_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+
+    ret = avcodec_send_frame(e->ctx, e->hw_frame);
+    if (ret < 0 && ret != AVERROR(EAGAIN)) return ret;
+
+    ret = avcodec_receive_packet(e->ctx, e->pkt);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return 0;
+    if (ret < 0) return ret;
+
+    *out_data = e->pkt->data;
+    *out_size = e->pkt->size;
+    *out_is_key = (e->pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+    // Note: pkt stays referenced until the next encode call copies it out first
+    return 1;
+}
+
+// Release the packet returned by the previous composit_vaapi_encode call.
+void composit_vaapi_release_packet(CompositVaapiEncoder *e) {
+    if (e && e->pkt) av_packet_unref(e->pkt);
+}
+
+int64_t composit_vaapi_get_bitrate(CompositVaapiEncoder *e) {
+    return e ? e->bitrate : 0;
+}
+
+int composit_vaapi_width(CompositVaapiEncoder *e) { return e ? e->width : 0; }
+int composit_vaapi_height(CompositVaapiEncoder *e) { return e ? e->height : 0; }

@@ -622,6 +622,23 @@ type WsServer(port: int, webContent: string) =
                         try client.Stream.Write(frame, 0, frame.Length)
                         with _ -> client.Active <- false)
 
+    /// Send clipboard text to web clients (desktop→browser).
+    /// Wire format: [0x09, len:u32le, utf8 text].
+    member _.SendClipboard(text: string) =
+        if not running then ()
+        else
+            let tb = System.Text.Encoding.UTF8.GetBytes text
+            let msg = Array.zeroCreate<byte> (5 + tb.Length)
+            msg.[0] <- 0x09uy
+            BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(1, 4), uint32 tb.Length)
+            if tb.Length > 0 then Buffer.BlockCopy(tb, 0, msg, 5, tb.Length)
+            let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
+            for client in clients do
+                if client.Active then
+                    lock client.Lock (fun () ->
+                        try client.Stream.Write(frame, 0, frame.Length)
+                        with _ -> client.Active <- false)
+
     /// Poll for input messages from WebSocket clients
     member _.PollInput() : InputMessage list =
         let mutable messages = []
