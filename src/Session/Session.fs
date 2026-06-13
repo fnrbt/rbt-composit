@@ -47,6 +47,17 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
             let path = sprintf "/tmp/composit-portal-%d.png" (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
             if Composit.Desktop.Ports.captureScreenshot path then Some path else None) |> ignore
         printfn "[session] portal Screenshot backend ready"
+        // org.freedesktop.impl.portal.Settings — apps follow our dark/light + accent.
+        let colorScheme () : uint32 = uint32 (Composit.Shell.Theme.currentColorScheme ())
+        let accent () = Composit.Shell.Theme.currentAccent ()
+        let settingsSrv = Portal.SettingsServer(session, colorScheme, accent)
+        // Chain onto the existing onChanged (theme persistence) so apps get notified.
+        let prevOnChanged = Composit.Shell.Theme.onChanged
+        Composit.Shell.Theme.onChanged <- fun t ->
+            prevOnChanged t
+            settingsSrv.EmitColorScheme ()
+            settingsSrv.EmitAccent ()
+        printfn "[session] portal Settings backend ready (color-scheme=%d)" (colorScheme ())
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"

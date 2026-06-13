@@ -392,6 +392,18 @@ let applyToWidgets (theme: Theme) =
     Composit.Ui.Theme.applyTheme (toWidgetPalette theme)
 
 let currentUiTheme () = runtime.UiTheme
+
+/// xdg-desktop-portal appearance color-scheme: 1 = prefer-dark, 2 = prefer-light,
+/// derived from the panel background luminance.
+let currentColorScheme () : int =
+    let bg = runtime.UiTheme.PanelBg
+    let lum = 0.299 * float bg.R + 0.587 * float bg.G + 0.114 * float bg.B
+    if lum < 128.0 then 1 else 2
+
+/// Accent colour as (r,g,b) in 0..1, for the appearance accent-color setting.
+let currentAccent () : float * float * float =
+    let c = runtime.UiTheme.PrimaryColor
+    (float c.R / 255.0, float c.G / 255.0, float c.B / 255.0)
 let defaultDecorationTheme () = runtime.DefaultDecorationTheme
 let currentMotifMetal () = runtime.MotifMetal
 let setMotifMetal v = runtime.MotifMetal <- v
