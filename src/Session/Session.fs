@@ -30,6 +30,10 @@ let mutable private conns: DbusConnection list = []
 /// Bring up the session: notifications on the session bus, logind signals on
 /// the system bus, both serviced by `loop`.
 let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
+    // Identify the desktop so apps' OnlyShowIn/NotShowIn + portal routing resolve.
+    if System.String.IsNullOrEmpty(System.Environment.GetEnvironmentVariable "XDG_CURRENT_DESKTOP") then
+        System.Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", "composit")
+
     // --- session bus: org.freedesktop.Notifications service ---
     try
         let session = DbusConnection.ConnectSession()
@@ -107,5 +111,13 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         printfn "[session] logind signals subscribed"
     with ex ->
         printfn "[session] logind unavailable: %s" ex.Message
+
+    // XDG autostart: launch session-start apps (tray apps, agents, etc.) now that
+    // the Wayland socket + services are up. Gated so headless tests stay clean.
+    if System.Environment.GetEnvironmentVariable "COMPOSIT_NO_AUTOSTART" <> "1" then
+        try
+            let n = Autostart.run ()
+            printfn "[session] autostart: launched %d entries" n
+        with ex -> printfn "[session] autostart failed: %s" ex.Message
 
     printfn "[session] desktop session initialized"

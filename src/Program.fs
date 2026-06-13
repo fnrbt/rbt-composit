@@ -5598,6 +5598,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         printfn "[init] Creating Wayland display..."
         use wlDisplay = new WlDisplay(loop)
         let socketName = wlDisplay.AddSocketAuto()
+        // Export early so anything the session spawns (autostart, portal handlers)
+        // inherits it. Re-set later too, harmlessly.
+        Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
         printfn "[init] Listening on WAYLAND_DISPLAY=%s" socketName
 
         // Try to create DRM backend
