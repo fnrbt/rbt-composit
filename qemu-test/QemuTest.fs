@@ -763,8 +763,8 @@ let startQemu (kernelPath: string) (initramfsPath: string) (enableVirgl: bool) =
     let gpuDevice = "virtio-gpu-pci"
 
     let qemuArgs = String.concat " " [|
-        "-machine pc,accel=tcg"
-        "-cpu qemu64"
+        "-machine pc,accel=kvm:tcg"   // KVM when available (50x faster), TCG fallback
+        "-cpu max"
         "-m 4G"
         "-smp 2"
         $"-kernel {kernelPath}"
@@ -1086,6 +1086,207 @@ let runTest (compositorPublishPath: string option) (useEgl: bool) =
     printfn ""
     printfn "Screenshots saved to: %s" screenshotDir
     printfn "Listing screenshots:"
+    runCommand "ls" ("-la " + screenshotDir) |> fun (_, out, _) -> printfn "%s" out
+
+    qmp.Quit()
+    Thread.Sleep(500)
+    if not qemuProc.HasExited then
+        qemuProc.Kill()
+
+// ============================================================================
+// DRM mode test: boot the VM and run the compositor on the virtio-gpu KMS
+// device (no --headless). The guest signals over serial; the host takes QMP
+// screendumps of the actual scanout, which is the ground truth for whether
+// the GBM/EGL/page-flip pipeline put pixels on screen.
+// ============================================================================
+
+let createDrmInitScript (rootfs: string) =
+    let initScript = """#!/bin/sh
+signal() {
+    echo "SCREENSHOT:$1"
+}
+
+echo "=== Composit DRM Mode Test ==="
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mkdir -p /dev/pts /dev/shm /run /tmp
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+ip link set lo up
+export HOME=/root
+export XDG_RUNTIME_DIR=/run/user/0
+mkdir -p $XDG_RUNTIME_DIR
+chmod 700 $XDG_RUNTIME_DIR
+
+depmod -a 2>/dev/null || true
+for mod in evdev virtio_input drm drm_kms_helper ttm drm_shmem_helper virtio_dma_buf virtio-gpu netfs fscache 9pnet 9pnet_virtio 9p; do
+    modprobe $mod 2>&1 || true
+done
+sleep 2
+echo "=== DRM devices ==="
+ls -la /dev/dri/ 2>/dev/null || echo "No /dev/dri"
+
+# Host share for getting guest-side screenshots out
+mkdir -p /mnt/host
+mount -t 9p -o trans=virtio hostshare /mnt/host 2>&1 || echo "9p mount failed"
+signal "modules_loaded"
+
+mkdir -p /run/udev
+udevd --daemon 2>&1 || echo "udevd failed"
+udevadm trigger --action=add 2>&1 || true
+udevadm settle --timeout=10 2>&1 || true
+
+cd /usr/lib
+for lib in libEGL libGLESv2 libgbm; do
+    if [ -f ${lib}.so.1.0.0 ] && [ ! -e ${lib}.so.1 ]; then
+        ln -sf ${lib}.so.1.0.0 ${lib}.so.1
+    fi
+done
+cd /
+
+# Note: no MESA_LOADER_DRIVER_OVERRIDE. Without virgl the virtio-gpu has no 3D
+# queue, so mesa's GBM falls back to kms_swrast (software GLES rendering into
+# real scanout buffers) - same GBM/EGL/page-flip code path as on real hardware.
+export LIBSEAT_BACKEND=noop
+export LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH
+
+if [ -x /opt/composit/Composit ]; then
+    echo "=== Starting compositor in DRM mode ==="
+    cd /opt/composit
+    ./Composit --no-panel --test-control-port 9090 > /tmp/composit.log 2>&1 &
+    PID=$!
+
+    # .NET startup under TCG is slow - poll up to 4 minutes for the main loop banner
+    WAIT=0
+    while [ $WAIT -lt 120 ]; do
+        if ! kill -0 $PID 2>/dev/null; then break; fi
+        if grep -Fq "[compositor] Running!" /tmp/composit.log 2>/dev/null; then break; fi
+        sleep 2
+        WAIT=$((WAIT+1))
+    done
+    sleep 5
+    echo "--- compositor log ---"
+    cat /tmp/composit.log
+    echo "--- end compositor log ---"
+
+    if kill -0 $PID 2>/dev/null; then
+        if grep -q "GLES-direct scanout" /tmp/composit.log; then
+            echo "DRM-TEST: GLES-direct scanout path is ACTIVE"
+            signal "drm_gl_active"
+        elif grep -q "CPU dumb buffer" /tmp/composit.log; then
+            echo "DRM-TEST: fell back to CPU dumb buffer path"
+            signal "drm_cpu_fallback"
+        else
+            echo "DRM-TEST: DRM mode not reached (headless fallback?)"
+            signal "drm_not_active"
+        fi
+
+        # Give the first frames time to render (software GL can be slow in the VM)
+        sleep 20
+        signal "drm_frame_a"
+        sleep 10
+        signal "drm_frame_b"
+
+        # Guest-side screenshots to bisect: PNG = software re-render of the scene,
+        # PPM = GL readback from the compositing FBO. Both land on the host share.
+        send_cmd() {
+            (echo "$1"; sleep 3) | nc -w 8 127.0.0.1 9090 2>&1
+        }
+        echo "DRM-TEST: software-render screenshot: $(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/drm_scene_sw.png"}}')"
+        echo "DRM-TEST: GL-readback screenshot: $(send_cmd '{"cmd":"screenshot","args":{"path":"/tmp/drm_scene_gl.ppm"}}')"
+        for f in /tmp/drm_scene_sw.png /tmp/drm_scene_gl.ppm; do
+            [ -f "$f" ] && cp "$f" /mnt/host/ 2>/dev/null && echo "DRM-TEST: copied $f to host"
+        done
+        sync
+
+        echo "--- compositor log (final) ---"
+        cat /tmp/composit.log
+        echo "--- end final log ---"
+
+        kill $PID 2>/dev/null
+        sleep 1
+        signal "compositor_done"
+    else
+        echo "DRM-TEST: compositor exited prematurely"
+        signal "compositor_failed"
+    fi
+else
+    echo "Composit not found at /opt/composit/Composit"
+    signal "no_binary"
+fi
+
+exec /bin/sh
+"""
+    File.WriteAllText(Path.Combine(rootfs, "init"), initScript)
+    runCommand "chmod" ("+x " + Path.Combine(rootfs, "init")) |> ignore
+
+/// Boot the VM and verify DRM-mode scanout via QMP screendumps.
+let runDrmTest (compositorPublishPath: string option) =
+    testComplete <- false
+    testCompleteEvent.Reset()
+    testControlReadyEvent.Reset()
+
+    Directory.CreateDirectory(workDir) |> ignore
+    Directory.CreateDirectory(screenshotDir) |> ignore
+
+    let kernelPath =
+        let kernels = Directory.GetFiles("/boot", "vmlinuz*")
+        if kernels.Length > 0 then kernels.[0]
+        else failwith "No kernel found in /boot"
+    printfn "Using kernel: %s" kernelPath
+    let kernelVersion =
+        let filename = Path.GetFileName(kernelPath)
+        if filename.StartsWith("vmlinuz-") then filename.Substring(8) else filename
+
+    let rootfs = setupAlpineRootfs()
+    installPackages rootfs
+    copyKernelModules rootfs kernelVersion
+    match compositorPublishPath with
+    | Some path -> copyCompositor rootfs path
+    | None -> failwith "DRM test needs a compositor publish path"
+
+    createDrmInitScript rootfs
+    let initramfs = createInitramfs rootfs
+
+    let mutable qmpRef: QmpConnection option = None
+    let mutable screenshotNum = 0
+    setScreenshotCallback (fun name ->
+        match qmpRef with
+        | Some qmp ->
+            screenshotNum <- screenshotNum + 1
+            let filename = $"drm_{screenshotNum:D2}_{name}"
+            Thread.Sleep(1000)
+            takeScreenshot qmp filename
+        | None ->
+            printfn "[SIGNAL] Screenshot requested but QMP not ready: %s" name)
+
+    printfn "Starting QEMU (DRM mode test)..."
+    use qemuProc = startQemu kernelPath initramfs false
+
+    printfn "Waiting for QMP socket..."
+    if not (waitForSocket qmpSocket (TimeSpan.FromSeconds(10.0))) then
+        failwith "QMP socket not created"
+    Thread.Sleep(1000)
+
+    use qmp = new QmpConnection(qmpSocket)
+    qmp.Connect()
+    qmpRef <- Some qmp
+    printfn "Connected to QMP, waiting for guest signals..."
+
+    let timeoutMs = 10 * 60 * 1000
+    let completed = testCompleteEvent.Wait(timeoutMs)
+    if completed then
+        printfn "DRM test completed"
+        Thread.Sleep(1500)
+    else
+        printfn "DRM test timed out after %d seconds" (timeoutMs / 1000)
+
+    printfn ""
+    printfn "Screenshots saved to: %s" screenshotDir
     runCommand "ls" ("-la " + screenshotDir) |> fun (_, out, _) -> printfn "%s" out
 
     qmp.Quit()

@@ -1,49 +1,24 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- Composit (entry exe / "Session"): the desktop session layer. References
+       Composit.Core plus our D-Bus + freedesktop libs, owns [<EntryPoint>], and
+       injects the session hook into Core.run. This is the only place D-Bus is
+       referenced. Keeps the native build targets + runtime content so they land
+       in the runnable output. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>Composit</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="src/Output.fs" />
-    <Compile Include="src/Drm.fs" />
-    <Compile Include="src/Gbm.fs" />
-    <Compile Include="src/Egl.fs" />
-    <Compile Include="src/DrmBackend.fs" />
-    <Compile Include="src/Libinput.fs" />
-    <Compile Include="src/Seat.fs" />
-    <Compile Include="src/Shell/Theme.fs" />
-    <Compile Include="src/Compositor.fs" />
-    <Compile Include="src/Desktop/DataExchange.fs" />
-    <Compile Include="src/Desktop/Activation.fs" />
-    <Compile Include="src/Desktop/ForeignToplevel.fs" />
-    <Compile Include="src/Desktop/InputMethod.fs" />
-    <Compile Include="src/Desktop/IdleNotify.fs" />
-    <Compile Include="src/Desktop/SessionLock.fs" />
-    <Compile Include="src/Desktop/OutputManagement.fs" />
-    <Compile Include="src/WindowDecorations.fs" />
-    <Compile Include="src/Shell/Apps.fs" />
-    <Compile Include="src/Shell/Render.fs" />
-    <Compile Include="src/Backend.fs" />
-    <Compile Include="src/TestControl.fs" />
-    <Compile Include="src/CudaInterop.fs" />
-    <Compile Include="src/Encoder.fs" />
-    <Compile Include="src/NvencEncoder.fs" />
-    <Compile Include="src/Streaming.fs" />
-    <Compile Include="src/WebSocketServer.fs" />
-    <Compile Include="src/WebRtc.fs" />
-    <Compile Include="qemu-test/Qmp.fs" />
-    <Compile Include="qemu-test/QemuTest.fs" />
-    <Compile Include="src/Program.fs" />
+    <Compile Include="src/Session/Session.fs" />
+    <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="Composit.Core.fsproj" />
     <ProjectReference Include="../event_loop/EventLoop.fsproj" />
-    <ProjectReference Include="../wayland/Wayland.fsproj" />
-    <ProjectReference Include="../renderer/Renderer.fsproj" />
-    <ProjectReference Include="../widgets/Widgets.fsproj" />
-    <!-- WebRTC peer/transport/congestion stack (peer layer only, not the SFU). -->
-    <ProjectReference Include="../sfu/src/Sfu.Hosting/Sfu.Hosting.fsproj" />
+    <ProjectReference Include="../dbus/Dbus.fsproj" />
+    <ProjectReference Include="../freedesktop/Freedesktop.fsproj" />
   </ItemGroup>
   <!-- Build CUDA BGRA→NV12 kernel (optional - GPU encoding won't work without it) -->
   <Target Name="BuildCudaKernel" BeforeTargets="Build">
@@ -53,7 +28,7 @@
   </Target>
   <!-- Build FFmpeg helper library (optional - streaming won't work without it) -->
   <Target Name="BuildFFmpegHelper" BeforeTargets="Build">
-    <Exec Command="cc -shared -o $(OutputPath)libcomposit_ffmpeg.so -fPIC src/ffmpeg_helpers.c -lavcodec -lavutil -lswscale 2&gt;&amp;1 || echo '[build] FFmpeg helper not built (install libavcodec-dev libswscale-dev)'"
+    <Exec Command="cc -shared -o $(OutputPath)libcomposit_ffmpeg.so -fPIC src/ffmpeg_helpers.c `pkg-config --cflags libavcodec libswscale 2&gt;/dev/null` -lavcodec -lavutil -lswscale 2&gt;&amp;1 || echo '[build] FFmpeg helper not built (install libavcodec-dev libswscale-dev)'"
           WorkingDirectory="$(MSBuildProjectDirectory)"
           IgnoreExitCode="true" />
   </Target>

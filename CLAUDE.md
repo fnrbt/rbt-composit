@@ -1,5 +1,31 @@
 # Composit - F# Wayland Compositor
 
+## Running locally on the laptop panel (DRM seat)
+
+```bash
+dotnet build -c Release
+sudo systemctl stop gdm
+sudo chvt 3   # IMPORTANT: after gdm stops the active VT is gdm's empty tty1; logind only
+              # grants /dev/dri ACLs to the session on the *active* VT — switch to the
+              # VT your login session is on (check `loginctl list-sessions`)
+sudo setfacl -m u:$USER:rw /dev/input/event*   # compositor opens evdev directly
+systemctl --user reset-failed composit-local 2>/dev/null
+systemd-run --user --unit composit-local \
+  -p StandardOutput=file:/tmp/composit-local.log -p StandardError=file:/tmp/composit-local.log \
+  --working-directory=$HOME/Dev/composit \
+  $HOME/Dev/composit/scripts/run-local.sh --theme wm2 --test-control-port 9100
+systemd-run --user --unit composit-foot -E WAYLAND_DISPLAY=wayland-0 -E XDG_RUNTIME_DIR=/run/user/1000 foot
+```
+
+- `scripts/run-local.sh` mutes the VT (KD_GRAPHICS + keyboard K_OFF via sudo) so keystrokes
+  don't leak into the shell/Claude session underneath, and restores it on exit (even on crash).
+- **Exit with Ctrl+Alt+F1..F12** (handled in `dispatchKey`, local DRM only) or the wm2 root
+  menu's Exit — the compositor drops DRM master and the console comes back.
+- Drive it remotely via the test-control port (line-JSON over TCP):
+  `printf '{"cmd":"screenshot","args":{"path":"/tmp/s.png"}}\n' | ncat -w3 127.0.0.1 9100`
+  (`mousedown`/`mouseup`/`keypress` go through the real input path; `click` only reaches
+  Wayland clients, not builtin windows).
+
 ## AI Server Deployment
 
 The AI server (`ssh ai`, user `will`) has different FFmpeg library versions than the build machine, so `libcomposit_ffmpeg.so` must be compiled on the target.
@@ -61,7 +87,9 @@ convert /tmp/composit-screenshot.png -resize 1280x720 -quality 85 /tmp/composit-
 
 ## Architecture
 
-- **Encoder**: H.264 via h264_nvenc (NVENC hardware) or libx264 (software fallback), High profile, Annex B format
+- **Encoder**: H.264, tried in order: NVENC GL-direct (zero-copy from the compositing FBO) → NVENC/CUDA → h264_vaapi (Intel iGPU, via `composit_vaapi_*` helpers in `src/ffmpeg_helpers.c`) → libx264/FFmpeg CPU fallback. `COMPOSIT_ENCODER=nvenc|vaapi|cpu` forces one for testing. All output Annex B.
+- **Display backends**: DRM/KMS with GLES-direct scanout (GBM surface + EGL context shared with the compositing GL backend; first frame mode-sets, then async page flips with completion events on the event loop), falling back to CPU dumb-buffer mode-setting if EGL fails, falling back to headless if no DRM master/connector. `--headless` forces headless.
+- **DRM testing**: `Composit --qemu-drm-test` boots an Alpine VM (virtio-gpu, kms_swrast GLES) and verifies real scanout via QMP screendumps in `qemu-work/screenshots/`. Needs `dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl -p:ErrorOnDuplicatePublishOutputFiles=false` first.
 - **Streaming**: WebSocket server on port 9001, binary frames with 6-byte header (type, keyframe flag, timestamp) + NAL data
 - **Web client**: Converts Annex B → AVCC format in JS, uses WebCodecs `avc1` decoder with AVCDecoderConfigurationRecord built from SPS/PPS
 - **Wayland socket**: `/run/user/1002/wayland-0`, shared with containers via volume mount

@@ -43,7 +43,7 @@ let AVERROR_EOF = -(int 'E' ||| (int 'O' <<< 8) ||| (int 'F' <<< 16) ||| (32 <<<
 // Native Library Resolver
 // ============================================================================
 
-module private LibResolver =
+module LibResolver =
     let private tryLoadVersioned (baseName: string) (versions: int list) =
         let mutable handle = 0n
         if NativeLibrary.TryLoad(baseName + ".so", &handle) then handle
@@ -57,24 +57,34 @@ module private LibResolver =
 
     let mutable private initialized = false
 
+    /// Resolver for all FFmpeg-related natives. Shared by Encoder and VaapiEncoder;
+    /// only one DllImportResolver may be registered per assembly, so whichever
+    /// module initializes first wins and the second registration is a no-op.
+    let resolve (name: string) : nativeint =
+        match name with
+        | "libavcodec" -> tryLoadVersioned "libavcodec" [62; 61; 60; 59; 58]
+        | "libavutil" -> tryLoadVersioned "libavutil" [60; 59; 58; 57; 56]
+        | "libswscale" -> tryLoadVersioned "libswscale" [9; 8; 7; 6; 5]
+        | "libcomposit_ffmpeg" ->
+            let mutable h = 0n
+            // Next to the binary first, then CWD, then standard paths
+            if NativeLibrary.TryLoad(System.IO.Path.Combine(System.AppContext.BaseDirectory, "libcomposit_ffmpeg.so"), &h) then h
+            elif NativeLibrary.TryLoad("./libcomposit_ffmpeg.so", &h) then h
+            elif NativeLibrary.TryLoad("libcomposit_ffmpeg.so", &h) then h
+            elif NativeLibrary.TryLoad("libcomposit_ffmpeg", &h) then h
+            else 0n
+        | _ -> 0n
+
     let init () =
         if not initialized then
             initialized <- true
-            NativeLibrary.SetDllImportResolver(
-                System.Reflection.Assembly.GetExecutingAssembly(),
-                DllImportResolver(fun name _assembly _path ->
-                    match name with
-                    | "libavcodec" -> tryLoadVersioned "libavcodec" [61; 60; 59; 58]
-                    | "libavutil" -> tryLoadVersioned "libavutil" [59; 58; 57; 56]
-                    | "libswscale" -> tryLoadVersioned "libswscale" [8; 7; 6; 5]
-                    | "libcomposit_ffmpeg" ->
-                        let mutable h = 0n
-                        // Try current directory, then standard paths
-                        if NativeLibrary.TryLoad("./libcomposit_ffmpeg.so", &h) then h
-                        elif NativeLibrary.TryLoad("libcomposit_ffmpeg.so", &h) then h
-                        elif NativeLibrary.TryLoad("libcomposit_ffmpeg", &h) then h
-                        else 0n
-                    | _ -> 0n))
+            try
+                NativeLibrary.SetDllImportResolver(
+                    System.Reflection.Assembly.GetExecutingAssembly(),
+                    DllImportResolver(fun name _assembly _path -> resolve name))
+            with :? InvalidOperationException ->
+                // Another module (VaapiEncoder) registered the same resolver already
+                ()
 
 // ============================================================================
 // FFmpeg P/Invoke Bindings

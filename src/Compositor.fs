@@ -144,6 +144,11 @@ type WlBuffer = {
     PoolOffset: int
     /// Cached Framebuffer wrapping the buffer data (avoids creating new MemoryManager per frame)
     mutable CachedFramebuffer: Renderer.Types.Framebuffer option
+    /// Persistent GL_TEXTURE_2D for SHM buffers on the GPU compositing path: uploaded
+    /// once per commit and reused across frames (0 = not yet uploaded).
+    mutable GlTex2D: uint32
+    /// True when the SHM content changed (set on commit) and GlTex2D needs re-upload.
+    mutable GlTexDirty: bool
 }
 
 type WlShmPool = {
@@ -156,6 +161,13 @@ type WlShmPool = {
     Manager: UnmanagedMemoryManager<byte>
     /// Raw pointer for legacy code
     RawData: nativeint
+    /// wl_shm_pool.destroy was called. Per spec the mmap survives until all buffers
+    /// created from the pool are also destroyed (clients commonly destroy the pool
+    /// right after creating buffers, e.g. Xwayland) — so we keep it until LiveBuffers=0.
+    mutable Destroyed: bool
+    /// Number of live wl_buffers created from this pool (mmap freed when this hits 0
+    /// after Destroyed).
+    mutable LiveBuffers: int
 }
 
 type WlCallback = {
@@ -743,6 +755,9 @@ type WlObject =
     | LinuxDmabuf
     | LinuxBufferParams of DmaBufParams
     | DmaBufBufferObj of DmaBufBuffer
+    | DmabufFeedbackObj  // zwp_linux_dmabuf_feedback_v1 (v4): write-only, client may destroy
+    | XwaylandShell      // xwayland_shell_v1 global (Xwayland surface association)
+    | XwaylandSurfaceObj of WlSurface  // xwayland_surface_v1 role; carries its wl_surface
     // Idle Inhibit
     | IdleInhibitManager
     | IdleInhibitorObj of WlIdleInhibitor
@@ -955,6 +970,14 @@ type CompositorState = {
     mutable PendingGrab: GrabRequest
     /// GPU context for dmabuf import (None in headless mode)
     mutable GpuContext: GpuContext option
+    /// DRM render-node dev_t for the GPU we import dmabufs on, advertised as the
+    /// zwp_linux_dmabuf_v1 v4 feedback `main_device`. Some => advertise v4 feedback.
+    mutable DmabufMainDevice: uint64 option
+    /// xwayland_shell_v1 association: 64-bit serial (from xwayland_surface_v1.set_serial)
+    /// → the wl_surface. The X11 WM matches this against each window's WL_SURFACE_SERIAL.
+    XwaylandSurfaceSerials: System.Collections.Generic.Dictionary<uint64, WlSurface>
+    /// Fired when a set_serial arrives, so the X11 WM half can complete a pending match.
+    mutable OnXwaylandSerial: uint64 -> unit
     /// Next buffer ID for dmabuf-created buffers
     mutable NextBufferId: uint32
     // Text Input
@@ -1029,6 +1052,9 @@ module CompositorState =
         PendingGrab = NoGrabRequest
         // GPU
         GpuContext = None
+        DmabufMainDevice = None
+        XwaylandSurfaceSerials = System.Collections.Generic.Dictionary<uint64, WlSurface>()
+        OnXwaylandSerial = ignore
         NextBufferId = 0x10000u  // Start high to avoid conflicts with client object IDs
         // Text Input
         TextInputs = []
@@ -1077,8 +1103,16 @@ module private Native =
 // =============================================================================
 
 module BufferCleanup =
+    /// Persistent SHM GL textures whose buffers were destroyed. glDeleteTextures needs
+    /// the GL context current (releaseBuffer runs on the protocol path, where it isn't),
+    /// so the render pre-pass drains and deletes these. Single-threaded; no lock needed.
+    let deadGlTextures = System.Collections.Generic.List<uint32>()
+
     /// Release a WlBuffer and clean up its resources
     let releaseBuffer (buffer: WlBuffer) =
+        if buffer.GlTex2D <> 0u then
+            deadGlTextures.Add buffer.GlTex2D
+            buffer.GlTex2D <- 0u
         match buffer.Data with
         | Some (ShmData _) ->
             // SHM memory is owned by the pool, not the buffer
@@ -1106,6 +1140,27 @@ module BufferCleanup =
 let createKeymapFd () : int * uint32 =
     let bytes = System.Text.Encoding.UTF8.GetBytes(Seat.defaultKeymap + "\x00")
     let fd = Native.memfd_create "xkb-keymap" 0u
+    if fd >= 0 then
+        Native.ftruncate(fd, int64 bytes.Length) |> ignore
+        use pin = fixed bytes
+        Native.write(fd, FSharp.NativeInterop.NativePtr.toNativeInt pin, unativeint bytes.Length) |> ignore
+        Native.lseek(fd, 0L, 0) |> ignore
+    fd, uint32 bytes.Length
+
+/// Format/modifier indices we advertise (ARGB8888, XRGB8888, both LINEAR).
+/// Index in this array == the index sent in dmabuf-feedback tranche_formats.
+let dmabufFeedbackFormats = [| (0x34325241u, 0UL); (0x34325258u, 0UL) |]
+
+/// Create a memfd holding the dmabuf-feedback format table: one 16-byte entry per
+/// (format u32, pad u32, modifier u64). Returns (fd, byteLength); fd via SCM_RIGHTS.
+let createDmabufFormatTableFd () : int * uint32 =
+    let entries = dmabufFeedbackFormats
+    let bytes = Array.zeroCreate<byte> (entries.Length * 16)
+    for i in 0 .. entries.Length - 1 do
+        let (fmt, modi) = entries.[i]
+        System.BitConverter.GetBytes(fmt).CopyTo(bytes, i * 16)        // format @ +0
+        System.BitConverter.GetBytes(modi).CopyTo(bytes, i * 16 + 8)   // modifier @ +8 (pad @ +4)
+    let fd = Native.memfd_create "dmabuf-formats" 0u
     if fd >= 0 then
         Native.ftruncate(fd, int64 bytes.Length) |> ignore
         use pin = fixed bytes
@@ -1279,6 +1334,46 @@ module Events =
     let linuxBufferParamsCreated (buf: byte[]) offset paramsId bufferId =
         let off = writeHeader buf offset paramsId 12 0
         writeUint32 buf off bufferId
+
+    // ---- zwp_linux_dmabuf_feedback_v1 events (v4) ----
+    /// format_table(fd, size) — opcode 1. fd goes via SCM_RIGHTS (FdsToSend).
+    let dmabufFeedbackFormatTable (buf: byte[]) offset feedbackId (size: uint32) =
+        let off = writeHeader buf offset feedbackId 12 1
+        writeUint32 buf off size
+    /// main_device(array<dev_t>) — opcode 2 (8-byte array).
+    let dmabufFeedbackMainDevice (buf: byte[]) offset feedbackId (dev: uint64) =
+        let off = writeHeader buf offset feedbackId 20 2
+        let off = writeUint32 buf off 8u
+        let off = writeUint32 buf off (uint32 (dev &&& 0xFFFFFFFFUL))
+        writeUint32 buf off (uint32 (dev >>> 32))
+    /// tranche_target_device(array<dev_t>) — opcode 4 (8-byte array).
+    let dmabufFeedbackTrancheTargetDevice (buf: byte[]) offset feedbackId (dev: uint64) =
+        let off = writeHeader buf offset feedbackId 20 4
+        let off = writeUint32 buf off 8u
+        let off = writeUint32 buf off (uint32 (dev &&& 0xFFFFFFFFUL))
+        writeUint32 buf off (uint32 (dev >>> 32))
+    /// tranche_formats(array<u16 indices into format_table>) — opcode 5.
+    let dmabufFeedbackTrancheFormats (buf: byte[]) offset feedbackId (indices: uint16[]) =
+        let dataLen = indices.Length * 2
+        let paddedLen = (dataLen + 3) &&& ~~~3
+        let off = writeHeader buf offset feedbackId (8 + 4 + paddedLen) 5
+        let off = writeUint32 buf off (uint32 dataLen)
+        let mutable o = off
+        for ix in indices do
+            buf.[o] <- byte (ix &&& 0xffus)
+            buf.[o + 1] <- byte (ix >>> 8)
+            o <- o + 2
+        off + paddedLen
+    /// tranche_flags(uint) — opcode 6 (bit 0 = scanout).
+    let dmabufFeedbackTrancheFlags (buf: byte[]) offset feedbackId (flags: uint32) =
+        let off = writeHeader buf offset feedbackId 12 6
+        writeUint32 buf off flags
+    /// tranche_done — opcode 3 (no args).
+    let dmabufFeedbackTrancheDone (buf: byte[]) offset feedbackId =
+        writeHeader buf offset feedbackId 8 3
+    /// done — opcode 0 (no args).
+    let dmabufFeedbackDone (buf: byte[]) offset feedbackId =
+        writeHeader buf offset feedbackId 8 0
 
     /// zwp_linux_buffer_params_v1.failed (opcode 1)
     let linuxBufferParamsFailed (buf: byte[]) offset paramsId =
@@ -1672,6 +1767,39 @@ module Handlers =
     /// Monotonic counter for XdgToplevel.Uid (process-unique window identity).
     let mutable private nextToplevelUid = 0
 
+    /// Synthesize a toplevel for an XWayland (X11) window around its already-resolved
+    /// wl_surface, so it flows through the normal scene/render/input path. X11 apps
+    /// don't draw Wayland CSD, so these get server-side decorations. The compositor
+    /// (Program.fs) calls this from the XwaylandWm onAssociated callback.
+    let createX11Toplevel (state: CompositorState) (surface: WlSurface) (x: int) (y: int) (w: int) (h: int) (title: string) : XdgToplevel =
+        nextToplevelUid <- nextToplevelUid + 1
+        let xdgSurface =
+            { XdgSurface.Id = 0u
+              Surface = surface
+              Configured = true
+              ConfigureSerial = 0u
+              GeometryX = 0; GeometryY = 0
+              GeometryWidth = (if w > 0 then w else 640)
+              GeometryHeight = (if h > 0 then h else 480) }
+        let toplevel =
+            { XdgToplevel.Id = 0u
+              Uid = nextToplevelUid
+              XdgSurface = xdgSurface
+              Title = title
+              AppId = "xwayland"
+              X = x; Y = y
+              Width = (if w > 0 then w else 640)
+              Height = (if h > 0 then h else 480)
+              States = Set.empty
+              SavedX = 0; SavedY = 0; SavedWidth = 0; SavedHeight = 0
+              MinWidth = 0; MinHeight = 0; MaxWidth = 0; MaxHeight = 0
+              UseClientDecorations = false  // X11 windows get server-side decorations
+              DecorationTheme = None }
+        surface.Role <- Some "xwayland_toplevel"
+        surface.Mapped <- true
+        state.Toplevels <- toplevel :: state.Toplevels
+        toplevel
+
     /// wl_display.sync (opcode 0)
     let displaySync (client: Client) (state: CompositorState) objectId payload off =
         let callbackId, _ = readUint32 payload off
@@ -1705,7 +1833,10 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 6u "wl_data_device_manager" 3u
         off <- Events.registryGlobal client.SendBuffer off registryId 7u "wl_subcompositor" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 8u "zxdg_decoration_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 9u "zwp_linux_dmabuf_v1" 3u
+        // Advertise dmabuf v4 (feedback) only when we have a GPU render node to name
+        // as main_device; otherwise v3 (static format list), which clients can still
+        // use for dmabuf — or fall back to SHM when GpuContext is absent.
+        off <- Events.registryGlobal client.SendBuffer off registryId 9u "zwp_linux_dmabuf_v1" (if state.DmabufMainDevice.IsSome then 4u else 3u)
         // New protocol globals
         off <- Events.registryGlobal client.SendBuffer off registryId 10u "zwp_idle_inhibit_manager_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 11u "wp_viewporter" 1u
@@ -1727,6 +1858,8 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 26u "zwlr_data_control_manager_v1" 2u
         off <- Events.registryGlobal client.SendBuffer off registryId 27u "ext_idle_notifier_v1" 1u
         off <- Events.registryGlobal client.SendBuffer off registryId 28u "ext_session_lock_manager_v1" 1u
+        // Xwayland surface association (race-free; Xwayland 24.1 prefers it over WL_SURFACE_ID).
+        off <- Events.registryGlobal client.SendBuffer off registryId 29u "xwayland_shell_v1" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1775,16 +1908,16 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, XdgDecorationManager)
         | "zwp_linux_dmabuf_v1" ->
             client.Objects <- client.Objects.Add(newId, LinuxDmabuf)
-            // Send supported formats - ARGB8888 and XRGB8888
-            let mutable off = 0
-            // DRM_FORMAT_ARGB8888 = 0x34325241
-            // DRM_FORMAT_XRGB8888 = 0x34325258
-            off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325241u  // ARGB8888
-            off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325258u  // XRGB8888
-            // Also send modifiers (version 3) - LINEAR modifier (0)
-            off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325241u 0u 0u  // ARGB8888 + LINEAR
-            off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325258u 0u 0u  // XRGB8888 + LINEAR
-            client.SendOffset <- off
+            // The format/modifier events are deprecated and MUST NOT be sent at v4
+            // (clients use get_default_feedback instead). Only send them for v1–v3.
+            if version < 4u then
+                let mutable off = client.SendOffset
+                // DRM_FORMAT_ARGB8888 = 0x34325241, XRGB8888 = 0x34325258, LINEAR modifier (0)
+                off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325241u
+                off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325258u
+                off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325241u 0u 0u
+                off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325258u 0u 0u
+                client.SendOffset <- off
         | "zwp_idle_inhibit_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, IdleInhibitManager)
         | "wp_viewporter" ->
@@ -1799,6 +1932,8 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, RelativePointerManager)
         | "zwlr_layer_shell_v1" ->
             client.Objects <- client.Objects.Add(newId, LayerShell)
+        | "xwayland_shell_v1" ->
+            client.Objects <- client.Objects.Add(newId, XwaylandShell)
         | "wp_fractional_scale_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, FractionalScaleManager)
         | "zwp_text_input_manager_v3" ->
@@ -1892,6 +2027,8 @@ module Handlers =
                 Memory = memory
                 Manager = manager
                 RawData = ptr
+                Destroyed = false
+                LiveBuffers = 0
             }
             client.Objects <- client.Objects.Add(poolId, ShmPool pool)
             state.ShmPools <- state.ShmPools.Add(poolId, pool)
@@ -1969,9 +2106,12 @@ module Handlers =
                     PoolId = Some objectId
                     PoolOffset = bufOffset
                     CachedFramebuffer = None
+                    GlTex2D = 0u
+                    GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
+                pool.LiveBuffers <- pool.LiveBuffers + 1
         | _ ->
             printfn "[proto] Pool %d not found" objectId
 
@@ -2089,6 +2229,8 @@ module Handlers =
                 match surface.Current.Buffer with
                 | Some buffer ->
                     buffer.Busy <- true
+                    // Content (re)committed → the persistent GL texture needs re-upload.
+                    buffer.GlTexDirty <- true
                 | None -> ()
 
             // Mark as mapped if we have a buffer and role
@@ -2580,6 +2722,54 @@ module Handlers =
         }
         client.Objects <- client.Objects.Add(paramsId, LinuxBufferParams bufParams)
 
+    /// zwp_linux_dmabuf_v1.get_default_feedback (opcode 2) / get_surface_feedback
+    /// (opcode 3, v4). Both create a feedback object; we send the same default
+    /// feedback: format_table (fd) + main_device + a single tranche covering all
+    /// our formats on that device. The first payload arg is the new feedback id
+    /// (we ignore the surface arg of get_surface_feedback — per-surface tuning is
+    /// optional). No-op when we have no GPU render node to name as main_device.
+    let linuxDmabufGetFeedback (client: Client) (state: CompositorState) payload off =
+        let feedbackId, _ = readUint32 payload off
+        client.Objects <- client.Objects.Add(feedbackId, DmabufFeedbackObj)
+        match state.DmabufMainDevice with
+        | Some dev ->
+            let (fd, size) = createDmabufFormatTableFd ()
+            if fd >= 0 then
+                let indices = [| for i in 0 .. dmabufFeedbackFormats.Length - 1 -> uint16 i |]
+                let mutable o = client.SendOffset
+                o <- Events.dmabufFeedbackFormatTable client.SendBuffer o feedbackId size
+                o <- Events.dmabufFeedbackMainDevice client.SendBuffer o feedbackId dev
+                o <- Events.dmabufFeedbackTrancheTargetDevice client.SendBuffer o feedbackId dev
+                o <- Events.dmabufFeedbackTrancheFormats client.SendBuffer o feedbackId indices
+                o <- Events.dmabufFeedbackTrancheFlags client.SendBuffer o feedbackId 0u
+                o <- Events.dmabufFeedbackTrancheDone client.SendBuffer o feedbackId
+                o <- Events.dmabufFeedbackDone client.SendBuffer o feedbackId
+                client.SendOffset <- o
+                client.FdsToSend.Enqueue fd
+                printfn "[dmabuf] sent feedback (main_device=%u, %d formats) to feedback obj %d" dev indices.Length feedbackId
+        | None -> ()
+
+    /// xwayland_shell_v1.get_xwayland_surface(id, surface) — assign the xwayland role.
+    let xwaylandGetSurface (client: Client) (state: CompositorState) payload off =
+        let xsId, off = readUint32 payload off
+        let surfId, _ = readUint32 payload off
+        match client.Objects.TryFind surfId with
+        | Some (Surface surface) ->
+            surface.Role <- Some "xwayland"
+            client.Objects <- client.Objects.Add(xsId, XwaylandSurfaceObj surface)
+            printfn "[proto] xwayland_shell_v1.get_xwayland_surface %d (surface %d)" xsId surfId
+        | _ -> printfn "[proto] get_xwayland_surface: surface %d not found" surfId
+
+    /// xwayland_surface_v1.set_serial(lo, hi) — record the association serial and
+    /// notify the X11 WM so it can complete a pending match.
+    let xwaylandSetSerial (state: CompositorState) (surface: WlSurface) payload off =
+        let lo, off = readUint32 payload off
+        let hi, _ = readUint32 payload off
+        let serial = uint64 lo ||| (uint64 hi <<< 32)
+        state.XwaylandSurfaceSerials.[serial] <- surface
+        printfn "[proto] xwayland_surface_v1.set_serial %u" serial
+        state.OnXwaylandSerial serial
+
     /// zwp_linux_buffer_params_v1.add (opcode 0) - fd comes from client
     let linuxBufferParamsAdd (client: Client) (state: CompositorState) objectId payload off fd =
         let planeIdx, off = readUint32 payload off
@@ -2642,6 +2832,8 @@ module Handlers =
                     PoolId = None
                     PoolOffset = 0
                     CachedFramebuffer = None
+                    GlTex2D = 0u
+                    GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -2688,6 +2880,8 @@ module Handlers =
                     PoolId = None
                     PoolOffset = 0
                     CachedFramebuffer = None
+                    GlTex2D = 0u
+                    GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
                 state.Buffers <- state.Buffers.Add(bufferId, buffer)
@@ -3603,32 +3797,44 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.shmPoolCreateBuffer client state objectId payload payloadOff
             | 1us ->
-                // wl_shm_pool.destroy - invalidate all buffers from this pool before unmapping
-                for kvp in client.Objects do
-                    match kvp.Value with
-                    | Buffer buf when buf.PoolId = Some objectId ->
-                        buf.Data <- None
-                        buf.RawData <- 0n
-                        buf.CachedFramebuffer <- None
-                    | _ -> ()
-                Shm.unmapPool pool.RawData pool.Size
-                (pool.Manager :> System.IDisposable).Dispose()
-                Native.close(pool.Fd) |> ignore
+                // wl_shm_pool.destroy — destroys the POOL OBJECT only. Per spec the mmap
+                // and any buffers created from it stay valid; the memory is released when
+                // the last such buffer is also destroyed. (Xwayland/GTK destroy the pool
+                // right after creating buffers, then keep using them — invalidating here
+                // produced blank/white windows.)
+                pool.Destroyed <- true
                 client.Objects <- client.Objects.Remove(objectId)
-                state.ShmPools <- state.ShmPools.Remove(objectId)
+                if pool.LiveBuffers <= 0 then
+                    Shm.unmapPool pool.RawData pool.Size
+                    (pool.Manager :> System.IDisposable).Dispose()
+                    Native.close(pool.Fd) |> ignore
+                    state.ShmPools <- state.ShmPools.Remove(objectId)
+                // else: keep the pool in state.ShmPools so buffer.destroy can free it later.
             | 2us -> Handlers.shmPoolResize client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wl_shm_pool opcode %d" opcode
 
         | Buffer buffer ->
             match opcode with
             | 0us ->
-                // Invalidate buffer data in-place so surfaces holding stale references
-                // won't access memory after the pool is destroyed/unmapped
                 buffer.Data <- None
                 buffer.RawData <- 0n
                 buffer.CachedFramebuffer <- None
                 client.Objects <- client.Objects.Remove(objectId)
                 state.Buffers <- state.Buffers.Remove(objectId)
+                // Drop the pool's buffer refcount; free the mmap once the pool is
+                // destroyed and this was its last live buffer.
+                match buffer.PoolId with
+                | Some pid ->
+                    match state.ShmPools.TryFind pid with
+                    | Some pool ->
+                        pool.LiveBuffers <- pool.LiveBuffers - 1
+                        if pool.Destroyed && pool.LiveBuffers <= 0 then
+                            Shm.unmapPool pool.RawData pool.Size
+                            (pool.Manager :> System.IDisposable).Dispose()
+                            Native.close(pool.Fd) |> ignore
+                            state.ShmPools <- state.ShmPools.Remove(pid)
+                    | None -> ()
+                | None -> ()
             | _ -> printfn "[proto] Unknown wl_buffer opcode %d" opcode
 
         | Surface surface ->
@@ -3793,9 +3999,28 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> ()  // destroy
             | 1us -> Handlers.linuxDmabufCreateParams client state objectId payload payloadOff
-            | 2us -> ()  // get_default_feedback (v4)
-            | 3us -> ()  // get_surface_feedback (v4)
+            | 2us -> Handlers.linuxDmabufGetFeedback client state payload payloadOff  // get_default_feedback (v4)
+            | 3us -> Handlers.linuxDmabufGetFeedback client state payload payloadOff  // get_surface_feedback (v4)
             | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_v1 opcode %d" opcode
+
+        | DmabufFeedbackObj ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_feedback_v1 opcode %d" opcode
+
+        | XwaylandShell ->
+            // xwayland_shell_v1: destroy=0, get_xwayland_surface(new_id, wl_surface)=1
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId
+            | 1us -> Handlers.xwaylandGetSurface client state payload payloadOff
+            | _ -> printfn "[proto] Unknown xwayland_shell_v1 opcode %d" opcode
+
+        | XwaylandSurfaceObj surface ->
+            // xwayland_surface_v1: set_serial(lo, hi)=0, destroy=1
+            match opcode with
+            | 0us -> Handlers.xwaylandSetSerial state surface payload payloadOff
+            | 1us -> client.Objects <- client.Objects.Remove objectId
+            | _ -> printfn "[proto] Unknown xwayland_surface_v1 opcode %d" opcode
 
         | LinuxBufferParams _ ->
             // zwp_linux_buffer_params_v1 requests: destroy=0, add=1, create=2, create_immed=3

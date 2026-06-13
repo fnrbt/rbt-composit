@@ -117,6 +117,9 @@ type private PeerState =
       Ssrc: Ssrc
       mutable Seq: uint16
       mutable Pt: int
+      AudioSsrc: Ssrc            // Opus audio track (separate SSRC/seq from video)
+      mutable AudioSeq: uint16
+      mutable AudioPt: int
       mutable Started: bool      // true once this peer has been sent an IDR access unit
       mutable EstimateBps: int } // latest downlink estimate (TWCC/REMB), 0 = unknown
 
@@ -177,21 +180,26 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
     /// it can't map to an m-line; an SFU subscriber relies on the MID header
     /// extension for this, but as a fixed-SSRC sender it's simpler (and robust)
     /// to advertise a=ssrc/msid up front so the demuxer binds it immediately.
-    let addSenderSsrc (sdp: string) (ssrc: uint32) : string =
+    let addSenderSsrc (sdp: string) (videoSsrc: uint32) (audioSsrc: uint32) : string =
         let lines = sdp.Replace("\r\n", "\n").TrimEnd('\n').Split('\n')
         let sb = System.Text.StringBuilder()
-        let extra =
-            [ "a=msid:composit composit-video"
+        let extraFor (track: string) (ssrc: uint32) =
+            [ sprintf "a=msid:composit composit-%s" track
               sprintf "a=ssrc:%u cname:composit" ssrc
-              sprintf "a=ssrc:%u msid:composit composit-video" ssrc ]
-        let emitExtra () = for e in extra do sb.Append(e).Append("\r\n") |> ignore
-        let mutable inVideo = false
+              sprintf "a=ssrc:%u msid:composit composit-%s" ssrc track ]
+        let emit (xs: string list) = for e in xs do sb.Append(e).Append("\r\n") |> ignore
+        // Emit a=msid/a=ssrc just before the NEXT m= line (i.e. at the end of the
+        // current media section), for both video and audio tracks.
+        let mutable cur = ""
+        let flush () =
+            if cur = "video" then emit (extraFor "video" videoSsrc)
+            elif cur = "audio" then emit (extraFor "audio" audioSsrc)
         for line in lines do
             if line.StartsWith("m=") then
-                if inVideo then emitExtra ()
-                inVideo <- line.StartsWith("m=video")
+                flush ()
+                cur <- if line.StartsWith("m=video") then "video" elif line.StartsWith("m=audio") then "audio" else ""
             sb.Append(line).Append("\r\n") |> ignore
-        if inVideo then emitExtra ()
+        flush ()
         sb.ToString()
 
     /// Rewrite the chosen pt's fmtp so the answer advertises the profile-level-id
@@ -230,6 +238,19 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
             match (byProfile "4d") @ (byProfile "64") @ pktMode1 @ h264 with
             | p :: _ -> p
             | [] -> 96
+
+    /// Choose the Opus payload type from the offer's m=audio (default 111).
+    let pickOpusPt (parsed: ParsedSdp) : int =
+        match parsed.MediaSections |> List.tryFind (fun m -> m.Kind = Audio) with
+        | None -> 111
+        | Some m ->
+            let isOpus pt =
+                match Map.tryFind pt m.RtpMaps with
+                | Some (codec, _) -> codec.ToUpperInvariant().StartsWith("OPUS")
+                | None -> false
+            match m.PayloadTypes |> List.filter isOpus with
+            | p :: _ -> p
+            | [] -> (match m.PayloadTypes with p :: _ -> p | [] -> 111)
 
     // --- transport mux handlers (no SFU/room logic) ---
 
@@ -314,6 +335,9 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
                   Ssrc = Ssrc.Create (uint32 (rnd.Next(1, Int32.MaxValue)))
                   Seq = uint16 (rnd.Next(0, 65536))
                   Pt = 0
+                  AudioSsrc = Ssrc.Create (uint32 (rnd.Next(1, Int32.MaxValue)))
+                  AudioSeq = uint16 (rnd.Next(0, 65536))
+                  AudioPt = 111            // Opus default; refine from the offer's m=audio
                   Started = false
                   EstimateBps = 0 }
             peer.OnConnected <- (fun _send -> async {
@@ -331,14 +355,16 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
                 printfn "[webrtc] datachannel open: %s (%s)" label peer.LocalUfrag
                 cursorResendNeeded <- true)
             peer.OnDataChannelMessage <- (fun (data, _isBinary) -> this.OnInput data)
-            ps.Pt <- pickH264Pt (SdpCodec.parse offerSdp)
+            let parsedOffer = SdpCodec.parse offerSdp
+            ps.Pt <- pickH264Pt parsedOffer
+            ps.AudioPt <- pickOpusPt parsedOffer
             peers.[peer.LocalUfrag] <- ps
             let extra =
                 match publicIp with
                 | Some ip when ip <> serverIp -> [ ip, udpPort ]
                 | _ -> []
             let answer =
-                forceProfile (addSenderSsrc (peer.GenerateAnswer(offerSdp, serverIp, udpPort, extra, None)) ps.Ssrc.Value) ps.Pt "4d402a"
+                forceProfile (addSenderSsrc (peer.GenerateAnswer(offerSdp, serverIp, udpPort, extra, None)) ps.Ssrc.Value ps.AudioSsrc.Value) ps.Pt "4d402a"
             printfn "[webrtc] answered offer; pt=%d ssrc=%u" ps.Pt ps.Ssrc.Value
             Some answer
         with ex ->
@@ -420,6 +446,22 @@ type WebRtcSender(udpPort: int, publicIp: string option, ?serverIpOverride: stri
                             ps.Peer.SendRtp(pkt, ps.Ssrc, ps.Seq, ts90, MediaKind.Video)
                             ps.Seq <- ps.Seq + 1us
                     with _ -> ()
+
+    /// Send one Opus frame to every connected viewer as an audio RTP packet
+    /// (one Opus frame per packet). Only actually delivered once the negotiated
+    /// SDP includes an audio m-line — the SDP-answer audio track (../sfu) + a
+    /// web-client audio transceiver are the remaining browser-validated step.
+    member _.SendAudioFrame(opus: byte[]) =
+        if opus.Length = 0 || peers.IsEmpty then () else
+        let ts48 = uint32 (int64 (sw.Elapsed.TotalSeconds * 48000.0) &&& 0xFFFFFFFFL)
+        for kv in peers do
+            let ps = kv.Value
+            if ps.Peer.State = PeerConnectionState.Connected then
+                try
+                    let pkt = H264Rtp.buildRtpPacket ps.AudioPt false ps.Peer.TwccExtId opus
+                    ps.Peer.SendRtp(pkt, ps.AudioSsrc, ps.AudioSeq, ts48, MediaKind.Audio)
+                    ps.AudioSeq <- ps.AudioSeq + 1us
+                with _ -> ()
 
     /// True if any viewer has a live WebRTC connection (used to gate keyframe logic).
     member _.HasConnectedViewer =

@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Composit.Core: the pure compositor — event loop, render, Wayland protocol,
+       input plumbing, the Desktop/* protocol handlers, streaming. Deliberately
+       has NO reference to ../dbus or ../freedesktop, so the compiler guarantees
+       the core cannot reach D-Bus. The session/desktop layer lives in the entry
+       exe (Composit.fsproj) and hooks in via Composit.Desktop.Ports + run's
+       injected sessionInit. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/Output.fs" />
+    <Compile Include="src/Drm.fs" />
+    <Compile Include="src/Gbm.fs" />
+    <Compile Include="src/Egl.fs" />
+    <Compile Include="src/DrmBackend.fs" />
+    <Compile Include="src/Libinput.fs" />
+    <Compile Include="src/Seat.fs" />
+    <Compile Include="src/Shell/Theme.fs" />
+    <Compile Include="src/Applets/Toolkit.fs" />
+    <Compile Include="src/Applets/Toasts.fs" />
+    <Compile Include="src/Applets/LockScreen.fs" />
+    <Compile Include="src/Applets/SystemState.fs" />
+    <Compile Include="src/Desktop/Ports.fs" />
+    <Compile Include="src/Compositor.fs" />
+    <Compile Include="src/Desktop/DataExchange.fs" />
+    <Compile Include="src/Desktop/Activation.fs" />
+    <Compile Include="src/Desktop/ForeignToplevel.fs" />
+    <Compile Include="src/Desktop/InputMethod.fs" />
+    <Compile Include="src/Desktop/IdleNotify.fs" />
+    <Compile Include="src/Desktop/SessionLock.fs" />
+    <Compile Include="src/Desktop/OutputManagement.fs" />
+    <Compile Include="src/WindowDecorations.fs" />
+    <Compile Include="src/Shell/Apps.fs" />
+    <Compile Include="src/Shell/Render.fs" />
+    <Compile Include="src/Backend.fs" />
+    <Compile Include="src/TestControl.fs" />
+    <Compile Include="src/CudaInterop.fs" />
+    <Compile Include="src/Encoder.fs" />
+    <Compile Include="src/VaapiEncoder.fs" />
+    <Compile Include="src/NvencEncoder.fs" />
+    <Compile Include="src/Streaming.fs" />
+    <Compile Include="src/WebSocketServer.fs" />
+    <Compile Include="src/WebRtc.fs" />
+    <Compile Include="qemu-test/Qmp.fs" />
+    <Compile Include="qemu-test/QemuTest.fs" />
+    <Compile Include="src/Wm/Wm2Menu.fs" />
+    <Compile Include="src/Xwayland.fs" />
+    <Compile Include="src/XwaylandWm.fs" />
+    <Compile Include="src/AudioCapture.fs" />
+    <Compile Include="src/FileDrop.fs" />
+    <Compile Include="src/Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../event_loop/EventLoop.fsproj" />
+    <ProjectReference Include="../wayland/Wayland.fsproj" />
+    <ProjectReference Include="../renderer/Renderer.fsproj" />
+    <ProjectReference Include="../widgets/Widgets.fsproj" />
+    <ProjectReference Include="../sfu/src/Sfu.Hosting/Sfu.Hosting.fsproj" />
+  </ItemGroup>
+</Project>

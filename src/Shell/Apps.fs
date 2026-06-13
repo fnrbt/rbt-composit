@@ -9,6 +9,8 @@ open Composit.Compositor
 
 module Reactive = Composit.Ui.Reactive
 module Menu = Composit.Ui.Menu
+module Toolkit = Composit.Applets.Toolkit
+module SystemState = Composit.Applets.SystemState
 
 let private colorSwatch = Composit.Ui.Widgets.colorSwatch
 
@@ -258,6 +260,65 @@ let createSystemMonitorWindow x y =
 // Desktop Panel / Taskbar
 // =============================================================================
 
+/// XDG desktop-entry (.desktop) applications — Name + cleaned Exec — for the menu.
+module DesktopEntries =
+    type Entry = { Name: string; Exec: string }
+
+    let private appDirs () =
+        let xdg =
+            match Environment.GetEnvironmentVariable "XDG_DATA_DIRS" with
+            | null | "" -> "/usr/local/share:/usr/share"
+            | d -> d
+        [ yield! xdg.Split(':') |> Array.toList |> List.map (fun d -> Path.Combine(d, "applications"))
+          match Environment.GetEnvironmentVariable "HOME" with
+          | null | "" -> ()
+          | h -> yield Path.Combine(h, ".local/share/applications") ]
+
+    let private parse (path: string) : Entry option =
+        try
+            let mutable inEntry = false
+            let mutable name = ""
+            let mutable exec = ""
+            let mutable hide = false
+            let mutable typ = "Application"
+            for raw in File.ReadAllLines path do
+                let l = raw.Trim()
+                if l.StartsWith "[" then inEntry <- (l = "[Desktop Entry]")
+                elif inEntry then
+                    let i = l.IndexOf '='
+                    if i > 0 then
+                        let k = l.Substring(0, i)
+                        let v = l.Substring(i + 1)
+                        match k with
+                        | "Name" when name = "" -> name <- v
+                        | "Exec" when exec = "" -> exec <- v
+                        | "Type" -> typ <- v
+                        | "NoDisplay" | "Hidden" -> if v.Trim().ToLowerInvariant() = "true" then hide <- true
+                        | _ -> ()
+            if hide || typ <> "Application" || name = "" || exec = "" then None
+            else
+                // strip field codes (%u %f %U %F %i %c %k …)
+                let cleanExec =
+                    exec.Split(' ') |> Array.filter (fun tok -> not (tok.StartsWith "%")) |> String.concat " "
+                Some { Name = name; Exec = cleanExec.Trim() }
+        with _ -> None
+
+    let mutable private cache: Entry list option = None
+    let load () : Entry list =
+        match cache with
+        | Some e -> e
+        | None ->
+            let entries =
+                appDirs ()
+                |> List.collect (fun d ->
+                    try if Directory.Exists d then List.ofArray (Directory.GetFiles(d, "*.desktop")) else []
+                    with _ -> [])
+                |> List.choose parse
+                |> List.distinctBy (fun e -> e.Name)
+                |> List.sortBy (fun e -> e.Name.ToLowerInvariant())
+            cache <- Some entries
+            entries
+
 module DesktopPanel =
     open Composit.Ui.Menu
 
@@ -275,6 +336,10 @@ module DesktopPanel =
     /// Reference to the launcher popup window (set after creation)
     let mutable launcherWindow: AppWindow option = None
 
+    /// Reference to the notification-center popup window (set after creation)
+    let mutable notifWindow: AppWindow option = None
+    let private notifOpen = signal false
+
     /// Mutable callback for launching apps
     let mutable onLaunchApp: (string -> unit) = fun _ -> ()
 
@@ -283,6 +348,16 @@ module DesktopPanel =
 
     /// Mutable callback for window close
     let mutable onCloseWindow: (int -> unit) = fun _ -> ()
+
+    /// Session actions (wired by the entry point / compositor).
+    let mutable onLock: (unit -> unit) = fun () -> ()
+    let mutable onExit: (unit -> unit) = fun () -> ()
+    let mutable onSuspend: (unit -> unit) = fun () -> ()
+    let mutable onReboot: (unit -> unit) = fun () -> ()
+    let mutable onPowerOff: (unit -> unit) = fun () -> ()
+
+    /// Persistent scroll offset for the app menu.
+    let private menuScroll = signal 0.0
 
     /// Update panel state with current window info
     let updateWindows (windows: Menu.WindowInfo list) =
@@ -298,7 +373,7 @@ module DesktopPanel =
         panelState.LauncherState.IsOpen.Value <- opening
         match launcherWindow with
         | Some lw ->
-            lw.Height <- if opening then 110 else 0
+            lw.Height <- if opening then 440 else 0
             lw.NeedsRedraw <- true
         | None -> ()
 
@@ -309,23 +384,74 @@ module DesktopPanel =
         | Some lw -> lw.Height <- 0; lw.NeedsRedraw <- true
         | None -> ()
 
-    /// Panel widget builder
+    /// Toggle / close the notification center popup.
+    let toggleNotif () =
+        let opening = not notifOpen.Value
+        notifOpen.Value <- opening
+        match notifWindow with
+        | Some nw -> nw.Height <- (if opening then 400 else 0); nw.NeedsRedraw <- true
+        | None -> ()
+
+    let closeNotif () =
+        notifOpen.Value <- false
+        match notifWindow with
+        | Some nw -> nw.Height <- 0; nw.NeedsRedraw <- true
+        | None -> ()
+
+    /// Panel widget builder — themed via the native applet toolkit so it matches
+    /// the window decorations (wm2/Motif/BeOS) instead of the web-flavored bar.
     let view () =
         dynamic (fun () ->
-            let t = Theme.currentUiTheme()
-            panelBar Top 36.0
-                [ panelButton (textBoldStyled 13.0 t.TextColor "Apps") "Applications" toggleLauncher ]
-                [ dynamic (fun () -> windowList panelState.Windows.Value onFocusWindow onCloseWindow) ]
-                [ dynamic (fun () -> statusArea panelState.ClockText.Value) ])
+            Toolkit.panelBar 36.0
+                [ Toolkit.toolButton "apps" (Toolkit.labelBold "Apps") toggleLauncher
+                  dynamic (fun () ->
+                      rowSpaced 4.0
+                          [ for w in panelState.Windows.Value ->
+                              Toolkit.taskButton (string w.Id) w.Title w.Focused
+                                  (fun () -> onFocusWindow w.Id) ]) ]
+                [ Toolkit.toolButton "notif"
+                      (dynamic (fun () ->
+                          Composit.Applets.Toasts.revision.Value |> ignore
+                          let n = Composit.Applets.Toasts.historyCount ()
+                          if Composit.Applets.Toasts.dnd.Value then Toolkit.dim "DND"
+                          elif n > 0 then Toolkit.labelBold (sprintf "● %d" n)
+                          else Toolkit.dim "○"))
+                      toggleNotif
+                  Toolkit.label panelState.ClockText.Value ])
+
+    /// The start-menu content: scrollable .desktop app list + a session section,
+    /// themed natively. Shared by the popup and the snapshot harness.
+    let appMenuContent () : Widget =
+        Toolkit.vstack 2.0
+            [ Toolkit.sectionLabel "Applications"
+              sizedH 340.0
+                  (scrollWith false true (signal 0.0) menuScroll
+                      (Toolkit.vstack 1.0
+                          [ for e in DesktopEntries.load () ->
+                              Toolkit.textItem e.Name (fun () -> closeLauncher (); onLaunchApp e.Exec) ]))
+              Toolkit.separator
+              Toolkit.sectionLabel "Session"
+              Toolkit.textItem "Lock"           (fun () -> closeLauncher (); onLock ())
+              Toolkit.textItem "Suspend"        (fun () -> closeLauncher (); onSuspend ())
+              Toolkit.textItem "Restart"        (fun () -> closeLauncher (); onReboot ())
+              Toolkit.textItem "Power Off"      (fun () -> closeLauncher (); onPowerOff ())
+              Toolkit.textItem "Log out"        (fun () -> closeLauncher (); onExit ())
+              Toolkit.textItem "Exit Composit"  (fun () -> closeLauncher (); onExit ()) ]
 
     /// Launcher popup widget builder
     let launcherView () =
-        Menu.appLauncher
-            panelState.LauncherState
-            defaultApps
-            (fun app ->
-                closeLauncher()
-                onLaunchApp app.Command)
+        dynamic (fun () ->
+            if panelState.LauncherState.IsOpen.Value then
+                Toolkit.frame true (Toolkit.theme ()).PanelBg (pad 6.0 (sizedW 240.0 (appMenuContent ())))
+            else empty)
+
+    /// Notification-center popup widget builder
+    let notifView () =
+        dynamic (fun () ->
+            if notifOpen.Value then
+                Toolkit.frame true (Toolkit.theme ()).PanelBg
+                    (pad 6.0 (sizedW 340.0 (Composit.Applets.Toasts.centerView ())))
+            else empty)
 
 /// Create a desktop panel window (full width, at top of screen)
 let createDesktopPanel screenWidth =
@@ -344,7 +470,7 @@ let createLauncherPopup () =
     let w = {
         Title = "Launcher"
         X = 0; Y = 36
-        Width = 160; Height = 0  // starts hidden (height=0)
+        Width = 252; Height = 0  // starts hidden (height=0)
         Visible = true
         Builder = fun () -> dynamic DesktopPanel.launcherView
         NeedsRedraw = true
@@ -352,6 +478,78 @@ let createLauncherPopup () =
     }
     DesktopPanel.launcherWindow <- Some w
     w
+
+/// Create the notification-center popup (positioned below panel, right-aligned)
+let createNotifPopup screenWidth =
+    let w = {
+        Title = "Notifications"
+        X = max 0 (screenWidth - 360); Y = 36
+        Width = 360; Height = 0  // starts hidden (height=0)
+        Visible = true
+        Builder = fun () -> dynamic DesktopPanel.notifView
+        NeedsRedraw = true
+        DecorationTheme = None
+    }
+    DesktopPanel.notifWindow <- Some w
+    w
+
+/// System Settings — a native scenegraph applet (Network / Power / System tabs),
+/// themed via the toolkit. Data comes from Composit.Applets.SystemState, which
+/// the Session layer fills from NetworkManager / UPower over D-Bus.
+module SystemSettings =
+    let private activeTab = signal 0
+
+    let private friendlyKind (k: string) =
+        match k with
+        | "802-11-wireless" -> "Wi-Fi"
+        | "802-3-ethernet" -> "Ethernet"
+        | "" -> "—"
+        | other -> other
+
+    let private networkPane () : Widget =
+        Toolkit.vstack 3.0
+            [ yield Toolkit.infoRow "Status" SystemState.NetworkState
+              yield Toolkit.infoRow "Type" (friendlyKind SystemState.PrimaryKind)
+              yield Toolkit.separator
+              yield Toolkit.sectionLabel "Active connections"
+              if List.isEmpty SystemState.Connections then yield Toolkit.dim "  (none)"
+              else for c in SystemState.Connections do yield Toolkit.infoRow c.Name (friendlyKind c.Kind) ]
+
+    let private powerPane () : Widget =
+        Toolkit.vstack 3.0
+            [ match SystemState.Battery with
+              | Some (pct, st) ->
+                  yield Toolkit.infoRow "Battery" (sprintf "%d%%" pct)
+                  yield Toolkit.infoRow "Status" st
+              | None -> yield Toolkit.infoRow "Power" "AC (no battery)" ]
+
+    let private systemPane () : Widget =
+        Toolkit.vstack 3.0
+            [ Toolkit.infoRow "Host" SystemState.Hostname
+              Toolkit.infoRow "Compositor" "Composit 0.1 (F# Wayland)"
+              Toolkit.infoRow "Theme" (Toolkit.theme ()).Name ]
+
+    let private tab (i: int) (name: string) : Widget =
+        Toolkit.taskButton ("settab" + name) name (activeTab.Value = i) (fun () -> activeTab.Value <- i)
+
+    let view () : Widget =
+        dynamic (fun () ->
+            Toolkit.vstack 8.0
+                [ rowSpaced 4.0 [ tab 0 "Network"; tab 1 "Power"; tab 2 "System" ]
+                  Toolkit.separator
+                  (match activeTab.Value with
+                   | 0 -> networkPane ()
+                   | 1 -> powerPane ()
+                   | _ -> systemPane ()) ])
+
+let createSystemSettingsWindow x y =
+    { Title = "System Settings"
+      X = x; Y = y
+      Width = 300; Height = 240
+      Visible = true
+      Builder = fun () -> dynamic SystemSettings.view
+      NeedsRedraw = true
+      DecorationTheme = None }
 
 // =============================================================================
 // About Box

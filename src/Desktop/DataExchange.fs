@@ -19,18 +19,99 @@ module WP = Composit.WlProtocol
 module private Native =
     [<DllImport("libc")>]
     extern int close(int fd)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int pipe(int[] fds)
+    [<DllImport("libc", SetLastError = true, EntryPoint = "read")>]
+    extern int64 readFd(int fd, byte[] buf, unativeint count)
+    [<DllImport("libc", SetLastError = true, EntryPoint = "write")>]
+    extern int64 writeFd(int fd, byte[] buf, unativeint count)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int fcntl(int fd, int cmd, int arg)
+
+// --- Clipboard bridge (browser ↔ remote desktop) -------------------------------
+// Selection text is piped to the web client (desktop→browser); browser text is
+// offered to apps via a synthetic selection source (browser→desktop).
+
+/// Push captured selection text to the web client. Set by the entry point.
+let mutable onClipboardText: string -> unit = ignore
+
+let private textMimes = [ "text/plain;charset=utf-8"; "text/plain"; "UTF8_STRING"; "STRING"; "TEXT" ]
+/// Browser-injected selection sources: source id -> utf8 bytes.
+let private internalClipboard = System.Collections.Generic.Dictionary<uint32, byte[]>()
+let mutable private nextInternalId = 0xFF000000u
+
+[<Literal>]
+let private F_SETFL = 4
+[<Literal>]
+let private O_NONBLOCK = 0x800
+
+let private writeAllFd (fd: int) (bytes: byte[]) =
+    let mutable off = 0
+    while off < bytes.Length do
+        let chunk = if off = 0 then bytes else bytes.[off..]
+        let n = int (Native.writeFd(fd, chunk, unativeint (bytes.Length - off)))
+        if n <= 0 then off <- bytes.Length else off <- off + n
 
 /// Forward a receive() to the data source's owner via the right `send` event: a normal
 /// wl_data_source, or a zwlr_data_control_source if the source came from a data-control
-/// client. Takes ownership of `fd` (queued for SCM_RIGHTS, else closed).
+/// client. Takes ownership of `fd` (queued for SCM_RIGHTS, else closed). A
+/// browser-injected source has its bytes written directly.
 let private forwardReceive (state: CompositorState) (source: WlDataSource) (mimeType: string) (fd: int) =
-    match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
-    | Some sc ->
-        (match source.DataControlId with
-         | Some dcId -> sc.SendOffset <- sc.SendOffset + WP.encodeZwlrDataControlSourceV1Send (System.Span<byte>(sc.SendBuffer, sc.SendOffset, sc.SendBuffer.Length - sc.SendOffset)) dcId mimeType fd
-         | None -> sc.SendOffset <- Events.dataSourceSend sc.SendBuffer sc.SendOffset source.Id mimeType)
-        sc.FdsToSend.Enqueue(fd)
-    | None -> Native.close fd |> ignore
+    match internalClipboard.TryGetValue source.Id with
+    | true, bytes ->
+        writeAllFd fd bytes
+        Native.close fd |> ignore
+    | _ ->
+        match state.Clients |> List.tryFind (fun c -> c.Fd = source.OwnerClientFd) with
+        | Some sc ->
+            (match source.DataControlId with
+             | Some dcId -> sc.SendOffset <- sc.SendOffset + WP.encodeZwlrDataControlSourceV1Send (System.Span<byte>(sc.SendBuffer, sc.SendOffset, sc.SendBuffer.Length - sc.SendOffset)) dcId mimeType fd
+             | None -> sc.SendOffset <- Events.dataSourceSend sc.SendBuffer sc.SendOffset source.Id mimeType)
+            sc.FdsToSend.Enqueue(fd)
+        | None -> Native.close fd |> ignore
+
+type private ClipCapture =
+    { Fd: int
+      Acc: System.Collections.Generic.List<byte>
+      mutable Frames: int }
+
+let private captures = System.Collections.Generic.List<ClipCapture>()
+
+/// Start reading the current selection's text into a pipe (desktop→browser).
+/// Skips non-text selections and our own browser-injected source.
+let private captureSelection (state: CompositorState) (source: WlDataSource) =
+    if not (internalClipboard.ContainsKey source.Id) then
+        match source.MimeTypes |> List.tryFind (fun m -> List.contains m textMimes) with
+        | None -> ()
+        | Some mime ->
+            let fds = Array.zeroCreate<int> 2
+            if Native.pipe fds = 0 then
+                let rd, wr = fds.[0], fds.[1]
+                Native.fcntl(rd, F_SETFL, O_NONBLOCK) |> ignore
+                forwardReceive state source mime wr   // owner writes to wr; flush closes our wr copy
+                captures.Add { Fd = rd; Acc = System.Collections.Generic.List<byte>(); Frames = 0 }
+
+/// Drain in-progress captures; emit text via onClipboardText on EOF. Per frame.
+let pumpCaptures () =
+    if captures.Count > 0 then
+        let buf = Array.zeroCreate<byte> 8192
+        let mutable i = 0
+        while i < captures.Count do
+            let c = captures.[i]
+            c.Frames <- c.Frames + 1
+            let n = int (Native.readFd(c.Fd, buf, 8192un))
+            if n > 0 then
+                for k in 0 .. n - 1 do c.Acc.Add buf.[k]
+                i <- i + 1
+            elif n = 0 then
+                Native.close c.Fd |> ignore
+                captures.RemoveAt i
+                (try onClipboardText (System.Text.Encoding.UTF8.GetString(c.Acc.ToArray())) with _ -> ())
+            elif c.Frames > 300 then          // ~5s safety: drop a stalled capture
+                Native.close c.Fd |> ignore
+                captures.RemoveAt i
+            else
+                i <- i + 1
 
 /// dnd action bitmask values (wl_data_device_manager.dnd_action enum).
 module DndAction =
@@ -379,6 +460,19 @@ let notifyDataControl (state: CompositorState) =
         let deviceIds = c.Objects |> Map.toSeq |> Seq.choose (fun (id, o) -> match o with DataControlDeviceObj -> Some id | _ -> None) |> Seq.toList
         for devId in deviceIds do sendDcSelectionTo c devId state
 
+/// Set the Wayland selection from external (browser) text so apps can paste it
+/// (browser→desktop). Backed by a synthetic source whose bytes we serve directly.
+let setExternalClipboard (state: CompositorState) (text: string) =
+    internalClipboard.Clear()
+    let id = nextInternalId
+    nextInternalId <- nextInternalId + 1u
+    internalClipboard.[id] <- System.Text.Encoding.UTF8.GetBytes text
+    let src =
+        { WlDataSource.Id = id; MimeTypes = textMimes; OwnerClientFd = -1
+          Version = 3u; Actions = 0u; IsDrag = false; DataControlId = None }
+    state.CurrentSelection <- Some src
+    notifyDataControl state
+
 let private setSelection (client: Client) (state: CompositorState) objectId (source: uint32 option) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceObj device) ->
@@ -392,6 +486,7 @@ let private setSelection (client: Client) (state: CompositorState) objectId (sou
                 device.Selection <- Some src
                 state.CurrentSelection <- Some src
                 printfn "[clipboard] Selection set, mime types: %A" src.MimeTypes
+                captureSelection state src        // desktop→browser
             | _ -> ()
         notifyDataControl state  // wake any clipboard-manager watchers
     | _ -> ()
@@ -534,7 +629,7 @@ let private dcSourceOffer (client: Client) objectId (mimeType: string) =
 
 let private dcSetSelection (client: Client) (state: CompositorState) (source: uint32 option) =
     (match source with
-     | Some sid -> match client.Objects.TryFind sid with Some (DataControlSourceObj src) -> state.CurrentSelection <- Some src | _ -> ()
+     | Some sid -> match client.Objects.TryFind sid with Some (DataControlSourceObj src) -> state.CurrentSelection <- Some src; captureSelection state src | _ -> ()
      | None -> state.CurrentSelection <- None)
     notifyDataControl state
 

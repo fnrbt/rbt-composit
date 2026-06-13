@@ -134,6 +134,9 @@ let EGL_RENDERABLE_TYPE = 0x3040
 [<Literal>]
 let EGL_CONFORMANT = 0x3042
 
+[<Literal>]
+let EGL_NATIVE_VISUAL_ID = 0x302E
+
 // Surface type bits
 [<Literal>]
 let EGL_PBUFFER_BIT = 0x0001
@@ -508,6 +511,17 @@ type GlEGLImageTargetTexture2DOESDelegate =
 type EglDestroyImageKHRDelegate =
     delegate of display: nativeint * image: nativeint -> bool
 
+/// EGL_EXT_device_query: eglQueryDisplayAttribEXT(dpy, attribute, EGLAttrib *value)
+type EglQueryDisplayAttribEXTDelegate =
+    delegate of display: nativeint * attribute: int * value: nativeint -> int
+/// EGL_EXT_device_query: eglQueryDeviceStringEXT(device, name) -> const char*
+type EglQueryDeviceStringEXTDelegate =
+    delegate of device: nativeint * name: int -> nativeint
+
+let [<Literal>] EGL_DEVICE_EXT = 0x322C
+let [<Literal>] EGL_DRM_DEVICE_FILE_EXT = 0x3233
+let [<Literal>] EGL_DRM_RENDER_NODE_FILE_EXT = 0x3377
+
 // =============================================================================
 // High-Level EGL Context Management
 // =============================================================================
@@ -578,26 +592,37 @@ let initFromGbm (gbmDevice: nativeint) (gbmSurface: nativeint) (width: int) (hei
             if vendor <> 0n then printfn "[EGL] Vendor: %s" (Marshal.PtrToStringAnsi(vendor))
             if version <> 0n then printfn "[EGL] Version: %s" (Marshal.PtrToStringAnsi(version))
 
-            // Choose config
+            // Choose config. The config's native visual must match the GBM surface
+            // format (mesa rejects eglCreateWindowSurface otherwise), so prefer a
+            // config whose EGL_NATIVE_VISUAL_ID is the surface's DRM fourcc.
             let configAttribs = [|
                 EGL_SURFACE_TYPE; EGL_WINDOW_BIT
                 EGL_RED_SIZE; 8
                 EGL_GREEN_SIZE; 8
                 EGL_BLUE_SIZE; 8
-                EGL_ALPHA_SIZE; 8
                 EGL_RENDERABLE_TYPE; EGL_OPENGL_ES2_BIT
                 EGL_NONE
             |]
 
-            let configs = Array.zeroCreate<nativeint> 1
+            let configs = Array.zeroCreate<nativeint> 64
             let mutable numConfigs = 0
-            if not (Native.eglChooseConfig(display, configAttribs, configs, 1, &numConfigs)) || numConfigs = 0 then
+            if not (Native.eglChooseConfig(display, configAttribs, configs, configs.Length, &numConfigs)) || numConfigs = 0 then
                 checkError "eglChooseConfig" |> ignore
                 Native.eglTerminate(display) |> ignore
                 None
             else
-                let config = configs.[0]
-                printfn "[EGL] Found %d configs, using first" numConfigs
+                let surfaceFormat = int Composit.Drm.DrmFormat.XRGB8888
+                let config =
+                    let mutable found = 0n
+                    let mutable i = 0
+                    while found = 0n && i < numConfigs do
+                        let mutable visual = 0
+                        if Native.eglGetConfigAttrib(display, configs.[i], EGL_NATIVE_VISUAL_ID, &visual) && visual = surfaceFormat then
+                            found <- configs.[i]
+                        i <- i + 1
+                    if found <> 0n then found else configs.[0]
+                printfn "[EGL] Found %d configs, using %s" numConfigs
+                    (if config = configs.[0] then "first" else "XRGB8888-matched")
 
                 // Bind OpenGL ES API
                 if not (Native.eglBindAPI(EGL_OPENGL_ES_API)) then
@@ -681,6 +706,9 @@ type DmaBufPlaneInfo = {
     Modifier: uint64
 }
 
+/// Raw eglGetProcAddress (function pointer or 0n). For storing in GpuContext.
+let procAddress (name: string) : nativeint = Native.eglGetProcAddress name
+
 /// Get EGL extension function pointer
 let getExtensionProc<'T when 'T :> Delegate> (name: string) : 'T option =
     let ptr = Native.eglGetProcAddress(name)
@@ -689,6 +717,32 @@ let getExtensionProc<'T when 'T :> Delegate> (name: string) : 'T option =
         None
     else
         Some (Marshal.GetDelegateForFunctionPointer<'T>(ptr))
+
+/// The DRM device path (render node preferred, primary node fallback) backing an
+/// EGL display, or None for software/non-DRM displays (e.g. llvmpipe). Used to
+/// advertise the zwp_linux_dmabuf_v1 v4 `main_device`.
+let drmDevicePath (display: nativeint) : string option =
+    match getExtensionProc<EglQueryDisplayAttribEXTDelegate> "eglQueryDisplayAttribEXT",
+          getExtensionProc<EglQueryDeviceStringEXTDelegate> "eglQueryDeviceStringEXT" with
+    | Some qAttr, Some qStr ->
+        let valPtr = Marshal.AllocHGlobal(nativeint (Marshal.SizeOf<nativeint>()))
+        try
+            if qAttr.Invoke(display, EGL_DEVICE_EXT, valPtr) = 0 then None
+            else
+                let dev = Marshal.ReadIntPtr valPtr
+                if dev = 0n then None
+                else
+                    let queryStr name =
+                        let p = qStr.Invoke(dev, name)
+                        if p = 0n then None
+                        else match Marshal.PtrToStringAnsi p with
+                             | null | "" -> None
+                             | s -> Some s
+                    match queryStr EGL_DRM_RENDER_NODE_FILE_EXT with
+                    | Some s -> Some s
+                    | None -> queryStr EGL_DRM_DEVICE_FILE_EXT
+        finally Marshal.FreeHGlobal valPtr
+    | _ -> None
 
 /// Create EGLImage from dmabuf planes
 let createImageFromDmaBuf
