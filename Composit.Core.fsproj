@@ -25,6 +25,7 @@
     <Compile Include="src/Applets/LockScreen.fs" />
     <Compile Include="src/Applets/Volume.fs" />
     <Compile Include="src/Applets/SystemState.fs" />
+    <Compile Include="src/Applets/HelpOverlay.fs" />
     <Compile Include="src/Desktop/Ports.fs" />
     <Compile Include="src/Compositor.fs" />
     <Compile Include="src/Desktop/DataExchange.fs" />
