@@ -3872,12 +3872,16 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     if not consumed && pressed && (keycode = 99u || keycode = 210u) then
         captureScreenshot server
         consumed <- true
-    // Media keys: adjust the default sink (work regardless of focus).
+    // Media keys: volume on the default sink; transport keys → MPRIS players.
     if not consumed && pressed then
         match keycode with
         | 115u -> Composit.Applets.Volume.up (); consumed <- true       // XF86AudioRaiseVolume
         | 114u -> Composit.Applets.Volume.down (); consumed <- true     // XF86AudioLowerVolume
         | 113u -> Composit.Applets.Volume.toggleMute (); consumed <- true // XF86AudioMute
+        | 164u -> Composit.Desktop.Ports.current.MediaKey "playpause"; consumed <- true  // XF86AudioPlay
+        | 163u -> Composit.Desktop.Ports.current.MediaKey "next"; consumed <- true        // XF86AudioNext
+        | 165u -> Composit.Desktop.Ports.current.MediaKey "previous"; consumed <- true    // XF86AudioPrev
+        | 166u -> Composit.Desktop.Ports.current.MediaKey "stop"; consumed <- true        // XF86AudioStop
         | _ -> ()
     // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
     // master without VT_PROCESS handling, so the kernel can't switch consoles under
