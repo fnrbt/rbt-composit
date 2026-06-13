@@ -3067,6 +3067,11 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
             ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
         else
             renderDesktopScene ctx server width height
+            // Keyboard cheat sheet, floated over the desktop (Super+/).
+            if Composit.Applets.HelpOverlay.Visible then
+                let widget = Composit.Applets.HelpOverlay.view ()
+                let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
+                ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
 
 /// Raster backend (created once, reused per frame)
 let mutable private rasterBackend : Backend option = None
@@ -3850,6 +3855,16 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         if server.ModifiersDepressed &&& 1u <> 0u then moveFocusedToWorkspace server ws
         else switchWorkspace server ws
         consumed <- true
+    // Super+/ help sheet, Super+L lock, Super+E app launcher.
+    if not consumed && pressed && server.SuperPressed then
+        match keycode with
+        | 53u -> Composit.Applets.HelpOverlay.toggle (); consumed <- true
+        | 38u -> Composit.Shell.Apps.DesktopPanel.onLock (); consumed <- true
+        | 18u -> Composit.Shell.Apps.DesktopPanel.toggleLauncher (); consumed <- true
+        | _ -> ()
+    // Esc dismisses the help sheet (before it would reach a client).
+    if not consumed && pressed && keycode = 1u && Composit.Applets.HelpOverlay.Visible then
+        Composit.Applets.HelpOverlay.hide (); consumed <- true
     // PrintScreen: grab the whole screen to ~/Pictures.
     if not consumed && pressed && (keycode = 99u || keycode = 210u) then
         captureScreenshot server
