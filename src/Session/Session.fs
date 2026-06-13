@@ -72,6 +72,10 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
             Composit.Applets.LockScreen.InhibitCount <- count
             printfn "[session] screensaver inhibitors: %d" count) |> ignore
         printfn "[session] ScreenSaver/Power inhibit backend ready"
+        // Media transport keys → MPRIS players (the compositor captures the keys).
+        Composit.Desktop.Ports.current <-
+            { Composit.Desktop.Ports.current with MediaKey = fun action -> Mpris.command session action }
+        printfn "[session] MPRIS media-key routing ready"
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"

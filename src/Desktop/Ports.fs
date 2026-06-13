@@ -24,7 +24,10 @@ type DesktopPorts =
       /// Idle state crossed a threshold (true = idle) — logind idle hint / screensaver.
       IdleStateChanged: bool -> unit
       /// A client requested the session be locked (ext-session-lock).
-      SessionLockRequested: unit -> unit }
+      SessionLockRequested: unit -> unit
+      /// A media key was pressed: "playpause" | "next" | "previous" | "stop"
+      /// (routed to MPRIS players by the session).
+      MediaKey: string -> unit }
 
 /// The default launcher: docker exec into the apps container. This is the
 /// behavior previously hardcoded as `launchAppCommand` in Program.fs.
@@ -47,7 +50,8 @@ let defaults: DesktopPorts =
       ToplevelClosed = fun _ -> ()
       SelectionChanged = fun _ -> ()
       IdleStateChanged = fun _ -> ()
-      SessionLockRequested = fun () -> () }
+      SessionLockRequested = fun () -> ()
+      MediaKey = fun _ -> () }
 
 /// The active ports. The Session entry point overrides this at startup; until
 /// then (and in standalone/headless runs) the defaults apply.
