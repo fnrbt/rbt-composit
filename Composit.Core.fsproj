@@ -23,6 +23,7 @@
     <Compile Include="src/Applets/Toolkit.fs" />
     <Compile Include="src/Applets/Toasts.fs" />
     <Compile Include="src/Applets/LockScreen.fs" />
+    <Compile Include="src/Applets/Volume.fs" />
     <Compile Include="src/Applets/SystemState.fs" />
     <Compile Include="src/Desktop/Ports.fs" />
     <Compile Include="src/Compositor.fs" />

@@ -11,6 +11,7 @@ module Reactive = Composit.Ui.Reactive
 module Menu = Composit.Ui.Menu
 module Toolkit = Composit.Applets.Toolkit
 module SystemState = Composit.Applets.SystemState
+module Volume = Composit.Applets.Volume
 
 let private colorSwatch = Composit.Ui.Widgets.colorSwatch
 
@@ -340,6 +341,10 @@ module DesktopPanel =
     let mutable notifWindow: AppWindow option = None
     let private notifOpen = signal false
 
+    /// Reference to the quick-settings (control center) popup window
+    let mutable quickWindow: AppWindow option = None
+    let private quickOpen = signal false
+
     /// Mutable callback for launching apps
     let mutable onLaunchApp: (string -> unit) = fun _ -> ()
 
@@ -398,6 +403,21 @@ module DesktopPanel =
         | Some nw -> nw.Height <- 0; nw.NeedsRedraw <- true
         | None -> ()
 
+    /// Toggle / close the quick-settings (control center) popup.
+    let toggleQuick () =
+        let opening = not quickOpen.Value
+        quickOpen.Value <- opening
+        if opening then Volume.refresh ()  // pick up current volume on open
+        match quickWindow with
+        | Some qw -> qw.Height <- (if opening then 360 else 0); qw.NeedsRedraw <- true
+        | None -> ()
+
+    let closeQuick () =
+        quickOpen.Value <- false
+        match quickWindow with
+        | Some qw -> qw.Height <- 0; qw.NeedsRedraw <- true
+        | None -> ()
+
     /// Panel widget builder — themed via the native applet toolkit so it matches
     /// the window decorations (wm2/Motif/BeOS) instead of the web-flavored bar.
     let view () =
@@ -409,15 +429,22 @@ module DesktopPanel =
                           [ for w in panelState.Windows.Value ->
                               Toolkit.taskButton (string w.Id) w.Title w.Focused
                                   (fun () -> onFocusWindow w.Id) ]) ]
-                [ Toolkit.toolButton "notif"
+                [ Toolkit.toolButton "quick"
+                      (dynamic (fun () ->
+                          Volume.revision.Value |> ignore
+                          let net = if SystemState.NetworkState = "" then "" else SystemState.NetworkState + "  "
+                          let bat = match SystemState.Battery with Some(p,_) -> sprintf "  %d%%" p | None -> ""
+                          Toolkit.dim (sprintf "%s♪ %s%s" net (Volume.label ()) bat)))
+                      toggleQuick
+                  Toolkit.toolButton "notif"
                       (dynamic (fun () ->
                           Composit.Applets.Toasts.revision.Value |> ignore
                           let n = Composit.Applets.Toasts.historyCount ()
                           if Composit.Applets.Toasts.dnd.Value then Toolkit.dim "DND"
-                          elif n > 0 then Toolkit.labelBold (sprintf "● %d" n)
+                          elif n > 0 then Toolkit.labelBold (sprintf "• %d" n)
                           else Toolkit.dim "○"))
                       toggleNotif
-                  Toolkit.label panelState.ClockText.Value ])
+                  Toolkit.toolButton "clock" (Toolkit.label panelState.ClockText.Value) toggleQuick ])
 
     /// The start-menu content: scrollable .desktop app list + a session section,
     /// themed natively. Shared by the popup and the snapshot harness.
@@ -452,6 +479,57 @@ module DesktopPanel =
                 Toolkit.frame true (Toolkit.theme ()).PanelBg
                     (pad 6.0 (sizedW 340.0 (Composit.Applets.Toasts.centerView ())))
             else empty)
+
+    let private cycleTheme () =
+        let cur = (Toolkit.theme ()).Name
+        let themes = Composit.Shell.Theme.allThemes
+        let idx = themes |> List.tryFindIndex (fun t -> t.Name = cur) |> Option.defaultValue -1
+        Composit.Shell.Theme.setTheme themes.[(idx + 1) % themes.Length]
+
+    /// A month calendar with today highlighted.
+    let private calendarWidget () : Widget =
+        let now = DateTime.Now
+        let first = DateTime(now.Year, now.Month, 1)
+        let lead = int first.DayOfWeek                 // 0=Sun … 6=Sat
+        let days = DateTime.DaysInMonth(now.Year, now.Month)
+        let cell (w: Widget) = sizedW 30.0 (center w)
+        let header = rowSpaced 1.0 [ for d in [ "Su"; "Mo"; "Tu"; "We"; "Th"; "Fr"; "Sa" ] -> cell (Toolkit.caption d) ]
+        let cells =
+            [ for _ in 1 .. lead -> cell empty ]
+            @ [ for d in 1 .. days ->
+                  let s = string d
+                  cell (if d = now.Day then Toolkit.labelBold s else Toolkit.label s) ]
+        let rows = cells |> List.chunkBySize 7 |> List.map (rowSpaced 1.0)
+        Toolkit.vstack 2.0 ([ Toolkit.labelBold (now.ToString("dddd, MMMM d")); header ] @ rows)
+
+    /// Quick-settings (control center) content — calendar, volume, DND, theme, power.
+    /// Public so the snapshot harness can render it without the popup gate.
+    let quickContent () : Widget =
+        dynamic (fun () ->
+            Volume.revision.Value |> ignore
+            let t = Toolkit.theme ()
+            Toolkit.frame true t.PanelBg
+                (pad 10.0 (sizedW 290.0
+                    (Toolkit.vstack 7.0
+                        [ calendarWidget ()
+                          Toolkit.separator
+                          rowSpaced 6.0
+                              [ Toolkit.button "–" Volume.down
+                                sizedW 120.0 (progressBar (float Volume.Percent / 100.0) (if Volume.Muted then t.TextDimColor else t.PrimaryColor))
+                                Toolkit.button "+" Volume.up
+                                Toolkit.button (if Volume.Muted then "Unmute" else "Mute") Volume.toggleMute ]
+                          clickable (fun () -> Composit.Applets.Toasts.toggleDnd ())
+                              (Toolkit.toggleRow "Do Not Disturb" Composit.Applets.Toasts.dnd.Value)
+                          rowSpaced 8.0 [ Toolkit.label "Theme"; Toolkit.button t.Name cycleTheme ]
+                          Toolkit.separator
+                          rowSpaced 6.0
+                              [ Toolkit.button "Lock" (fun () -> closeQuick (); onLock ())
+                                Toolkit.button "Suspend" (fun () -> closeQuick (); onSuspend ())
+                                Toolkit.button "Power Off" (fun () -> closeQuick (); onPowerOff ()) ] ]))))
+
+    /// Quick-settings popup builder (gated by quickOpen).
+    let quickView () =
+        dynamic (fun () -> if quickOpen.Value then quickContent () else empty)
 
 /// Create a desktop panel window (full width, at top of screen)
 let createDesktopPanel screenWidth =
@@ -493,11 +571,27 @@ let createNotifPopup screenWidth =
     DesktopPanel.notifWindow <- Some w
     w
 
+/// Create the quick-settings (control center) popup, right-aligned below the panel.
+let createQuickPopup screenWidth =
+    let w = {
+        Title = "Quick Settings"
+        X = max 0 (screenWidth - 312); Y = 36
+        Width = 312; Height = 0  // starts hidden
+        Visible = true
+        Builder = fun () -> dynamic DesktopPanel.quickView
+        NeedsRedraw = true
+        DecorationTheme = None
+    }
+    DesktopPanel.quickWindow <- Some w
+    w
+
 /// System Settings — a native scenegraph applet (Network / Power / System tabs),
 /// themed via the toolkit. Data comes from Composit.Applets.SystemState, which
 /// the Session layer fills from NetworkManager / UPower over D-Bus.
 module SystemSettings =
     let private activeTab = signal 0
+    /// Select a tab by index (used by the snapshot harness).
+    let setTab (i: int) = activeTab.Value <- i
 
     let private friendlyKind (k: string) =
         match k with
@@ -523,29 +617,60 @@ module SystemSettings =
                   yield Toolkit.infoRow "Status" st
               | None -> yield Toolkit.infoRow "Power" "AC (no battery)" ]
 
+    let private soundPane () : Widget =
+        dynamic (fun () ->
+            Volume.revision.Value |> ignore  // re-render on volume change
+            let t = Toolkit.theme ()
+            Toolkit.vstack 6.0
+                [ Toolkit.infoRow "Output" (if Volume.Muted then "Muted" else sprintf "%d%%" Volume.Percent)
+                  progressBar (float Volume.Percent / 100.0) (if Volume.Muted then t.TextDimColor else t.PrimaryColor)
+                  rowSpaced 6.0
+                      [ Toolkit.button "–" Volume.down
+                        Toolkit.button "+" Volume.up
+                        Toolkit.button (if Volume.Muted then "Unmute" else "Mute") Volume.toggleMute ] ])
+
+    let private appearancePane () : Widget =
+        dynamic (fun () ->
+            let cur = (Toolkit.theme ()).Name
+            Toolkit.vstack 1.0
+                [ yield Toolkit.sectionLabel "Theme"
+                  for th in Composit.Shell.Theme.allThemes ->
+                      let active = th.Name = cur
+                      Toolkit.menuItem ("apth:" + th.Name)
+                          (if active then Toolkit.labelBold ("• " + th.Name) else Toolkit.label ("   " + th.Name))
+                          (fun () -> Composit.Shell.Theme.setTheme th) ])
+
     let private systemPane () : Widget =
         Toolkit.vstack 3.0
             [ Toolkit.infoRow "Host" SystemState.Hostname
               Toolkit.infoRow "Compositor" "Composit 0.1 (F# Wayland)"
               Toolkit.infoRow "Theme" (Toolkit.theme ()).Name ]
 
-    let private tab (i: int) (name: string) : Widget =
-        Toolkit.taskButton ("settab" + name) name (activeTab.Value = i) (fun () -> activeTab.Value <- i)
+    let private tab (i: int) (name: string) (onSelect: unit -> unit) : Widget =
+        Toolkit.taskButton ("settab" + name) name (activeTab.Value = i)
+            (fun () -> activeTab.Value <- i; onSelect ())
 
     let view () : Widget =
         dynamic (fun () ->
             Toolkit.vstack 8.0
-                [ rowSpaced 4.0 [ tab 0 "Network"; tab 1 "Power"; tab 2 "System" ]
+                [ rowSpaced 3.0
+                      [ tab 0 "Network" ignore
+                        tab 1 "Sound" Volume.refresh
+                        tab 2 "Theme" ignore
+                        tab 3 "Power" ignore
+                        tab 4 "System" ignore ]
                   Toolkit.separator
                   (match activeTab.Value with
                    | 0 -> networkPane ()
-                   | 1 -> powerPane ()
+                   | 1 -> soundPane ()
+                   | 2 -> appearancePane ()
+                   | 3 -> powerPane ()
                    | _ -> systemPane ()) ])
 
 let createSystemSettingsWindow x y =
     { Title = "System Settings"
       X = x; Y = y
-      Width = 300; Height = 240
+      Width = 420; Height = 300
       Visible = true
       Builder = fun () -> dynamic SystemSettings.view
       NeedsRedraw = true
