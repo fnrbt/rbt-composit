@@ -479,6 +479,21 @@ module DesktopPanel =
                     Toolkit.taskButton (sprintf "ws%d" i) (string (i + 1)) (i = cur)
                         (fun () -> onSwitchWorkspace i) ])
 
+    /// System tray (StatusNotifierItems): an icon (or short text) per item,
+    /// click → Activate. Fed by the session's StatusNotifierWatcher/Host.
+    let private trayView () : Widget =
+        dynamic (fun () ->
+            Composit.Applets.Tray.revision.Value |> ignore
+            rowSpaced 5.0
+                [ for it in Composit.Applets.Tray.Items ->
+                    let content =
+                        match it.Icon with
+                        | Some fb -> sizedW 18.0 (sizedH 18.0 (image fb))
+                        | None ->
+                            let s = if it.Title <> "" then it.Title else it.Id
+                            Toolkit.dim (if s.Length > 6 then s.Substring(0, 6) else s)
+                    clickable (fun () -> Composit.Applets.Tray.onActivate it.Service) content ])
+
     let view () =
         dynamic (fun () ->
             Toolkit.panelBar 36.0
@@ -489,7 +504,8 @@ module DesktopPanel =
                           [ for w in panelState.Windows.Value ->
                               Toolkit.taskButton (string w.Id) w.Title w.Focused
                                   (fun () -> onFocusWindow w.Id) ]) ]
-                [ Toolkit.toolButton "quick"
+                [ trayView ()
+                  Toolkit.toolButton "quick"
                       (dynamic (fun () ->
                           Volume.revision.Value |> ignore
                           let net = if SystemState.NetworkState = "" then "" else SystemState.NetworkState + "  "

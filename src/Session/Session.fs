@@ -13,6 +13,7 @@
 module Composit.Session
 
 open Composit.EventLoop
+open Composit.Dbus.Types
 open Composit.Dbus.Connection
 open Composit.Freedesktop
 
@@ -88,6 +89,18 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
          | Ok 1u -> printfn "[session] Secret Service (keyring) ready — primary owner"
          | Ok _ -> printfn "[session] Secret Service exported (another keyring owns the well-known name)"
          | Error e -> printfn "[session] secrets name: %s" e)
+        // org.kde.StatusNotifierWatcher — system tray; items render in the panel.
+        (match session.RequestName StatusNotifier.WatcherName with
+         | Ok 1u ->
+             let watcher = StatusNotifier.Server(session, fun items -> Composit.Applets.Tray.update items)
+             Composit.Applets.Tray.onActivate <- fun service -> watcher.Activate service
+             session.OnSignal(Some "org.freedesktop.DBus", Some "NameOwnerChanged", fun sigMsg ->
+                 match sigMsg.Body with
+                 | [ DStr name; DStr _old; DStr newOwner ] when newOwner = "" -> watcher.OwnerLost name
+                 | _ -> ())
+             printfn "[session] StatusNotifierWatcher (system tray) ready"
+         | Ok _ -> printfn "[session] StatusNotifierWatcher: another tray owns the name"
+         | Error e -> printfn "[session] tray name: %s" e)
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"
