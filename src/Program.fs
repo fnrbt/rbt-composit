@@ -5785,7 +5785,10 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | Some sw ->
                 setFocus server (Some sw)
                 raiseSceneWindow server sw
-            | None -> ()
+            | None ->
+                // Not in the live stack → a minimized window clicked in the taskbar.
+                if server.HiddenWindows |> List.exists (fun sw -> SceneWindow.id sw = id) then
+                    restoreHiddenWindow server id
 
         Composit.Shell.Apps.DesktopPanel.onCloseWindow <- fun id ->
             printfn "[panel] Close window %d" id
@@ -6369,8 +6372,13 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             if not noPanel then
                 let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
                 let windowInfos =
-                    server.SceneStack
-                    |> List.filter (isOnCurrentWorkspace server)
+                    // Live windows on this workspace, then this workspace's minimized
+                    // ones (clicking a minimized taskbar entry restores it).
+                    let visible = server.SceneStack |> List.filter (isOnCurrentWorkspace server)
+                    let minimized =
+                        server.HiddenWindows
+                        |> List.filter (fun sw -> workspaceOf server sw = server.CurrentWorkspace)
+                    (visible @ minimized)
                     |> List.map (fun sw ->
                         let swId = SceneWindow.id sw
                         let appId =
