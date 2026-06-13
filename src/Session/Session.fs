@@ -58,6 +58,9 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
             settingsSrv.EmitColorScheme ()
             settingsSrv.EmitAccent ()
         printfn "[session] portal Settings backend ready (color-scheme=%d)" (colorScheme ())
+        // org.freedesktop.impl.portal.OpenURI — open links/files in the default app.
+        PortalOpenURI.Server(session) |> ignore
+        printfn "[session] portal OpenURI backend ready"
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"
