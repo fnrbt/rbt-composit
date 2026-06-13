@@ -65,6 +65,10 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         // org.freedesktop.impl.portal.OpenURI — open links/files in the default app.
         PortalOpenURI.Server(session) |> ignore
         printfn "[session] portal OpenURI backend ready"
+        // org.freedesktop.impl.portal.FileChooser — Open/Save dialogs (builtin UI).
+        PortalFileChooser.Server(session, fun (title, save, name) cont ->
+            Composit.Desktop.Ports.requestFileChooser title save name cont) |> ignore
+        printfn "[session] portal FileChooser backend ready"
         // org.freedesktop.ScreenSaver + PowerManagement.Inhibit — keep-awake.
         (match session.RequestName Inhibit.ScreenSaverName with Ok _ -> () | Error e -> printfn "[session] ScreenSaver name: %s" e)
         (match session.RequestName Inhibit.PowerName with Ok _ -> () | Error e -> printfn "[session] PowerManagement name: %s" e)

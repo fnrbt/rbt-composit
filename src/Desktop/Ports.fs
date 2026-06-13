@@ -61,3 +61,9 @@ let mutable current: DesktopPorts = defaults
 /// (PNG), returning success. Program.fs sets this; the portal Screenshot backend
 /// calls it. Default fails until wired.
 let mutable captureScreenshot: string -> bool = fun _ -> false
+
+/// Inbound (Session → Core): show the file-chooser dialog. Args: title, saveMode,
+/// suggestedName, and a continuation given the chosen file:// URIs (None = cancel).
+/// The portal FileChooser backend calls this; default cancels immediately.
+let mutable requestFileChooser: string -> bool -> string -> (string list option -> unit) -> unit =
+    fun _ _ _ cont -> cont None
