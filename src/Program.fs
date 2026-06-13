@@ -5558,6 +5558,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         argv |> Array.tryFindIndex ((=) "--test-control-port")
         |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
     let noPanel = argv |> Array.contains "--no-panel"
+    // Restore persisted preferences only once the user has saved some (so a fresh
+    // install keeps its default theme). Future changes persist via onChanged hooks;
+    // a --theme arg below still overrides (and persists).
+    if Composit.Applets.Config.load () then
+        match Composit.Shell.Theme.themeByName Composit.Applets.Config.Current.Theme with
+        | Some t -> Composit.Shell.Theme.setTheme t; WindowDecorations.syncFromTheme ()
+        | None -> ()
+        Composit.Applets.Toasts.setDnd Composit.Applets.Config.Current.Dnd
+    Composit.Shell.Theme.onChanged <- fun t -> Composit.Applets.Config.setTheme t.Name
+    Composit.Applets.Toasts.onDndChanged <- fun v -> Composit.Applets.Config.setDnd v
+
     // --theme <name> picks the startup theme (BeOS, Modern, Amber, Slate, Neon,
     // Motif, wm2). Falls through silently if the name doesn't match a registered
     // theme.
