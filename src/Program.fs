@@ -168,6 +168,9 @@ type Server = {
     mutable XwaylandClient: Client option
     /// Synthetic toplevel Uid → the X11 window it represents (for close/focus bridging).
     XwaylandToplevels: System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>
+    /// Toplevel Uid → pre-tile geometry (x,y,w,h), so Super+Down can restore a
+    /// snapped/maximized window to where it was before tiling.
+    WindowTileMemory: System.Collections.Generic.Dictionary<int, int * int * int * int>
     /// Currently focused window (scene-level focus)
     mutable FocusedWindow: SceneWindow option
     /// Auto-placement offset for new windows
@@ -3550,6 +3553,56 @@ let raiseSceneWindow (server: Server) (sw: SceneWindow) =
             tl :: (server.CompositorState.Toplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, tl))))
     | BuiltinWindow _ -> ()
 
+/// Send a configure asking a toplevel to adopt (w,h) and place it at (x,y).
+/// `maximize` adds the Maximized state (clients drop their drop-shadow/SSD margins).
+let private configureToplevelGeometry (server: Server) (toplevel: XdgToplevel) (x: int) (y: int) (w: int) (h: int) (maximize: bool) =
+    toplevel.X <- x
+    toplevel.Y <- y
+    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
+    | Some client ->
+        let serial = CompositorState.nextSerial server.CompositorState
+        toplevel.XdgSurface.ConfigureSerial <- serial
+        toplevel.States <-
+            if maximize then toplevel.States.Add(XdgToplevelState.Maximized)
+            else toplevel.States.Remove(XdgToplevelState.Maximized)
+        let statesArray = toplevel.States |> Set.toArray
+        let mutable off = 0
+        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id w h statesArray
+        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
+        client.SendOffset <- off
+        if client.SendOffset > 0 then flushClient client
+    | None -> ()
+
+/// Tile/snap the focused Wayland toplevel within the work area (below the panel).
+/// dir: "left" | "right" | "top" | "bottom" | "max" | "restore".
+let snapFocusedWindow (server: Server) (dir: string) =
+    match server.FocusedWindow with
+    | Some (WaylandWindow toplevel) ->
+        let top = if server.PanelWindow.IsSome then 36 else 0
+        let sw = server.ScreenWidth
+        let sh = server.ScreenHeight - top
+        let halfW = sw / 2
+        let halfH = sh / 2
+        if dir = "restore" then
+            match server.WindowTileMemory.TryGetValue toplevel.Uid with
+            | true, (rx, ry, rw, rh) ->
+                server.WindowTileMemory.Remove toplevel.Uid |> ignore
+                configureToplevelGeometry server toplevel rx ry rw rh false
+            | _ -> ()
+        else
+            // Remember pre-tile geometry once, so restore returns the original frame.
+            if not (server.WindowTileMemory.ContainsKey toplevel.Uid) then
+                server.WindowTileMemory.[toplevel.Uid] <- (toplevel.X, toplevel.Y, toplevel.Width, toplevel.Height)
+            let (x, y, w, h, isMax) =
+                match dir with
+                | "left"   -> 0, top, halfW, sh, false
+                | "right"  -> halfW, top, sw - halfW, sh, false
+                | "top"    -> 0, top, sw, halfH, false
+                | "bottom" -> 0, top + halfH, sw, sh - halfH, false
+                | _        -> 0, top, sw, sh, true
+            configureToplevelGeometry server toplevel x y w h isMax
+    | _ -> ()
+
 /// Sync SceneStack with newly-mapped / unmapped Wayland toplevels.
 /// Call once per frame before rendering.
 let syncSceneStack (server: Server) =
@@ -3717,6 +3770,18 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
                 | Some c -> sendToplevelClose c tl; (if c.SendOffset > 0 then flushClient c); consumed <- true
                 | None -> ()
             | None -> ()
+        | None -> ()
+    // Super+Arrows: tile the focused window (left/right half, maximize, restore).
+    if not consumed && pressed && server.SuperPressed then
+        let dir =
+            match keycode with
+            | 105u -> Some "left"
+            | 106u -> Some "right"
+            | 103u -> Some "max"
+            | 108u -> Some "restore"
+            | _ -> None
+        match dir with
+        | Some d -> snapFocusedWindow server d; consumed <- true
         | None -> ()
     // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
     // master without VT_PROCESS handling, so the kernel can't switch consoles under
@@ -4663,23 +4728,19 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
                     match sw with
                     | WaylandWindow toplevel ->
                         printfn "[decoration] Maximize button clicked for '%s'" toplevel.Title
-                        let isMaximized = toplevel.States.Contains(XdgToplevelState.Maximized)
-                        if isMaximized then
-                            toplevel.States <- toplevel.States.Remove(XdgToplevelState.Maximized)
+                        if toplevel.States.Contains(XdgToplevelState.Maximized) then
+                            // Restore to the remembered pre-maximize frame (or just drop the state).
+                            match server.WindowTileMemory.TryGetValue toplevel.Uid with
+                            | true, (rx, ry, rw, rh) ->
+                                server.WindowTileMemory.Remove toplevel.Uid |> ignore
+                                configureToplevelGeometry server toplevel rx ry rw rh false
+                            | _ ->
+                                configureToplevelGeometry server toplevel toplevel.X toplevel.Y toplevel.Width toplevel.Height false
                         else
-                            toplevel.States <- toplevel.States.Add(XdgToplevelState.Maximized)
-                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                        | Some client ->
-                            let serial = CompositorState.nextSerial server.CompositorState
-                            toplevel.XdgSurface.ConfigureSerial <- serial
-                            let statesArray = toplevel.States |> Set.toArray
-                            let mutable off = 0
-                            off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id toplevel.Width toplevel.Height statesArray
-                            off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-                            client.SendOffset <- off
-                            if client.SendOffset > 0 then
-                                flushClient client
-                        | None -> ()
+                            let top = if server.PanelWindow.IsSome then 36 else 0
+                            if not (server.WindowTileMemory.ContainsKey toplevel.Uid) then
+                                server.WindowTileMemory.[toplevel.Uid] <- (toplevel.X, toplevel.Y, toplevel.Width, toplevel.Height)
+                            configureToplevelGeometry server toplevel 0 top server.ScreenWidth (server.ScreenHeight - top) true
                     | BuiltinWindow _ -> ()
 
                 | WindowDecorations.MinimizeButton ->
@@ -5544,6 +5605,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             QuickWindow = None
             XwaylandClient = None
             XwaylandToplevels = System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>()
+            WindowTileMemory = System.Collections.Generic.Dictionary<int, int * int * int * int>()
             FocusedWindow = None
             NextPlacementX = 100
             NextPlacementY = 100
