@@ -403,9 +403,13 @@ let setUiTheme (theme: Theme) =
 let setDefaultDecorationTheme (theme: Theme) =
     runtime.DefaultDecorationTheme <- theme
 
+/// Fired after the active theme changes, so the session can persist the choice.
+let mutable onChanged : Theme -> unit = ignore
+
 let setTheme (theme: Theme) =
     setUiTheme theme
     setDefaultDecorationTheme theme
+    onChanged theme
 
 let clearDecorationRules () =
     runtime.DecorationRules.Clear()

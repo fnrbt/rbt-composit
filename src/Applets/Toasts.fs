@@ -36,7 +36,11 @@ let dnd = signal false
 let revision = signal 0
 let private historyRev = revision
 
-let toggleDnd () = dnd.Value <- not dnd.Value
+/// Fired when DND is toggled by the user (so the session can persist it).
+let mutable onDndChanged : bool -> unit = ignore
+let toggleDnd () = dnd.Value <- not dnd.Value; onDndChanged dnd.Value
+/// Set DND without firing onDndChanged (used when restoring saved settings).
+let setDnd (v: bool) = dnd.Value <- v
 
 /// Enqueue a notification: always logged to history; shown as a toast unless DND.
 let push (appName: string) (summary: string) (body: string) =
