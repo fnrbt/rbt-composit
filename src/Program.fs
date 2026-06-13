@@ -3603,34 +3603,37 @@ let private configureToplevelGeometry (server: Server) (toplevel: XdgToplevel) (
         if client.SendOffset > 0 then flushClient client
     | None -> ()
 
-/// Tile/snap the focused Wayland toplevel within the work area (below the panel).
+/// Tile/snap a specific Wayland toplevel within the work area (below the panel).
 /// dir: "left" | "right" | "top" | "bottom" | "max" | "restore".
+let snapToplevel (server: Server) (toplevel: XdgToplevel) (dir: string) =
+    let top = if server.PanelWindow.IsSome then 36 else 0
+    let sw = server.ScreenWidth
+    let sh = server.ScreenHeight - top
+    let halfW = sw / 2
+    let halfH = sh / 2
+    if dir = "restore" then
+        match server.WindowTileMemory.TryGetValue toplevel.Uid with
+        | true, (rx, ry, rw, rh) ->
+            server.WindowTileMemory.Remove toplevel.Uid |> ignore
+            configureToplevelGeometry server toplevel rx ry rw rh false
+        | _ -> ()
+    else
+        // Remember pre-tile geometry once, so restore returns the original frame.
+        if not (server.WindowTileMemory.ContainsKey toplevel.Uid) then
+            server.WindowTileMemory.[toplevel.Uid] <- (toplevel.X, toplevel.Y, toplevel.Width, toplevel.Height)
+        let (x, y, w, h, isMax) =
+            match dir with
+            | "left"   -> 0, top, halfW, sh, false
+            | "right"  -> halfW, top, sw - halfW, sh, false
+            | "top"    -> 0, top, sw, halfH, false
+            | "bottom" -> 0, top + halfH, sw, sh - halfH, false
+            | _        -> 0, top, sw, sh, true
+        configureToplevelGeometry server toplevel x y w h isMax
+
+/// Tile/snap the focused Wayland toplevel (keyboard path).
 let snapFocusedWindow (server: Server) (dir: string) =
     match server.FocusedWindow with
-    | Some (WaylandWindow toplevel) ->
-        let top = if server.PanelWindow.IsSome then 36 else 0
-        let sw = server.ScreenWidth
-        let sh = server.ScreenHeight - top
-        let halfW = sw / 2
-        let halfH = sh / 2
-        if dir = "restore" then
-            match server.WindowTileMemory.TryGetValue toplevel.Uid with
-            | true, (rx, ry, rw, rh) ->
-                server.WindowTileMemory.Remove toplevel.Uid |> ignore
-                configureToplevelGeometry server toplevel rx ry rw rh false
-            | _ -> ()
-        else
-            // Remember pre-tile geometry once, so restore returns the original frame.
-            if not (server.WindowTileMemory.ContainsKey toplevel.Uid) then
-                server.WindowTileMemory.[toplevel.Uid] <- (toplevel.X, toplevel.Y, toplevel.Width, toplevel.Height)
-            let (x, y, w, h, isMax) =
-                match dir with
-                | "left"   -> 0, top, halfW, sh, false
-                | "right"  -> halfW, top, sw - halfW, sh, false
-                | "top"    -> 0, top, sw, halfH, false
-                | "bottom" -> 0, top + halfH, sw, sh - halfH, false
-                | _        -> 0, top, sw, sh, true
-            configureToplevelGeometry server toplevel x y w h isMax
+    | Some (WaylandWindow toplevel) -> snapToplevel server toplevel dir
     | _ -> ()
 
 /// Grab the whole screen to a timestamped PNG under ~/Pictures (falling back to
@@ -3869,6 +3872,13 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     if not consumed && pressed && (keycode = 99u || keycode = 210u) then
         captureScreenshot server
         consumed <- true
+    // Media keys: adjust the default sink (work regardless of focus).
+    if not consumed && pressed then
+        match keycode with
+        | 115u -> Composit.Applets.Volume.up (); consumed <- true       // XF86AudioRaiseVolume
+        | 114u -> Composit.Applets.Volume.down (); consumed <- true     // XF86AudioLowerVolume
+        | 113u -> Composit.Applets.Volume.toggleMute (); consumed <- true // XF86AudioMute
+        | _ -> ()
     // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
     // master without VT_PROCESS handling, so the kernel can't switch consoles under
     // us — exiting (which drops master and lets fbcon restore) is the escape hatch.
@@ -4706,6 +4716,11 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
             | MoveGrab(toplevel, _, _, _, _) ->
                 printfn "[grab] Ended move grab for toplevel %d" toplevel.Id
                 server.Grab <- NoGrab
+                // Aero-style edge snap: dropped against a screen edge tiles there.
+                let m = 8.0
+                if server.PointerX <= m then snapToplevel server toplevel "left"
+                elif server.PointerX >= float server.ScreenWidth - m then snapToplevel server toplevel "right"
+                elif server.PointerY <= float 36 + m then snapToplevel server toplevel "max"
             | ResizeGrab(toplevel, _, _, _, _, _) ->
                 printfn "[grab] Ended resize grab for toplevel %d" toplevel.Id
                 server.Grab <- NoGrab
