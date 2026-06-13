@@ -758,6 +758,7 @@ type WlObject =
     | DmabufFeedbackObj  // zwp_linux_dmabuf_feedback_v1 (v4): write-only, client may destroy
     | XwaylandShell      // xwayland_shell_v1 global (Xwayland surface association)
     | XwaylandSurfaceObj of WlSurface  // xwayland_surface_v1 role; carries its wl_surface
+    | Presentation       // wp_presentation global (presentation-time)
     // Idle Inhibit
     | IdleInhibitManager
     | IdleInhibitorObj of WlIdleInhibitor
@@ -978,6 +979,9 @@ type CompositorState = {
     XwaylandSurfaceSerials: System.Collections.Generic.Dictionary<uint64, WlSurface>
     /// Fired when a set_serial arrives, so the X11 WM half can complete a pending match.
     mutable OnXwaylandSerial: uint64 -> unit
+    /// wp_presentation: pending feedback objects, (target surface, feedback object id).
+    /// Fired (presented) once at the next frame, then cleared (one-shot per spec).
+    mutable PresentationFeedbacks: (WlSurface * uint32) list
     /// Next buffer ID for dmabuf-created buffers
     mutable NextBufferId: uint32
     // Text Input
@@ -1055,6 +1059,7 @@ module CompositorState =
         DmabufMainDevice = None
         XwaylandSurfaceSerials = System.Collections.Generic.Dictionary<uint64, WlSurface>()
         OnXwaylandSerial = ignore
+        PresentationFeedbacks = []
         NextBufferId = 0x10000u  // Start high to avoid conflicts with client object IDs
         // Text Input
         TextInputs = []
@@ -1252,6 +1257,26 @@ module Events =
     let shmFormat (buf: byte[]) offset shmId format =
         let off = writeHeader buf offset shmId 12 0
         writeUint32 buf off format
+
+    /// wp_presentation.clock_id (opcode 0) — which clock the timestamps use.
+    let presentationClockId (buf: byte[]) offset presentationId clkId =
+        let off = writeHeader buf offset presentationId 12 0
+        writeUint32 buf off clkId
+
+    /// wp_presentation_feedback.presented (opcode 1)
+    let presentationPresented (buf: byte[]) offset fbId tvSecHi tvSecLo tvNsec refresh seqHi seqLo flags =
+        let off = writeHeader buf offset fbId 36 1
+        let off = writeUint32 buf off tvSecHi
+        let off = writeUint32 buf off tvSecLo
+        let off = writeUint32 buf off tvNsec
+        let off = writeUint32 buf off refresh
+        let off = writeUint32 buf off seqHi
+        let off = writeUint32 buf off seqLo
+        writeUint32 buf off flags
+
+    /// wp_presentation_feedback.discarded (opcode 2)
+    let presentationDiscarded (buf: byte[]) offset fbId =
+        writeHeader buf offset fbId 8 2
 
     /// wl_buffer.release (opcode 0)
     let bufferRelease (buf: byte[]) offset bufferId =
@@ -1860,6 +1885,8 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 28u "ext_session_lock_manager_v1" 1u
         // Xwayland surface association (race-free; Xwayland 24.1 prefers it over WL_SURFACE_ID).
         off <- Events.registryGlobal client.SendBuffer off registryId 29u "xwayland_shell_v1" 1u
+        // presentation-time (vsync feedback for mpv/games/toolkits).
+        off <- Events.registryGlobal client.SendBuffer off registryId 30u "wp_presentation" 1u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1934,6 +1961,10 @@ module Handlers =
             client.Objects <- client.Objects.Add(newId, LayerShell)
         | "xwayland_shell_v1" ->
             client.Objects <- client.Objects.Add(newId, XwaylandShell)
+        | "wp_presentation" ->
+            client.Objects <- client.Objects.Add(newId, Presentation)
+            // Tell the client our timestamps are CLOCK_MONOTONIC (1).
+            client.SendOffset <- Events.presentationClockId client.SendBuffer 0 newId 1u
         | "wp_fractional_scale_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, FractionalScaleManager)
         | "zwp_text_input_manager_v3" ->
@@ -2769,6 +2800,15 @@ module Handlers =
         state.XwaylandSurfaceSerials.[serial] <- surface
         printfn "[proto] xwayland_surface_v1.set_serial %u" serial
         state.OnXwaylandSerial serial
+
+    /// wp_presentation.feedback(surface, callback) — register a one-shot feedback
+    /// object to fire `presented` at the surface's next frame.
+    let presentationFeedback (client: Client) (state: CompositorState) payload off =
+        let surfId, off = readUint32 payload off
+        let fbId, _ = readUint32 payload off
+        match client.Objects.TryFind surfId with
+        | Some (Surface surface) -> state.PresentationFeedbacks <- (surface, fbId) :: state.PresentationFeedbacks
+        | _ -> ()
 
     /// zwp_linux_buffer_params_v1.add (opcode 0) - fd comes from client
     let linuxBufferParamsAdd (client: Client) (state: CompositorState) objectId payload off fd =
@@ -4022,6 +4062,13 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 1us -> client.Objects <- client.Objects.Remove objectId
             | _ -> printfn "[proto] Unknown xwayland_surface_v1 opcode %d" opcode
 
+        | Presentation ->
+            // wp_presentation: destroy=0, feedback(surface, callback)=1
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId
+            | 1us -> Handlers.presentationFeedback client state payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_presentation opcode %d" opcode
+
         | LinuxBufferParams _ ->
             // zwp_linux_buffer_params_v1 requests: destroy=0, add=1, create=2, create_immed=3
             match opcode with
@@ -4277,6 +4324,26 @@ let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) 
                 surface.Current.FrameCallbacks <- []
         | _ -> ()
     client.SendOffset <- offset
+
+/// Fire wp_presentation_feedback.presented for this client's pending feedbacks
+/// (one-shot per the spec). Appends after sendFrameCallbacks (same SendBuffer);
+/// the caller's flush sends both. `seq` is the frame sequence (FrameCount).
+let sendPresentationFeedback (client: Client) (state: CompositorState) (seq: uint64) =
+    if not (List.isEmpty state.PresentationFeedbacks) then
+        let nowNs = uint64 (System.Diagnostics.Stopwatch.GetTimestamp())   // CLOCK_MONOTONIC ns
+        let sec = nowNs / 1_000_000_000UL
+        let nsec = uint32 (nowNs % 1_000_000_000UL)
+        let mutable offset = client.SendOffset
+        let kept = System.Collections.Generic.List<WlSurface * uint32>()
+        for (surf, fbId) in state.PresentationFeedbacks do
+            match client.Objects.TryFind(surf.Id) with
+            | Some (Surface s) when obj.ReferenceEquals(s, surf) ->
+                offset <- Events.presentationPresented client.SendBuffer offset fbId
+                            (uint32 (sec >>> 32)) (uint32 (sec &&& 0xFFFFFFFFUL)) nsec 16_666_666u
+                            (uint32 (seq >>> 32)) (uint32 (seq &&& 0xFFFFFFFFUL)) 0u
+            | _ -> kept.Add((surf, fbId))   // another client's feedback — leave it
+        client.SendOffset <- offset
+        state.PresentationFeedbacks <- List.ofSeq kept
 
 // ============================================================================
 // Input Event Handling
