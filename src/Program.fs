@@ -3603,6 +3603,22 @@ let snapFocusedWindow (server: Server) (dir: string) =
             configureToplevelGeometry server toplevel x y w h isMax
     | _ -> ()
 
+/// Grab the whole screen to a timestamped PNG under ~/Pictures (falling back to
+/// $HOME), and toast where it landed. Wired to PrintScreen and the quick menu.
+let captureScreenshot (server: Server) =
+    try
+        let home = System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile)
+        let pics = System.IO.Path.Combine(home, "Pictures")
+        let dir = if System.IO.Directory.Exists pics then pics else home
+        let stamp = System.DateTime.Now.ToString("yyyyMMdd-HHmmss")
+        let path = System.IO.Path.Combine(dir, sprintf "Screenshot-%s.png" stamp)
+        screenshotToPng server path
+        printfn "[screenshot] Saved %s" path
+        Composit.Applets.Toasts.push "Screenshot" "Saved to disk" path
+    with ex ->
+        printfn "[screenshot] failed: %s" ex.Message
+        Composit.Applets.Toasts.push "Screenshot" "Failed" ex.Message
+
 /// Sync SceneStack with newly-mapped / unmapped Wayland toplevels.
 /// Call once per frame before rendering.
 let syncSceneStack (server: Server) =
@@ -3783,6 +3799,10 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         match dir with
         | Some d -> snapFocusedWindow server d; consumed <- true
         | None -> ()
+    // PrintScreen: grab the whole screen to ~/Pictures.
+    if not consumed && pressed && (keycode = 99u || keycode = 210u) then
+        captureScreenshot server
+        consumed <- true
     // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
     // master without VT_PROCESS handling, so the kernel can't switch consoles under
     // us — exiting (which drops master and lets fbcon restore) is the escape hatch.
@@ -5714,6 +5734,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             // the session is marked locked (and `loginctl unlock-session` works).
             Composit.Applets.LockScreen.lock ()
             try System.Diagnostics.Process.Start("loginctl", "lock-session") |> ignore with _ -> ()
+
+        Composit.Shell.Apps.DesktopPanel.onScreenshot <- fun () -> captureScreenshot server
 
         // Push captured selection text to web clients (desktop→browser clipboard).
         DataExchange.onClipboardText <- fun text ->
