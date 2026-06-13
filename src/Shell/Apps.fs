@@ -360,6 +360,7 @@ module DesktopPanel =
     let mutable onSuspend: (unit -> unit) = fun () -> ()
     let mutable onReboot: (unit -> unit) = fun () -> ()
     let mutable onPowerOff: (unit -> unit) = fun () -> ()
+    let mutable onScreenshot: (unit -> unit) = fun () -> ()
 
     /// Persistent scroll offset for the app menu.
     let private menuScroll = signal 0.0
@@ -521,6 +522,7 @@ module DesktopPanel =
                           clickable (fun () -> Composit.Applets.Toasts.toggleDnd ())
                               (Toolkit.toggleRow "Do Not Disturb" Composit.Applets.Toasts.dnd.Value)
                           rowSpaced 8.0 [ Toolkit.label "Theme"; Toolkit.button t.Name cycleTheme ]
+                          rowSpaced 8.0 [ Toolkit.label "Screen"; Toolkit.button "Screenshot" (fun () -> closeQuick (); onScreenshot ()) ]
                           Toolkit.separator
                           rowSpaced 6.0
                               [ Toolkit.button "Lock" (fun () -> closeQuick (); onLock ())
