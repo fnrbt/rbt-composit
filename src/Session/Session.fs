@@ -61,6 +61,13 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         // org.freedesktop.impl.portal.OpenURI — open links/files in the default app.
         PortalOpenURI.Server(session) |> ignore
         printfn "[session] portal OpenURI backend ready"
+        // org.freedesktop.ScreenSaver + PowerManagement.Inhibit — keep-awake.
+        (match session.RequestName Inhibit.ScreenSaverName with Ok _ -> () | Error e -> printfn "[session] ScreenSaver name: %s" e)
+        (match session.RequestName Inhibit.PowerName with Ok _ -> () | Error e -> printfn "[session] PowerManagement name: %s" e)
+        Inhibit.Server(session, fun count ->
+            Composit.Applets.LockScreen.InhibitCount <- count
+            printfn "[session] screensaver inhibitors: %d" count) |> ignore
+        printfn "[session] ScreenSaver/Power inhibit backend ready"
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"
