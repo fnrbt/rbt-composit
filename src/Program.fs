@@ -161,6 +161,8 @@ type Server = {
     mutable LauncherWindow: AppWindow option
     /// Notification-center popup, rendered on top of panel (right-aligned)
     mutable NotifWindow: AppWindow option
+    /// Quick-settings (control center) popup, rendered on top of panel (right-aligned)
+    mutable QuickWindow: AppWindow option
     /// The Wayland client that is Xwayland (tagged via SO_PEERCRED), so its
     /// surfaces can be resolved from WL_SURFACE_ID for the X11 WM half.
     mutable XwaylandClient: Client option
@@ -2817,6 +2819,11 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         | Some notif when notif.Height > 0 -> [ SceneLauncher notif ]
         | _ -> []
 
+    let quickNodes =
+        match server.QuickWindow with
+        | Some quick when quick.Height > 0 -> [ SceneLauncher quick ]
+        | _ -> []
+
     let menuNodes =
         match server.Wm2Menu with
         | Some menu when not menu.Items.IsEmpty ->
@@ -2855,6 +2862,7 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         yield! panelNodes
         yield! launcherNodes
         yield! notifNodes
+        yield! quickNodes
         yield! layerSurfaceNodes server width height LayerShellLayer.Overlay
         yield! menuNodes
         yield! dragNodes
@@ -3814,23 +3822,29 @@ let private tryHandlePanelClick (server: Server) (px: int) (py: int) (pressed: b
     let inBounds (w: AppWindow) = px >= w.X && px < w.X + w.Width && py >= w.Y && py < w.Y + w.Height
     let launcherHit = match server.LauncherWindow with Some lw when lw.Height > 0 -> inBounds lw | _ -> false
     let notifHit = match server.NotifWindow with Some nw when nw.Height > 0 -> inBounds nw | _ -> false
+    let quickHit = match server.QuickWindow with Some qw when qw.Height > 0 -> inBounds qw | _ -> false
     let panelHit = match server.PanelWindow with Some p -> inBounds p | None -> false
+    let popupHit = launcherHit || notifHit || quickHit
     if launcherHit && pressed then
         match server.LauncherWindow with Some lw -> dispatchAppWindowClick lw lw.X lw.Y px py |> ignore | None -> ()
     if notifHit && pressed then
         match server.NotifWindow with Some nw -> dispatchAppWindowClick nw nw.X nw.Y px py |> ignore | None -> ()
-    if panelHit && pressed && not launcherHit && not notifHit then
+    if quickHit && pressed then
+        match server.QuickWindow with Some qw -> dispatchAppWindowClick qw qw.X qw.Y px py |> ignore | None -> ()
+    if panelHit && pressed && not popupHit then
         match server.PanelWindow with
         | Some panel ->
             if dispatchAppWindowClick panel panel.X panel.Y px py then
                 // A panel button may have opened/closed a popup; force a redraw.
                 match server.LauncherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
                 match server.NotifWindow with Some nw -> nw.NeedsRedraw <- true | None -> ()
+                match server.QuickWindow with Some qw -> qw.NeedsRedraw <- true | None -> ()
         | None -> ()
-    if pressed && not panelHit && not launcherHit && not notifHit then
+    if pressed && not panelHit && not popupHit then
         Composit.Shell.Apps.DesktopPanel.closeLauncher()
         Composit.Shell.Apps.DesktopPanel.closeNotif()
-    panelHit || launcherHit || notifHit
+        Composit.Shell.Apps.DesktopPanel.closeQuick()
+    panelHit || popupHit
 
 let private wm2WarpToWindow (server: Server) (sw: SceneWindow) =
     match sceneWindowGeometry sw with
@@ -5509,6 +5523,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             PanelWindow = None
             LauncherWindow = None
             NotifWindow = None
+            QuickWindow = None
             XwaylandClient = None
             XwaylandToplevels = System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>()
             FocusedWindow = None
@@ -5550,6 +5565,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             let notif = createNotifPopup screenW
             server.AppWindows.AddWindow(notif)
             server.NotifWindow <- Some notif
+            let quick = createQuickPopup screenW
+            server.AppWindows.AddWindow(quick)
+            server.QuickWindow <- Some quick
         // Positions are outer-frame origin (same convention as Wayland toplevels)
         let clockWin = createClockWindow 50 (panelH + 10)
         let sysMonWin = createSystemMonitorWindow 50 (panelH + 180)

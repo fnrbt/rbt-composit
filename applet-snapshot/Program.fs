@@ -84,9 +84,13 @@ let main argv =
 
     let menuMode = argv |> Array.contains "menu"
     let notifMode = argv |> Array.contains "notif"
+    let quickMode = argv |> Array.contains "quick"
+    let settingsMode = argv |> Array.contains "settings"
     let w, h =
         if menuMode then 280, 470
         elif notifMode then 360, 420
+        elif quickMode then 330, 420
+        elif settingsMode then 440, 320
         else 360, 380
     Composit.Ui.Layout.initOverlayBounds { X = 0.0; Y = 0.0; Width = float w; Height = float h }
     let backend = Raster.create ()
@@ -101,10 +105,21 @@ let main argv =
             Toasts.push "Updates" "12 packages can be upgraded" "Open the software updater to apply."
             Toolkit.frame true (Toolkit.theme ()).PanelBg
                 (pad 6.0 (sizedW 340.0 (Toasts.centerView ())))
+        elif quickMode then
+            (try Composit.Applets.Volume.refresh () with _ -> ())
+            Composit.Shell.Apps.DesktopPanel.quickContent ()
+        elif settingsMode then
+            // optional trailing tab index, e.g. "settings 1" for the Sound pane
+            (argv |> Array.tryItem (Array.findIndex ((=) "settings") argv + 1)
+             |> Option.bind (fun s -> match System.Int32.TryParse s with true, n -> Some n | _ -> None)
+             |> Option.iter Composit.Shell.Apps.SystemSettings.setTab)
+            (try Composit.Applets.Volume.refresh () with _ -> ())
+            Toolkit.frame true (Toolkit.theme ()).PanelBg (pad 8.0 (Composit.Shell.Apps.SystemSettings.view ()))
         else demo ()
     let widget = Toolkit.frame false (Toolkit.theme ()).DesktopColor (pad 14.0 content)
     let fb = Composit.Ui.Render.renderWithBg bg backend w h widget
-    let outPath = sprintf "/tmp/toolkit-%s%s.png" themeName (if menuMode then "-menu" elif notifMode then "-notif" else "")
+    let suffix = if menuMode then "-menu" elif notifMode then "-notif" elif quickMode then "-quick" elif settingsMode then "-settings" else ""
+    let outPath = sprintf "/tmp/toolkit-%s%s.png" themeName suffix
     Png.save outPath fb.W fb.H fb.Px
     printfn "wrote %s (%dx%d)" outPath fb.W fb.H
     0
