@@ -76,6 +76,14 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         Composit.Desktop.Ports.current <-
             { Composit.Desktop.Ports.current with MediaKey = fun action -> Mpris.command session action }
         printfn "[session] MPRIS media-key routing ready"
+        // org.freedesktop.secrets — a keyring so apps can store credentials. Export
+        // the objects unconditionally; we only become the system keyring if we win
+        // the well-known name (else a real keyring like gnome-keyring stays primary).
+        Secrets.Server(session) |> ignore
+        (match session.RequestName Secrets.Name with
+         | Ok 1u -> printfn "[session] Secret Service (keyring) ready — primary owner"
+         | Ok _ -> printfn "[session] Secret Service exported (another keyring owns the well-known name)"
+         | Error e -> printfn "[session] secrets name: %s" e)
         session.Start(loop)
         conns <- session :: conns
         printfn "[session] notifications service ready"
