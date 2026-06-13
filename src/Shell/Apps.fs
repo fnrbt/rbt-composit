@@ -576,7 +576,10 @@ module DesktopPanel =
             Toolkit.frame true t.PanelBg
                 (pad 10.0 (sizedW 290.0
                     (Toolkit.vstack 7.0
-                        [ calendarWidget ()
+                        [ (let net = if SystemState.NetworkState = "" || SystemState.NetworkState = "unknown" then "Offline" else SystemState.NetworkState
+                           let bat = match SystemState.Battery with Some (p, st) -> sprintf "   ·   %d%% %s" p st | None -> ""
+                           rowSpaced 8.0 [ Toolkit.label "Status"; Toolkit.dim (sprintf "%s%s" net bat) ])
+                          calendarWidget ()
                           Toolkit.separator
                           rowSpaced 6.0
                               [ Toolkit.button "–" Volume.down
