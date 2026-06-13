@@ -86,11 +86,13 @@ let main argv =
     let notifMode = argv |> Array.contains "notif"
     let quickMode = argv |> Array.contains "quick"
     let settingsMode = argv |> Array.contains "settings"
+    let authMode = argv |> Array.contains "auth"
     let w, h =
         if menuMode then 280, 470
         elif notifMode then 360, 420
         elif quickMode then 330, 420
         elif settingsMode then 440, 320
+        elif authMode then 480, 280
         else 360, 380
     Composit.Ui.Layout.initOverlayBounds { X = 0.0; Y = 0.0; Width = float w; Height = float h }
     let backend = Raster.create ()
@@ -115,6 +117,10 @@ let main argv =
              |> Option.iter Composit.Shell.Apps.SystemSettings.setTab)
             (try Composit.Applets.Volume.refresh () with _ -> ())
             Toolkit.frame true (Toolkit.theme ()).PanelBg (pad 8.0 (Composit.Shell.Apps.SystemSettings.view ()))
+        elif authMode then
+            Composit.Applets.AuthPrompt.show "An application is attempting to perform an action that requires privileges." ignore
+            for kc in [ 35u; 23u; 31u ] do Composit.Applets.AuthPrompt.feedKey kc   // type 3 chars → dots
+            Composit.Applets.AuthPrompt.view ()
         else demo ()
     let widget = Toolkit.frame false (Toolkit.theme ()).DesktopColor (pad 14.0 content)
     let fb = Composit.Ui.Render.renderWithBg bg backend w h widget

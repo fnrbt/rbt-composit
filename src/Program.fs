@@ -3072,6 +3072,11 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
                 let widget = Composit.Applets.HelpOverlay.view ()
                 let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
                 ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
+            // Polkit password prompt, floated over the desktop.
+            if Composit.Applets.AuthPrompt.Visible then
+                let widget = Composit.Applets.AuthPrompt.view ()
+                let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
+                ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
 
 /// Raster backend (created once, reused per frame)
 let mutable private rasterBackend : Backend option = None
@@ -3896,6 +3901,10 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     // never reaches apps. Ctrl+Alt+Fn above still escapes on the local DRM seat.
     if not consumed && Composit.Applets.LockScreen.Locked then
         if pressed then Composit.Applets.LockScreen.feedKey keycode
+        consumed <- true
+    // Auth prompt (polkit): while up, every key feeds the password field.
+    if not consumed && Composit.Applets.AuthPrompt.Visible then
+        if pressed then Composit.Applets.AuthPrompt.feedKey keycode
         consumed <- true
     // App launcher type-to-search: while the launcher is open, plain keys (no
     // Super/Ctrl/Alt — those keep their keybinds) feed its search box.
