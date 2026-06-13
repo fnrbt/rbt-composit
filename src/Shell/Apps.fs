@@ -348,6 +348,9 @@ module DesktopPanel =
     /// Mutable callback for launching apps
     let mutable onLaunchApp: (string -> unit) = fun _ -> ()
 
+    /// Live search query for the app launcher (type-to-filter).
+    let launcherSearch = signal ""
+
     /// Mutable callback for window focus
     let mutable onFocusWindow: (int -> unit) = fun _ -> ()
 
@@ -381,6 +384,7 @@ module DesktopPanel =
     let toggleLauncher () =
         let opening = not panelState.LauncherState.IsOpen.Value
         panelState.LauncherState.IsOpen.Value <- opening
+        if opening then launcherSearch.Value <- ""
         match launcherWindow with
         | Some lw ->
             lw.Height <- if opening then 440 else 0
@@ -390,9 +394,50 @@ module DesktopPanel =
     /// Close the launcher popup
     let closeLauncher () =
         panelState.LauncherState.IsOpen.Value <- false
+        launcherSearch.Value <- ""
         match launcherWindow with
         | Some lw -> lw.Height <- 0; lw.NeedsRedraw <- true
         | None -> ()
+
+    let isLauncherOpen () = panelState.LauncherState.IsOpen.Value
+
+    /// .desktop entries matching the current search (case-insensitive substring).
+    let filteredEntries () : DesktopEntries.Entry list =
+        let q = launcherSearch.Value.Trim().ToLowerInvariant()
+        DesktopEntries.load ()
+        |> List.filter (fun e -> q = "" || e.Name.ToLowerInvariant().Contains q)
+
+    /// US-QWERTY evdev scancode → character, for type-to-search.
+    let private charOf (kc: uint32) : char option =
+        match kc with
+        | 16u -> Some 'q' | 17u -> Some 'w' | 18u -> Some 'e' | 19u -> Some 'r' | 20u -> Some 't'
+        | 21u -> Some 'y' | 22u -> Some 'u' | 23u -> Some 'i' | 24u -> Some 'o' | 25u -> Some 'p'
+        | 30u -> Some 'a' | 31u -> Some 's' | 32u -> Some 'd' | 33u -> Some 'f' | 34u -> Some 'g'
+        | 35u -> Some 'h' | 36u -> Some 'j' | 37u -> Some 'k' | 38u -> Some 'l'
+        | 44u -> Some 'z' | 45u -> Some 'x' | 46u -> Some 'c' | 47u -> Some 'v' | 48u -> Some 'b'
+        | 49u -> Some 'n' | 50u -> Some 'm' | 57u -> Some ' '
+        | 2u -> Some '1' | 3u -> Some '2' | 4u -> Some '3' | 5u -> Some '4' | 6u -> Some '5'
+        | 7u -> Some '6' | 8u -> Some '7' | 9u -> Some '8' | 10u -> Some '9' | 11u -> Some '0'
+        | _ -> None
+
+    /// Feed a key to the open launcher's search box (press events). Enter launches
+    /// the top match, Esc closes, Backspace edits. Caller gates on isLauncherOpen.
+    let feedLauncherKey (kc: uint32) : unit =
+        match kc with
+        | 1u -> closeLauncher ()
+        | 14u ->
+            let s = launcherSearch.Value
+            if s.Length > 0 then launcherSearch.Value <- s.Substring(0, s.Length - 1)
+        | 28u | 96u ->
+            match filteredEntries () |> List.tryHead with
+            | Some e -> closeLauncher (); onLaunchApp e.Exec
+            | None -> ()
+        | _ ->
+            match charOf kc with
+            | Some c -> launcherSearch.Value <- launcherSearch.Value + string c
+            | None -> ()
+        // The popup only redraws when marked dirty (not in the per-frame list).
+        match launcherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
 
     /// Toggle / close the notification center popup.
     let toggleNotif () =
@@ -464,21 +509,26 @@ module DesktopPanel =
     /// The start-menu content: scrollable .desktop app list + a session section,
     /// themed natively. Shared by the popup and the snapshot harness.
     let appMenuContent () : Widget =
-        Toolkit.vstack 2.0
-            [ Toolkit.sectionLabel "Applications"
-              sizedH 340.0
-                  (scrollWith false true (signal 0.0) menuScroll
-                      (Toolkit.vstack 1.0
-                          [ for e in DesktopEntries.load () ->
-                              Toolkit.textItem e.Name (fun () -> closeLauncher (); onLaunchApp e.Exec) ]))
-              Toolkit.separator
-              Toolkit.sectionLabel "Session"
-              Toolkit.textItem "Lock"           (fun () -> closeLauncher (); onLock ())
-              Toolkit.textItem "Suspend"        (fun () -> closeLauncher (); onSuspend ())
-              Toolkit.textItem "Restart"        (fun () -> closeLauncher (); onReboot ())
-              Toolkit.textItem "Power Off"      (fun () -> closeLauncher (); onPowerOff ())
-              Toolkit.textItem "Log out"        (fun () -> closeLauncher (); onExit ())
-              Toolkit.textItem "Exit Composit"  (fun () -> closeLauncher (); onExit ()) ]
+        dynamic (fun () ->
+            let q = launcherSearch.Value
+            let entries = filteredEntries ()
+            Toolkit.vstack 2.0
+                [ Toolkit.frame true (Toolkit.theme ()).PanelBg
+                      (pad 6.0 (if q = "" then Toolkit.dim "Type to search…" else Toolkit.label (q + "|")))
+                  Toolkit.sectionLabel (sprintf "Applications (%d)" entries.Length)
+                  sizedH 300.0
+                      (scrollWith false true (signal 0.0) menuScroll
+                          (Toolkit.vstack 1.0
+                              [ for e in entries ->
+                                  Toolkit.textItem e.Name (fun () -> closeLauncher (); onLaunchApp e.Exec) ]))
+                  Toolkit.separator
+                  Toolkit.sectionLabel "Session"
+                  Toolkit.textItem "Lock"           (fun () -> closeLauncher (); onLock ())
+                  Toolkit.textItem "Suspend"        (fun () -> closeLauncher (); onSuspend ())
+                  Toolkit.textItem "Restart"        (fun () -> closeLauncher (); onReboot ())
+                  Toolkit.textItem "Power Off"      (fun () -> closeLauncher (); onPowerOff ())
+                  Toolkit.textItem "Log out"        (fun () -> closeLauncher (); onExit ())
+                  Toolkit.textItem "Exit Composit"  (fun () -> closeLauncher (); onExit ()) ])
 
     /// Launcher popup widget builder
     let launcherView () =

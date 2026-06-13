@@ -3883,6 +3883,12 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     if not consumed && Composit.Applets.LockScreen.Locked then
         if pressed then Composit.Applets.LockScreen.feedKey keycode
         consumed <- true
+    // App launcher type-to-search: while the launcher is open, plain keys (no
+    // Super/Ctrl/Alt — those keep their keybinds) feed its search box.
+    if not consumed && Composit.Shell.Apps.DesktopPanel.isLauncherOpen ()
+       && server.ModifiersDepressed &&& (4u ||| 8u ||| 64u) = 0u then
+        if pressed then Composit.Shell.Apps.DesktopPanel.feedLauncherKey keycode
+        consumed <- true
     // Alt+Tab: cycle focus+raise through visible windows (Shift reverses). Cycle by
     // a stable order (window id) so raising the target doesn't scramble the sequence.
     if not consumed && pressed && keycode = 15u && server.ModifiersDepressed &&& 8u <> 0u then
