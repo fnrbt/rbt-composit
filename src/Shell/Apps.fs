@@ -640,11 +640,23 @@ module SystemSettings =
                           (if active then Toolkit.labelBold ("• " + th.Name) else Toolkit.label ("   " + th.Name))
                           (fun () -> Composit.Shell.Theme.setTheme th) ])
 
-    let private systemPane () : Widget =
+    let private displayPane () : Widget =
+        let (w, h) = SystemState.Resolution
         Toolkit.vstack 3.0
-            [ Toolkit.infoRow "Host" SystemState.Hostname
-              Toolkit.infoRow "Compositor" "Composit 0.1 (F# Wayland)"
-              Toolkit.infoRow "Theme" (Toolkit.theme ()).Name ]
+            [ Toolkit.infoRow "Resolution" (sprintf "%d × %d" w h)
+              Toolkit.infoRow "Mode" SystemState.DisplayMode
+              Toolkit.infoRow "Outputs" "1 (virtual)" ]
+
+    let private systemPane () : Widget =
+        dynamic (fun () ->
+            let (rw, rh) = SystemState.Resolution
+            Toolkit.vstack 3.0
+                [ Toolkit.infoRow "Host" SystemState.Hostname
+                  Toolkit.infoRow "Compositor" "Composit 0.1"
+                  Toolkit.infoRow "Engine" ".NET 10 · F# · io_uring"
+                  Toolkit.infoRow "Display" (sprintf "%d×%d · %s" rw rh SystemState.DisplayMode)
+                  Toolkit.infoRow "Windows" (string SystemState.WindowCount)
+                  Toolkit.infoRow "Uptime" (SystemMonitor.formatUptime SystemMonitor.stats.Value.Uptime) ])
 
     let private tab (i: int) (name: string) (onSelect: unit -> unit) : Widget =
         Toolkit.taskButton ("settab" + name) name (activeTab.Value = i)
@@ -657,20 +669,22 @@ module SystemSettings =
                       [ tab 0 "Network" ignore
                         tab 1 "Sound" Volume.refresh
                         tab 2 "Theme" ignore
-                        tab 3 "Power" ignore
-                        tab 4 "System" ignore ]
+                        tab 3 "Display" ignore
+                        tab 4 "Power" ignore
+                        tab 5 "System" ignore ]
                   Toolkit.separator
                   (match activeTab.Value with
                    | 0 -> networkPane ()
                    | 1 -> soundPane ()
                    | 2 -> appearancePane ()
-                   | 3 -> powerPane ()
+                   | 3 -> displayPane ()
+                   | 4 -> powerPane ()
                    | _ -> systemPane ()) ])
 
 let createSystemSettingsWindow x y =
     { Title = "System Settings"
       X = x; Y = y
-      Width = 420; Height = 300
+      Width = 460; Height = 300
       Visible = true
       Builder = fun () -> dynamic SystemSettings.view
       NeedsRedraw = true

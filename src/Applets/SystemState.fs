@@ -15,3 +15,9 @@ let mutable PrimaryKind = ""
 let mutable Connections: NetConn list = []
 /// (percent, stateText) when a battery is present; None on AC-only machines.
 let mutable Battery: (int * string) option = None
+/// Current output resolution (width, height); set by the compositor.
+let mutable Resolution: (int * int) = (1920, 1080)
+/// Number of connected clients / mapped windows, for the About pane.
+let mutable WindowCount = 0
+/// How the compositor is presenting (e.g. "DRM", "Headless", "Streaming").
+let mutable DisplayMode = "Headless"

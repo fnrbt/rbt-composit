@@ -3732,6 +3732,24 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     if not consumed && Composit.Applets.LockScreen.Locked then
         if pressed then Composit.Applets.LockScreen.feedKey keycode
         consumed <- true
+    // Alt+Tab: cycle focus+raise through visible windows (Shift reverses). Cycle by
+    // a stable order (window id) so raising the target doesn't scramble the sequence.
+    if not consumed && pressed && keycode = 15u && server.ModifiersDepressed &&& 8u <> 0u then
+        let wins = server.SceneStack |> List.filter SceneWindow.isVisible |> List.sortBy SceneWindow.id
+        match wins with
+        | [] | [_] -> ()
+        | _ ->
+            let n = wins.Length
+            let cur =
+                match server.FocusedWindow with
+                | Some f -> wins |> List.tryFindIndex (fun w -> SceneWindow.id w = SceneWindow.id f) |> Option.defaultValue -1
+                | None -> -1
+            let reverse = server.ModifiersDepressed &&& 1u <> 0u
+            let nextIdx = (((if reverse then cur - 1 else cur + 1) % n) + n) % n
+            let target = wins.[nextIdx]
+            setFocus server (Some target)
+            raiseSceneWindow server target
+        consumed <- true
     // key repeat (repeat ticks call deliverKey directly so they don't reset this)
     if not consumed && pressed then
         let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
@@ -6202,6 +6220,13 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                           AppId = appId
                           Focused = focusedId = Some swId } : Composit.Ui.Menu.WindowInfo)
                 Composit.Shell.Apps.DesktopPanel.updateWindows windowInfos
+                // Keep System Settings' Display/About panes current.
+                Composit.Applets.SystemState.Resolution <- (server.ScreenWidth, server.ScreenHeight)
+                Composit.Applets.SystemState.WindowCount <- windowInfos.Length
+                Composit.Applets.SystemState.DisplayMode <-
+                    if server.UseDrm then "DRM display"
+                    elif server.WsServer.IsSome then "Streaming"
+                    else "Headless"
 
             // Render frame
             renderFrame server
