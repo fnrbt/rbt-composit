@@ -5807,6 +5807,25 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         server.AppWindows.AddWindow(beosWin)
         server.AppWindows.AddWindow(settingsWin)
 
+        // File-chooser dialog: a hidden builtin window shown on demand by the
+        // portal FileChooser backend (added to the scene only while visible).
+        let fileChooserWin : AppWindow =
+            { Title = "File Chooser"; X = 0; Y = 0; Width = 480; Height = 420
+              Visible = false; Builder = (fun () -> Composit.Applets.FileChooser.view ())
+              NeedsRedraw = true; DecorationTheme = None }
+        server.AppWindows.AddWindow(fileChooserWin)
+        Composit.Applets.FileChooser.setDirtyHook (fun () -> fileChooserWin.NeedsRedraw <- true)
+        Composit.Desktop.Ports.requestFileChooser <- fun title save name cont ->
+            Composit.Applets.FileChooser.openDialog title save name cont
+            fileChooserWin.Visible <- true
+            fileChooserWin.X <- server.ScreenWidth / 2 - 240
+            fileChooserWin.Y <- 70
+            if not (server.SceneStack |> List.exists (function BuiltinWindow w -> obj.ReferenceEquals(w, fileChooserWin) | _ -> false)) then
+                server.SceneStack <- BuiltinWindow fileChooserWin :: server.SceneStack
+            server.WindowWorkspace.[SceneWindow.id (BuiltinWindow fileChooserWin)] <- server.CurrentWorkspace
+            setFocus server (Some(BuiltinWindow fileChooserWin))
+            fileChooserWin.NeedsRedraw <- true
+
         // Build initial SceneStack (first = front/top, excluding Panel)
         server.SceneStack <- [
             BuiltinWindow settingsWin
