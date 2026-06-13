@@ -146,8 +146,10 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         if sessionId <> "" then
             let agent = Polkit.Server(system, sessionId, fun msg cont ->
                 Composit.Applets.AuthPrompt.show msg cont)
-            agent.Register(fun ok ->
-                printfn "[session] polkit agent registered: %b (session %s)" ok sessionId)
+            agent.Register(fun result ->
+                match result with
+                | Ok () -> printfn "[session] polkit agent registered OK (session %s)" sessionId
+                | Error e -> printfn "[session] polkit agent registration failed (session %s): %s" sessionId e)
         else printfn "[session] polkit agent skipped (no XDG_SESSION_ID)"
     with ex ->
         printfn "[session] logind unavailable: %s" ex.Message
