@@ -22,6 +22,11 @@ let private entry = System.Text.StringBuilder()
 let private rev = signal 0
 let mutable private wrong = false
 
+/// Active screensaver/power inhibitors (org.freedesktop.ScreenSaver etc.). While
+/// > 0, auto-lock and idle dimming are suppressed ("keep the screen awake").
+let mutable InhibitCount = 0
+let inhibited () = InhibitCount > 0
+
 let private envInt (name: string) =
     match System.Environment.GetEnvironmentVariable name with
     | null | "" -> 0L
@@ -91,7 +96,7 @@ let feedKey (kc: uint32) : unit =
 
 /// Lock automatically once input has been idle past the threshold.
 let tickAutoLock (nowMs: int64) (lastInputMs: int64) =
-    if not Locked && autoLockMs > 0L && nowMs - lastInputMs >= autoLockMs then lock ()
+    if not Locked && autoLockMs > 0L && InhibitCount = 0 && nowMs - lastInputMs >= autoLockMs then lock ()
 
 // Fixed light palette: the curtain background is always dark (set in renderScene),
 // so the lock text must stay readable regardless of the active desktop theme.
