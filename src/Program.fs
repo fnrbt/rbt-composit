@@ -4320,6 +4320,7 @@ let renderFrame (server: Server) =
                     let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                     for (client, _, _) in server.Clients do
                         sendFrameCallbacks client server.CompositorState time
+                        sendPresentationFeedback client server.CompositorState server.FrameCount
                         flushClient client
         | _ ->
             // CPU fallback: render to the dumb buffer and mode-set it
@@ -4338,6 +4339,7 @@ let renderFrame (server: Server) =
                     let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                     for (client, _, _) in server.Clients do
                         sendFrameCallbacks client server.CompositorState time
+                        sendPresentationFeedback client server.CompositorState server.FrameCount
                         flushClient client
 
     | None ->
@@ -4353,6 +4355,7 @@ let renderFrame (server: Server) =
         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
         for (client, _, _) in server.Clients do
             sendFrameCallbacks client server.CompositorState time
+            sendPresentationFeedback client server.CompositorState server.FrameCount
             flushClient client
 
 
