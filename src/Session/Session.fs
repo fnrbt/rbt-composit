@@ -121,6 +121,17 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         Composit.Shell.Apps.DesktopPanel.onReboot <- fun () -> Login1.reboot system
         Composit.Shell.Apps.DesktopPanel.onPowerOff <- fun () -> Login1.powerOff system
         printfn "[session] logind signals subscribed"
+
+        // Polkit authentication agent: privileged-action prompts appear in-session.
+        let sessionId =
+            match System.Environment.GetEnvironmentVariable "XDG_SESSION_ID" with
+            | null | "" -> "" | s -> s
+        if sessionId <> "" then
+            let agent = Polkit.Server(system, sessionId, fun msg cont ->
+                Composit.Applets.AuthPrompt.show msg cont)
+            agent.Register(fun ok ->
+                printfn "[session] polkit agent registered: %b (session %s)" ok sessionId)
+        else printfn "[session] polkit agent skipped (no XDG_SESSION_ID)"
     with ex ->
         printfn "[session] logind unavailable: %s" ex.Message
 
