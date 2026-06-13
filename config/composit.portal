@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.composit
+Interfaces=org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.OpenURI;org.freedesktop.impl.portal.FileChooser;
+UseIn=composit
