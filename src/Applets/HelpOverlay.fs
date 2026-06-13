@@ -30,6 +30,7 @@ let view () : Widget =
                       shortcut "Super + Shift + 1..4" "Move window to workspace"
                       shortcut "Super + Left / Right" "Tile window to half"
                       shortcut "Super + Up / Down" "Maximize / restore"
+                      shortcut "Drag to edge" "Snap window to that half / top"
                       shortcut "Alt + Tab" "Cycle windows (Shift reverses)"
                       shortcut "Super + Q" "Close focused window"
                       shortcut "Super + E" "App launcher"
