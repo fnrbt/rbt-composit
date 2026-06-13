@@ -171,6 +171,10 @@ type Server = {
     /// Toplevel Uid → pre-tile geometry (x,y,w,h), so Super+Down can restore a
     /// snapped/maximized window to where it was before tiling.
     WindowTileMemory: System.Collections.Generic.Dictionary<int, int * int * int * int>
+    /// Virtual desktops: the workspace currently shown (0-based).
+    mutable CurrentWorkspace: int
+    /// SceneWindow.id → its workspace. Unassigned windows default to workspace 0.
+    WindowWorkspace: System.Collections.Generic.Dictionary<int, int>
     /// Currently focused window (scene-level focus)
     mutable FocusedWindow: SceneWindow option
     /// Auto-placement offset for new windows
@@ -2803,9 +2807,30 @@ let private popupNodes server =
     |> List.choose (fun popup ->
         if popup.XdgSurface.Surface.Mapped then Some (ScenePopup popup) else None)
 
+// ── Virtual desktops / workspaces ──────────────────────────────────────────
+let workspaceCount = 4
+
+/// The workspace a window lives on (unassigned → 0).
+let workspaceOf (server: Server) (sw: SceneWindow) : int =
+    match server.WindowWorkspace.TryGetValue(SceneWindow.id sw) with
+    | true, ws -> ws
+    | _ -> 0
+
+/// Visible AND on the workspace currently shown.
+let isOnCurrentWorkspace (server: Server) (sw: SceneWindow) : bool =
+    SceneWindow.isVisible sw && workspaceOf server sw = server.CurrentWorkspace
+
+/// Reactive mirror + action hook so the panel pager can show/switch workspaces.
+let mutable onWorkspaceChanged : int -> unit = ignore
+
 let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
     let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
-    let windowNodes = server.SceneStack |> List.choose (sceneWindowNode focusedId)
+    // Only the current workspace's windows are drawn / hit-tested (hitTestScene
+    // shares this same graph), so off-workspace windows are fully inert.
+    let windowNodes =
+        server.SceneStack
+        |> List.filter (fun sw -> workspaceOf server sw = server.CurrentWorkspace)
+        |> List.choose (sceneWindowNode focusedId)
 
     let panelNodes =
         match server.PanelWindow with
@@ -3619,6 +3644,24 @@ let captureScreenshot (server: Server) =
         printfn "[screenshot] failed: %s" ex.Message
         Composit.Applets.Toasts.push "Screenshot" "Failed" ex.Message
 
+/// Switch the shown workspace and refocus the topmost window now visible.
+let switchWorkspace (server: Server) (ws: int) =
+    if ws >= 0 && ws < workspaceCount && ws <> server.CurrentWorkspace then
+        server.CurrentWorkspace <- ws
+        let top = server.SceneStack |> List.tryFind (isOnCurrentWorkspace server)
+        setFocus server top
+        match top with Some sw -> raiseSceneWindow server sw | None -> ()
+        onWorkspaceChanged ws
+
+/// Send the focused window to another workspace and follow it there.
+let moveFocusedToWorkspace (server: Server) (ws: int) =
+    if ws >= 0 && ws < workspaceCount then
+        match server.FocusedWindow with
+        | Some sw ->
+            server.WindowWorkspace.[SceneWindow.id sw] <- ws
+            switchWorkspace server ws
+        | None -> switchWorkspace server ws
+
 /// Sync SceneStack with newly-mapped / unmapped Wayland toplevels.
 /// Call once per frame before rendering.
 let syncSceneStack (server: Server) =
@@ -3644,6 +3687,8 @@ let syncSceneStack (server: Server) =
                 if server.NextPlacementY > server.ScreenHeight - 200 then
                     server.NextPlacementY <- 100
             server.SceneStack <- WaylandWindow tl :: server.SceneStack
+            // A freshly-mapped window belongs to the workspace in view.
+            server.WindowWorkspace.[tl.Uid] <- server.CurrentWorkspace
             newlyMapped <- Some (WaylandWindow tl)
 
     // Focus-on-map: give keyboard focus to a freshly-mapped toplevel. Without this a
@@ -3672,7 +3717,7 @@ let syncSceneStack (server: Server) =
     // If focused window was removed, pick next visible window or None
     match server.FocusedWindow with
     | Some (WaylandWindow tl) when not (activeTlIds.Contains tl.Uid) ->
-        let next = server.SceneStack |> List.tryFind SceneWindow.isVisible
+        let next = server.SceneStack |> List.tryFind (isOnCurrentWorkspace server)
         setFocus server next
     | _ -> ()
 
@@ -3680,8 +3725,8 @@ let syncSceneStack (server: Server) =
 let updateFocus (server: Server) =
     // Only auto-focus if no window is focused at all (scene level)
     if server.FocusedWindow.IsNone && server.CompositorState.FocusedSurface.IsNone then
-        // Find first mapped toplevel in SceneStack and focus it
-        match server.SceneStack |> List.tryFind (function WaylandWindow tl -> tl.XdgSurface.Surface.Mapped | _ -> false) with
+        // Find first mapped toplevel on the current workspace and focus it
+        match server.SceneStack |> List.tryFind (fun sw -> (match sw with WaylandWindow tl -> tl.XdgSurface.Surface.Mapped | _ -> false) && isOnCurrentWorkspace server sw) with
         | Some sw ->
             setFocus server (Some sw)
             raiseSceneWindow server sw
@@ -3799,6 +3844,12 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         match dir with
         | Some d -> snapFocusedWindow server d; consumed <- true
         | None -> ()
+    // Super+1..4 switch workspace; Super+Shift+1..4 send the focused window there.
+    if not consumed && pressed && server.SuperPressed && keycode >= 2u && keycode <= 5u then
+        let ws = int keycode - 2
+        if server.ModifiersDepressed &&& 1u <> 0u then moveFocusedToWorkspace server ws
+        else switchWorkspace server ws
+        consumed <- true
     // PrintScreen: grab the whole screen to ~/Pictures.
     if not consumed && pressed && (keycode = 99u || keycode = 210u) then
         captureScreenshot server
@@ -3820,7 +3871,7 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     // Alt+Tab: cycle focus+raise through visible windows (Shift reverses). Cycle by
     // a stable order (window id) so raising the target doesn't scramble the sequence.
     if not consumed && pressed && keycode = 15u && server.ModifiersDepressed &&& 8u <> 0u then
-        let wins = server.SceneStack |> List.filter SceneWindow.isVisible |> List.sortBy SceneWindow.id
+        let wins = server.SceneStack |> List.filter (isOnCurrentWorkspace server) |> List.sortBy SceneWindow.id
         match wins with
         | [] | [_] -> ()
         | _ ->
@@ -5626,6 +5677,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             XwaylandClient = None
             XwaylandToplevels = System.Collections.Generic.Dictionary<int, Composit.XwaylandWm.X11Window>()
             WindowTileMemory = System.Collections.Generic.Dictionary<int, int * int * int * int>()
+            CurrentWorkspace = 0
+            WindowWorkspace = System.Collections.Generic.Dictionary<int, int>()
             FocusedWindow = None
             NextPlacementX = 100
             NextPlacementY = 100
@@ -5736,6 +5789,10 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             try System.Diagnostics.Process.Start("loginctl", "lock-session") |> ignore with _ -> ()
 
         Composit.Shell.Apps.DesktopPanel.onScreenshot <- fun () -> captureScreenshot server
+
+        // Workspace pager ↔ compositor: clicks switch, switches mirror to the pager.
+        Composit.Shell.Apps.DesktopPanel.onSwitchWorkspace <- fun ws -> switchWorkspace server ws
+        onWorkspaceChanged <- fun ws -> Composit.Shell.Apps.DesktopPanel.currentWorkspace.Value <- ws
 
         // Push captured selection text to web clients (desktop→browser clipboard).
         DataExchange.onClipboardText <- fun text ->
@@ -6292,7 +6349,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
                 let windowInfos =
                     server.SceneStack
-                    |> List.filter SceneWindow.isVisible
+                    |> List.filter (isOnCurrentWorkspace server)
                     |> List.map (fun sw ->
                         let swId = SceneWindow.id sw
                         let appId =

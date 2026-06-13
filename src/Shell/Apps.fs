@@ -361,6 +361,10 @@ module DesktopPanel =
     let mutable onReboot: (unit -> unit) = fun () -> ()
     let mutable onPowerOff: (unit -> unit) = fun () -> ()
     let mutable onScreenshot: (unit -> unit) = fun () -> ()
+    /// Workspace pager state, mirrored from the compositor.
+    let workspaceCount = 4
+    let currentWorkspace = signal 0
+    let mutable onSwitchWorkspace: (int -> unit) = fun _ -> ()
 
     /// Persistent scroll offset for the app menu.
     let private menuScroll = signal 0.0
@@ -421,10 +425,20 @@ module DesktopPanel =
 
     /// Panel widget builder — themed via the native applet toolkit so it matches
     /// the window decorations (wm2/Motif/BeOS) instead of the web-flavored bar.
+    /// Workspace pager: one button per virtual desktop, current one highlighted.
+    let private workspacePager () : Widget =
+        dynamic (fun () ->
+            let cur = currentWorkspace.Value
+            rowSpaced 2.0
+                [ for i in 0 .. workspaceCount - 1 ->
+                    Toolkit.taskButton (sprintf "ws%d" i) (string (i + 1)) (i = cur)
+                        (fun () -> onSwitchWorkspace i) ])
+
     let view () =
         dynamic (fun () ->
             Toolkit.panelBar 36.0
                 [ Toolkit.toolButton "apps" (Toolkit.labelBold "Apps") toggleLauncher
+                  workspacePager ()
                   dynamic (fun () ->
                       rowSpaced 4.0
                           [ for w in panelState.Windows.Value ->
