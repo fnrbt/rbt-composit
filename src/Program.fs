@@ -627,24 +627,26 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
 let mutable private compositorFont : Text.FontData option = None
 let mutable private compositorBoldFont : Text.FontData option = None
 
+/// Preferred regular UI font path: explicit override, then Lucida Sans (X11 b&h
+/// PCF bitmap, xfonts-100dpi) — the wm2 DE's face — then the bundled NotoSans.
+/// Shared by the compositor's own text (getCompositorFont) AND the widgets
+/// library (Composit.Ui.Layout.initFont), so the whole DE uses one font.
+let regularFontPath () =
+    [ System.Environment.GetEnvironmentVariable "COMPOSIT_FONT"
+      "/usr/share/fonts/X11/100dpi/luRS12.pcf.gz"
+      "/usr/share/fonts/X11/75dpi/luRS12.pcf.gz"
+      System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
+      System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
+      System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
+    |> List.filter (fun p -> not (System.String.IsNullOrWhiteSpace p))
+    |> List.tryFind System.IO.File.Exists
+    |> Option.defaultValue "./NotoSans-Regular.ttf"
+
 let getCompositorFont () =
     match compositorFont with
     | Some f -> f
     | None ->
-        let fontPath =
-            [ System.Environment.GetEnvironmentVariable "COMPOSIT_FONT"
-              // Lucida Sans (X11 b&h bitmap, xfonts-100dpi) — the wm2 DE's face;
-              // the renderer's PCF loader handles the .pcf.gz directly.
-              "/usr/share/fonts/X11/100dpi/luRS12.pcf.gz"
-              "/usr/share/fonts/X11/75dpi/luRS12.pcf.gz"
-              // bundled fallback
-              System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
-              System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
-              System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
-            |> List.filter (fun p -> not (System.String.IsNullOrWhiteSpace p))
-            |> List.tryFind System.IO.File.Exists
-            |> Option.defaultValue "./NotoSans-Regular.ttf"
-        let f = Text.loadFontFile fontPath
+        let f = Text.loadFontFile (regularFontPath ())
         compositorFont <- Some f
         f
 
@@ -5718,6 +5720,12 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Let libinput map absolute (tablet/touch/VM) pointer events to pixels.
         Composit.Libinput.screenW <- screenW
         Composit.Libinput.screenH <- screenH
+
+        // Point the widgets library (panel, builtin windows) at the same DE font
+        // as the compositor's own text — otherwise it loads its own NotoSans
+        // fallback and only the decorations would be Lucida.
+        Composit.Ui.Layout.initFont (regularFontPath ())
+        printfn "[init] DE font: %s" (regularFontPath ())
 
         // CPU-side framebuffer: the render target in headless raster mode, and the
         // readback destination for screencopy/screenshots/CPU encoders in GL modes.
