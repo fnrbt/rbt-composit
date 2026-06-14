@@ -626,15 +626,18 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
 /// Compositor font (loaded once)
 let mutable private compositorFont : Text.FontData option = None
 let mutable private compositorBoldFont : Text.FontData option = None
+let mutable private menuFont : Text.FontData option = None
 
-/// Preferred regular UI font path: explicit override, then Lucida Sans (X11 b&h
-/// PCF bitmap, xfonts-100dpi) — the wm2 DE's face — then the bundled NotoSans.
-/// Shared by the compositor's own text (getCompositorFont) AND the widgets
-/// library (Composit.Ui.Layout.initFont), so the whole DE uses one font.
+/// Regular UI font path: a normal scalable TrueType (NotoSans), used by the
+/// compositor's own text (getCompositorFont) and the widgets library
+/// (Composit.Ui.Layout.initFont). The wm2 Lucida bitmaps are NOT used here —
+/// only the title (Lucida Bold 14px) and menu (Lucida Medium 14px) use them, at
+/// native size, because bitmap fonts only look right unscaled.
 let regularFontPath () =
     [ System.Environment.GetEnvironmentVariable "COMPOSIT_FONT"
-      "/usr/share/fonts/X11/100dpi/luRS12.pcf.gz"
-      "/usr/share/fonts/X11/75dpi/luRS12.pcf.gz"
+      // Normal scalable TrueType for the widgets/UI. The wm2 Lucida bitmaps are
+      // fixed-size, so they're used only for the title + menu (which render at
+      // their native 14px); everything else scales cleanly with a TTF.
       System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
       System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
       System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
@@ -656,9 +659,6 @@ let getCompositorBoldFont () =
     | None ->
         let fontPath =
             [ System.Environment.GetEnvironmentVariable "COMPOSIT_BOLD_FONT"
-              // Lucida Sans Bold (X11 b&h bitmap) — matches the regular Lucida.
-              "/usr/share/fonts/X11/100dpi/luBS12.pcf.gz"
-              "/usr/share/fonts/X11/75dpi/luBS12.pcf.gz"
               System.IO.Path.Combine(System.Environment.CurrentDirectory, "DejaVuSans-Bold.ttf")
               System.IO.Path.Combine(AppContext.BaseDirectory, "DejaVuSans-Bold.ttf")
               "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -670,6 +670,22 @@ let getCompositorBoldFont () =
             | Some path -> Text.loadFontFile path
             | None -> getCompositorFont()
         compositorBoldFont <- Some f
+        f
+
+/// wm2 menu font: the original wm2's menu font was
+/// "-*-lucida-medium-r-*-*-14-*-75-75-*" — Lucida Medium 14px. Loaded as the
+/// 75dpi PCF bitmap and rendered at its native 14px (crisp, no scaling). Falls
+/// back to the regular TrueType UI font if the X11 fonts aren't installed.
+let getMenuFont () =
+    match menuFont with
+    | Some f -> f
+    | None ->
+        let path =
+            [ "/usr/share/fonts/X11/75dpi/luRS14.pcf.gz"
+              "/usr/share/fonts/X11/100dpi/luRS12.pcf.gz" ]
+            |> List.tryFind System.IO.File.Exists
+        let f = match path with Some p -> Text.loadFontFile p | None -> getCompositorFont()
+        menuFont <- Some f
         f
 
 let private getMotifTitleFont () =
@@ -2106,7 +2122,18 @@ let private tryLoadFontPath (path: string) =
             None
 
 let private wm2RendererTitleFont () =
-    let primary = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT")
+    let primary =
+        match Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT") with
+        | null | "" ->
+            // Original wm2's frame font is "-*-lucida-bold-r-*-*-14-*-75-75-*"
+            // — Lucida Bold 14px. Loaded at its native pixel size below, so it
+            // renders crisp (no scaling). Falls back to the built-in glyph
+            // bitmaps if the X11 fonts aren't installed.
+            [ "/usr/share/fonts/X11/75dpi/luBS14.pcf.gz"
+              "/usr/share/fonts/X11/100dpi/luBS14.pcf.gz" ]
+            |> List.tryFind IO.File.Exists
+            |> Option.defaultValue null
+        | v -> v
     let fallbacks = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FALLBACK_FONTS")
     let sizeValue = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT_SIZE")
     let key = sprintf "%s|%s|%s" (defaultArg (Option.ofObj primary) "") (defaultArg (Option.ofObj fallbacks) "") (defaultArg (Option.ofObj sizeValue) "")
@@ -2634,8 +2661,8 @@ let private drawWm2MenuOverlayNode (ctx: DrawContext) (menu: Wm2MenuState) point
         let y = menu.Y
         let gray80 = Color.rgb 204uy 204uy 204uy
         let selected = wm2MenuSelectedIndex menu pointerX pointerY
-        let font = getCompositorFont()
-        let fontSize = 12.0
+        let font = getMenuFont()
+        let fontSize = 14.0
         let ascent = Text.winAscent font fontSize
 
         ctx.Emit(FillRect(rendererRect (float x) (float y) (float menu.Width) (float height), Color.black))
@@ -4149,8 +4176,8 @@ let private wm2OpenRootMenu (server: Server) x y =
         [ yield { Label = "New"; Action = Wm2MenuNew; AlignRight = false }
           yield! hiddenItems
           if allowExit then yield { Label = "[Exit wm2]"; Action = Wm2MenuExit; AlignRight = true } ]
-    let font = getCompositorFont()
-    let fontSize = 12.0
+    let font = getMenuFont()
+    let fontSize = 14.0
     let maxLabelWidth =
         items
         |> List.map (fun item -> Text.measureWidth font fontSize item.Label |> Math.Ceiling |> int)
