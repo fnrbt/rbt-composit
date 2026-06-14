@@ -44,6 +44,13 @@ module private Native =
     let KDGETMODE = 0x4B3BUL
     let KD_TEXT = 0
     let KD_GRAPHICS = 1
+    // Keyboard mode: put the VT keyboard in K_OFF while we own the seat so
+    // keystrokes don't also reach the console line discipline (where Ctrl+C
+    // would SIGINT us, Ctrl+Z suspend us, etc). We read input from evdev via
+    // libinput, which is unaffected. Restore K_UNICODE on exit.
+    let KDSKBMODE = 0x4B45UL
+    let K_UNICODE = 3
+    let K_OFF = 4
 
     // DRM device paths
     let DRM_DIR = "/dev/dri"
@@ -473,6 +480,11 @@ let private setupVt () : int =
     else
         if Native.ioctl_int(fd, Native.KDSETMODE, Native.KD_GRAPHICS) = 0 then
             printfn "[drm] VT switched to graphics mode"
+            // Mute the console keyboard so keystrokes don't leak to the line
+            // discipline (Ctrl+C/Z/\\ would otherwise signal us). libinput/evdev
+            // is unaffected. Best-effort; restored in restoreVt.
+            if Native.ioctl_int(fd, Native.KDSKBMODE, Native.K_OFF) = 0 then
+                printfn "[drm] VT keyboard muted (K_OFF)"
             fd
         else
             // Not a virtual console (e.g. launched over ssh) - that's fine
@@ -481,6 +493,7 @@ let private setupVt () : int =
 
 let private restoreVt (ttyFd: int) =
     if ttyFd >= 0 then
+        Native.ioctl_int(ttyFd, Native.KDSKBMODE, Native.K_UNICODE) |> ignore
         Native.ioctl_int(ttyFd, Native.KDSETMODE, Native.KD_TEXT) |> ignore
         Drm.Native.close(ttyFd) |> ignore
 
