@@ -172,6 +172,14 @@ module Native =
     [<DllImport("libinput.so.10", EntryPoint = "libinput_event_pointer_get_dy")>]
     extern double libinput_event_pointer_get_dy(nativeint ptrEvent)
 
+    // Absolute pointer motion (tablets, touchscreens, VM SPICE/virtio tablet),
+    // mapped into [0,width]/[0,height] pixels.
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_pointer_get_absolute_x_transformed")>]
+    extern double libinput_event_pointer_get_absolute_x_transformed(nativeint ptrEvent, uint32 width)
+
+    [<DllImport("libinput.so.10", EntryPoint = "libinput_event_pointer_get_absolute_y_transformed")>]
+    extern double libinput_event_pointer_get_absolute_y_transformed(nativeint ptrEvent, uint32 height)
+
     [<DllImport("libinput.so.10", EntryPoint = "libinput_event_pointer_get_button")>]
     extern uint32 libinput_event_pointer_get_button(nativeint ptrEvent)
 
@@ -241,6 +249,14 @@ type PointerMotionEvent = {
     Dy: float
 }
 
+/// Absolute pointer motion (tablet/touchscreen/VM tablet): the new cursor
+/// position in screen pixels, already transformed by the output size.
+type PointerMotionAbsoluteEvent = {
+    TimeMs: uint32
+    X: float
+    Y: float
+}
+
 /// Pointer button event
 type PointerButtonEvent = {
     TimeMs: uint32
@@ -284,6 +300,7 @@ type InputEvent =
     | DeviceRemoved of deviceName: string
     | KeyboardKey of KeyboardKeyEvent
     | PointerMotion of PointerMotionEvent
+    | PointerMotionAbsolute of PointerMotionAbsoluteEvent
     | PointerButton of PointerButtonEvent
     | PointerScroll of PointerScrollEvent
     | TouchDown of TouchDownEvent
@@ -291,6 +308,11 @@ type InputEvent =
     | TouchMotion of TouchMotionEvent
     | TouchFrame
     | TouchCancel
+
+/// Output size, used to transform absolute pointer events (tablet/touch) into
+/// screen pixels. Set by the compositor once the backend output is known.
+let mutable screenW = 1920
+let mutable screenH = 1080
 
 /// Input device wrapper
 type InputDevice = {
@@ -446,6 +468,18 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
                         TimeMs = uint32 (timeUs / 1000UL)
                         Dx = dx
                         Dy = dy
+                    })
+
+                | EventType.PointerMotionAbsolute ->
+                    // Tablet / touchscreen / VM SPICE tablet: absolute position.
+                    let ptrEvent = Native.libinput_event_get_pointer_event(eventPtr)
+                    let timeUs = Native.libinput_event_pointer_get_time_usec(ptrEvent)
+                    let x = Native.libinput_event_pointer_get_absolute_x_transformed(ptrEvent, uint32 screenW)
+                    let y = Native.libinput_event_pointer_get_absolute_y_transformed(ptrEvent, uint32 screenH)
+                    Some (PointerMotionAbsolute {
+                        TimeMs = uint32 (timeUs / 1000UL)
+                        X = x
+                        Y = y
                     })
 
                 | EventType.PointerButton ->

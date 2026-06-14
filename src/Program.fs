@@ -4467,7 +4467,7 @@ let private flushClients (clients: Client list) =
     for c in clients do flushClient c
 
 /// Handle libinput events
-let handleInputEvent (server: Server) (evt: InputEvent) =
+let rec handleInputEvent (server: Server) (evt: InputEvent) =
     markInput server
     if server.CompositorState.SessionLock.IsSome then ()  // locked: withhold input from apps
     else
@@ -4484,6 +4484,15 @@ let handleInputEvent (server: Server) (evt: InputEvent) =
 
     | KeyboardKey evt ->
         dispatchKey server evt.TimeMs evt.Keycode (evt.State = KeyState.Pressed)
+
+    | PointerMotionAbsolute evt ->
+        // Absolute pointer (tablet/touchscreen/VM SPICE tablet): convert to a
+        // delta from the current cursor and reuse the full relative-motion path
+        // (grab, menu, refocus, client motion). The clamp leaves PointerX/Y at
+        // the absolute target.
+        let dx = evt.X - server.PointerX
+        let dy = evt.Y - server.PointerY
+        handleInputEvent server (PointerMotion { TimeMs = evt.TimeMs; Dx = dx; Dy = dy })
 
     | PointerMotion evt when DataExchange.isDragGrabbing server.CompositorState ->
         // During a drag the source holds an implicit pointer grab: move the
@@ -5693,6 +5702,10 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     | _ -> screenW, screenH
                 | _ -> screenW, screenH
             | None -> screenW, screenH
+
+        // Let libinput map absolute (tablet/touch/VM) pointer events to pixels.
+        Composit.Libinput.screenW <- screenW
+        Composit.Libinput.screenH <- screenH
 
         // CPU-side framebuffer: the render target in headless raster mode, and the
         // readback destination for screencopy/screenshots/CPU encoders in GL modes.
