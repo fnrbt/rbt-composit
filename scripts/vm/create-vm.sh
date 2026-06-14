@@ -106,7 +106,7 @@ log "customizing image offline (virt-customize): packages, user, networkd, autol
 $POOL_SUDO virt-customize -a "$DISK_IMG" \
     --hostname "$VM_NAME" \
     --run-command 'touch /etc/cloud/cloud-init.disabled || true' \
-    --install linux-image-amd64,foot,dbus-user-session,polkitd,xdg-desktop-portal,xdg-user-dirs,libdrm2,libgbm1,libegl1,libgles2,libegl-mesa0,libgl1-mesa-dri,libglx-mesa0,libinput10,libxkbcommon0,libicu72,libssl3,fonts-dejavu-core,fontconfig,acl,rsync,libnotify-bin,openssh-server \
+    --install linux-image-amd64,foot,dbus-user-session,polkitd,xdg-desktop-portal,xdg-user-dirs,libdrm2,libgbm1,libegl1,libgles2,libegl-mesa0,libgl1-mesa-dri,libglx-mesa0,libinput10,libxkbcommon0,libicu72,libssl3,fonts-dejavu-core,fontconfig,xfonts-100dpi,xfonts-75dpi,acl,rsync,libnotify-bin,openssh-server \
     --run-command "apt-get purge -y 'linux-image-*cloud*' || true" \
     --run-command 'update-grub' \
     --run-command "useradd -m -s /bin/bash -G sudo,video,input,render $VM_USER 2>/dev/null || true" \
