@@ -632,9 +632,16 @@ let getCompositorFont () =
     | Some f -> f
     | None ->
         let fontPath =
-            [ System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
+            [ System.Environment.GetEnvironmentVariable "COMPOSIT_FONT"
+              // Lucida Sans (X11 b&h bitmap, xfonts-100dpi) — the wm2 DE's face;
+              // the renderer's PCF loader handles the .pcf.gz directly.
+              "/usr/share/fonts/X11/100dpi/luRS12.pcf.gz"
+              "/usr/share/fonts/X11/75dpi/luRS12.pcf.gz"
+              // bundled fallback
+              System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
               System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
               System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
+            |> List.filter (fun p -> not (System.String.IsNullOrWhiteSpace p))
             |> List.tryFind System.IO.File.Exists
             |> Option.defaultValue "./NotoSans-Regular.ttf"
         let f = Text.loadFontFile fontPath
@@ -646,10 +653,15 @@ let getCompositorBoldFont () =
     | Some f -> f
     | None ->
         let fontPath =
-            [ System.IO.Path.Combine(System.Environment.CurrentDirectory, "DejaVuSans-Bold.ttf")
+            [ System.Environment.GetEnvironmentVariable "COMPOSIT_BOLD_FONT"
+              // Lucida Sans Bold (X11 b&h bitmap) — matches the regular Lucida.
+              "/usr/share/fonts/X11/100dpi/luBS12.pcf.gz"
+              "/usr/share/fonts/X11/75dpi/luBS12.pcf.gz"
+              System.IO.Path.Combine(System.Environment.CurrentDirectory, "DejaVuSans-Bold.ttf")
               System.IO.Path.Combine(AppContext.BaseDirectory, "DejaVuSans-Bold.ttf")
               "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
               "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" ]
+            |> List.filter (fun p -> not (System.String.IsNullOrWhiteSpace p))
             |> List.tryFind System.IO.File.Exists
         let f =
             match fontPath with
