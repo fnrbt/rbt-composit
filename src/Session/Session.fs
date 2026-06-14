@@ -76,6 +76,24 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
     if System.String.IsNullOrEmpty(System.Environment.GetEnvironmentVariable "XDG_CURRENT_DESKTOP") then
         System.Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", "composit")
 
+    // Native app launcher (COMPOSIT_SPAWN_NATIVE=1): run panel/launcher commands
+    // as direct child processes via `sh -c` instead of the default `docker exec`
+    // into the AI-server apps container. This is what makes the in-DE launcher
+    // work on a real seat (the local DRM laptop, or the demo VM). Children
+    // inherit WAYLAND_DISPLAY/XDG_RUNTIME_DIR from us, so they connect back.
+    if System.Environment.GetEnvironmentVariable "COMPOSIT_SPAWN_NATIVE" = "1" then
+        Composit.Desktop.Ports.current <-
+            { Composit.Desktop.Ports.current with
+                SpawnClient = fun cmd ->
+                    try
+                        let psi = System.Diagnostics.ProcessStartInfo("/bin/sh")
+                        psi.ArgumentList.Add("-c")
+                        psi.ArgumentList.Add(cmd)
+                        psi.UseShellExecute <- false
+                        System.Diagnostics.Process.Start psi |> ignore
+                    with ex -> printfn "[launch] native spawn of '%s' failed: %s" cmd ex.Message }
+        printfn "[session] native app launcher enabled (COMPOSIT_SPAWN_NATIVE=1)"
+
     // --- session bus: org.freedesktop.Notifications service ---
     try
         let session = DbusConnection.ConnectSession()
