@@ -13,3 +13,4 @@ wlroots/
 *~
 *.log
 tools/x11-testwin
+pam/*.so
