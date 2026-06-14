@@ -2245,13 +2245,19 @@ module Handlers =
             if bufferId = 0u then
                 surface.Pending.Buffer <- None
             else
-                match state.Buffers.TryFind bufferId with
-                | Some buffer ->
+                // Resolve the buffer in THIS client's object namespace — buffer IDs
+                // are per-client and collide across clients. Using the global
+                // state.Buffers map here let one client attach another client's
+                // buffer; when that other client exited and freed it, the first
+                // window's content vanished (drew white). (cf. screencopy, which
+                // already looks up client.Objects.)
+                match client.Objects.TryFind bufferId with
+                | Some (Buffer buffer) ->
                     surface.Pending.Buffer <- Some buffer
                     surface.Pending.BufferX <- x
                     surface.Pending.BufferY <- y
-                | None ->
-                    printfn "[proto] Buffer %d not found" bufferId
+                | _ ->
+                    printfn "[proto] Buffer %d not found in client objects" bufferId
         | _ -> ()
 
     /// wl_surface.frame (opcode 3)
