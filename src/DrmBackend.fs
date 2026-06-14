@@ -553,10 +553,18 @@ let tryCreate () : DrmBackendState option =
                         DrmDevice.close dev
                         None
                     | Some output ->
-                        // Try GLES on the GBM surface (direct GPU scanout)
+                        // Try GLES on the GBM surface (direct GPU scanout).
+                        // COMPOSIT_NO_EGL=1 skips EGL to force the native CPU
+                        // dumb-buffer compositing path (renderer rasterizes the
+                        // whole scene on the CPU, no GL) — for testing that path
+                        // and for systems where GL is broken/absent.
                         let egl =
-                            Composit.Egl.initFromGbm gbm.Handle output.GbmSurface.Handle
-                                preferredMode.HDisplay preferredMode.VDisplay
+                            if System.Environment.GetEnvironmentVariable "COMPOSIT_NO_EGL" = "1" then
+                                printfn "[drm] COMPOSIT_NO_EGL=1 — skipping EGL, using CPU dumb-buffer compositing"
+                                None
+                            else
+                                Composit.Egl.initFromGbm gbm.Handle output.GbmSurface.Handle
+                                    preferredMode.HDisplay preferredMode.VDisplay
                         match egl with
                         | Some _ ->
                             printfn "[drm] GLES-direct scanout enabled (GBM + EGL)"
