@@ -3835,7 +3835,15 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         server.ModifiersDepressed <- (if pressed then server.ModifiersDepressed ||| bit else server.ModifiersDepressed &&& ~~~bit)
     // compositor keybind: Super+Q closes the focused window
     let mutable consumed = false
-    if pressed && server.SuperPressed && keycode = 16u then
+    // keyboard-shortcuts-inhibit: when the focused surface holds an active
+    // zwp_keyboard_shortcuts_inhibitor_v1, ALL keys (incl. Super/Alt-Tab combos)
+    // flow to the client — we skip our keybinds but still deliverKey. Safety
+    // keys (Ctrl+Alt+Fn, lock, auth prompt) stay unguarded below.
+    let kbInhibited =
+        match st.FocusedSurface with
+        | Some surface -> st.ShortcutsInhibitors |> List.exists (fun i -> i.Active && i.Surface.Id = surface.Id)
+        | None -> false
+    if pressed && server.SuperPressed && not kbInhibited && keycode = 16u then
         match st.FocusedSurface with
         | Some surface ->
             match st.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = surface.Id) with
@@ -3846,7 +3854,7 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
             | None -> ()
         | None -> ()
     // Super+Arrows: tile the focused window (left/right half, maximize, restore).
-    if not consumed && pressed && server.SuperPressed then
+    if not consumed && pressed && server.SuperPressed && not kbInhibited then
         let dir =
             match keycode with
             | 105u -> Some "left"
@@ -3858,13 +3866,13 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         | Some d -> snapFocusedWindow server d; consumed <- true
         | None -> ()
     // Super+1..4 switch workspace; Super+Shift+1..4 send the focused window there.
-    if not consumed && pressed && server.SuperPressed && keycode >= 2u && keycode <= 5u then
+    if not consumed && pressed && server.SuperPressed && not kbInhibited && keycode >= 2u && keycode <= 5u then
         let ws = int keycode - 2
         if server.ModifiersDepressed &&& 1u <> 0u then moveFocusedToWorkspace server ws
         else switchWorkspace server ws
         consumed <- true
     // Super+/ help sheet, Super+L lock, Super+E app launcher.
-    if not consumed && pressed && server.SuperPressed then
+    if not consumed && pressed && server.SuperPressed && not kbInhibited then
         match keycode with
         | 53u -> Composit.Applets.HelpOverlay.toggle (); consumed <- true
         | 38u -> Composit.Shell.Apps.DesktopPanel.onLock (); consumed <- true
@@ -3914,7 +3922,7 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         consumed <- true
     // Alt+Tab: cycle focus+raise through visible windows (Shift reverses). Cycle by
     // a stable order (window id) so raising the target doesn't scramble the sequence.
-    if not consumed && pressed && keycode = 15u && server.ModifiersDepressed &&& 8u <> 0u then
+    if not consumed && pressed && not kbInhibited && keycode = 15u && server.ModifiersDepressed &&& 8u <> 0u then
         let wins = server.SceneStack |> List.filter (isOnCurrentWorkspace server) |> List.sortBy SceneWindow.id
         match wins with
         | [] | [_] -> ()

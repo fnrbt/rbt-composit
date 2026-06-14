@@ -67,3 +67,12 @@ let mutable captureScreenshot: string -> bool = fun _ -> false
 /// The portal FileChooser backend calls this; default cancels immediately.
 let mutable requestFileChooser: string -> bool -> string -> (string list option -> unit) -> unit =
     fun _ _ _ cont -> cont None
+
+/// Inbound (Session → Core): set the desktop wallpaper from a local image path.
+/// Returns true if applied. The Wallpaper portal backend calls this; default is
+/// a no-op until the renderer/background wires it.
+let mutable setWallpaper: string -> bool = fun _ -> false
+
+/// Inbound (Session → Core): the active power profile changed (power-saver /
+/// balanced / performance) — for the System Settings pane. No-op until wired.
+let mutable onPowerProfile: string -> unit = fun _ -> ()

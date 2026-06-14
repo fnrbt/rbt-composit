@@ -111,6 +111,20 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         PortalFileChooser.Server(session, fun (title, save, name) cont ->
             Composit.Desktop.Ports.requestFileChooser title save name cont) |> ignore
         printfn "[session] portal FileChooser backend ready"
+        // org.freedesktop.impl.portal.Trash — sandboxed delete-to-trash.
+        PortalTrash.Server(session, fun path ->
+            match Composit.Xdg.Trash.trash path with Ok _ -> true | Error _ -> false) |> ignore
+        // org.freedesktop.impl.portal.Wallpaper — "Set as wallpaper".
+        PortalWallpaper.Server(session, fun (path, _target) -> Composit.Desktop.Ports.setWallpaper path) |> ignore
+        // org.freedesktop.impl.portal.Background — background-run + autostart.
+        PortalBackground.Server(session) |> ignore
+        // org.freedesktop.impl.portal.GlobalShortcuts — app-registered hotkeys.
+        PortalGlobalShortcuts.Server(session) |> ignore
+        // org.freedesktop.impl.portal.Notification — sandboxed-app notifications → toasts.
+        PortalNotification.Server(session,
+            (fun (appId, _id, title, body) -> Composit.Applets.Toasts.push appId title body),
+            (fun (_appId, _id) -> ())) |> ignore
+        printfn "[session] portal Trash/Wallpaper/Background/GlobalShortcuts/Notification backends ready"
         // org.freedesktop.ScreenSaver + PowerManagement.Inhibit — keep-awake.
         (match session.RequestName Inhibit.ScreenSaverName with Ok _ -> () | Error e -> printfn "[session] ScreenSaver name: %s" e)
         (match session.RequestName Inhibit.PowerName with Ok _ -> () | Error e -> printfn "[session] PowerManagement name: %s" e)
@@ -210,6 +224,26 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
                 Composit.Applets.SystemState.Battery <- Some(bat.Percent, UPower.stateText bat.State)
                 printfn "[session] battery: %d%% (%s)" bat.Percent (UPower.stateText bat.State)
          with ex -> printfn "[session] UPower query failed: %s" ex.Message)
+        // org.freedesktop.RealtimeKit1 — grant audio threads RT scheduling
+        // (PipeWire/Pulse). Only effective if we win the name (else the system
+        // rtkit keeps it). RequestName is blocking, so do it before Start.
+        (match system.RequestName RealtimeKit.BusName with
+         | Ok 1u ->
+             let rk = RealtimeKit.Server(system)
+             printfn "[session] RealtimeKit1 provider ready (maxRTPrio=%d minNice=%d)" rk.MaxRealtimePriority rk.MinNiceLevel
+         | Ok _ -> printfn "[session] RealtimeKit1: system rtkit owns the name"
+         | Error e -> printfn "[session] RealtimeKit1 name: %s" e)
+        // power-profiles-daemon — surface the active power profile.
+        (try
+            match PowerProfiles.activeProfile system with
+            | Some p ->
+                Composit.Desktop.Ports.onPowerProfile p
+                printfn "[session] power profile: %s (available: %s)" p (String.concat ", " (PowerProfiles.profiles system))
+            | None -> ()
+         with ex -> printfn "[session] power-profiles query failed: %s" ex.Message)
+        // UDisks2 — removable media available to a Places UI.
+        (try printfn "[session] removable volumes: %d" (UDisks2.volumes system).Length
+         with ex -> printfn "[session] UDisks2 query failed: %s" ex.Message)
 
         system.Start(loop)
         conns <- system :: conns
