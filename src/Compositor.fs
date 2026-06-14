@@ -428,6 +428,25 @@ type WlIdleInhibitor = {
     Surface: WlSurface
 }
 
+/// zwp_keyboard_shortcuts_inhibitor_v1 — a client surface asking the compositor
+/// to forward all key events (suppress compositor keybindings) while focused.
+/// Used by nested compositors, VM windows, remote-desktop viewers.
+type WlKeyboardShortcutsInhibitor = {
+    Id: uint32
+    Surface: WlSurface
+    SeatId: uint32
+    mutable Active: bool
+}
+
+/// xdg_toplevel_icon_v1 — a pending icon (name and/or buffers) a client builds
+/// then attaches to a toplevel via set_icon. Immutable once set.
+type WlToplevelIcon = {
+    Id: uint32
+    mutable Name: string option
+    mutable Buffers: (uint32 * int) list   // (wl_buffer id, scale)
+    mutable Immutable: bool
+}
+
 // ============================================================================
 // Viewporter Types (wp_viewporter)
 // ============================================================================
@@ -828,6 +847,23 @@ type WlObject =
     | SessionLockManager
     | SessionLockObj of WlSessionLock
     | SessionLockSurfaceObj of WlSessionLock
+    // keyboard-shortcuts-inhibit (nested compositors, VMs, remote desktop)
+    | KeyboardShortcutsInhibitManager
+    | KeyboardShortcutsInhibitorObj of WlKeyboardShortcutsInhibitor
+    // content-type hint (wp_content_type_v1) — surface id it targets
+    | ContentTypeManager
+    | ContentTypeObj of surfaceId: uint32
+    // tearing-control (wp_tearing_control_v1) — surface id it targets
+    | TearingControlManager
+    | TearingControlObj of surfaceId: uint32
+    // xdg-toplevel-icon (client-set taskbar/overview icons)
+    | ToplevelIconManager
+    | ToplevelIconObj of WlToplevelIcon
+    // pointer-gestures (touchpad swipe/pinch/hold)
+    | PointerGestures
+    | PointerGestureSwipeObj
+    | PointerGesturePinchObj
+    | PointerGestureHoldObj
 
 type Client = {
     Fd: int
@@ -952,6 +988,14 @@ type CompositorState = {
     mutable PendingActivation: WlSurface option
     // Idle Inhibit
     mutable IdleInhibitors: WlIdleInhibitor list
+    // keyboard-shortcuts-inhibit: surfaces granted a key grab while focused
+    mutable ShortcutsInhibitors: WlKeyboardShortcutsInhibitor list
+    // content-type / tearing-control hints, keyed by surface id
+    mutable ContentTypes: Map<uint32, uint32>
+    mutable TearingHints: Map<uint32, uint32>
+    // xdg-toplevel-icon: toplevel object id -> icon name (the taskbar resolves
+    // the name via IconTheme; buffer-only icons are held on the icon object)
+    mutable ToplevelIcons: Map<uint32, string>
     // Viewporter
     mutable Viewports: Map<uint32, WlViewport>  // surface id -> viewport
     // XDG Activation
@@ -1038,6 +1082,11 @@ module CompositorState =
         PendingActivation = None
         // Idle Inhibit
         IdleInhibitors = []
+        // keyboard-shortcuts-inhibit / content-type / tearing / toplevel-icon
+        ShortcutsInhibitors = []
+        ContentTypes = Map.empty
+        TearingHints = Map.empty
+        ToplevelIcons = Map.empty
         // Viewporter
         Viewports = Map.empty
         // XDG Activation
@@ -1277,6 +1326,23 @@ module Events =
     /// wp_presentation_feedback.discarded (opcode 2)
     let presentationDiscarded (buf: byte[]) offset fbId =
         writeHeader buf offset fbId 8 2
+
+    /// zwp_keyboard_shortcuts_inhibitor_v1.active (opcode 0, no args)
+    let keyboardShortcutsActive (buf: byte[]) offset inhibitorId =
+        writeHeader buf offset inhibitorId 8 0
+
+    /// zwp_keyboard_shortcuts_inhibitor_v1.inactive (opcode 1, no args)
+    let keyboardShortcutsInactive (buf: byte[]) offset inhibitorId =
+        writeHeader buf offset inhibitorId 8 1
+
+    /// xdg_toplevel_icon_manager_v1.icon_size (opcode 0, int size)
+    let xdgToplevelIconSize (buf: byte[]) offset mgrId (size: int) =
+        let off = writeHeader buf offset mgrId 12 0
+        writeUint32 buf off (uint32 size)
+
+    /// xdg_toplevel_icon_manager_v1.done (opcode 1, no args)
+    let xdgToplevelIconDone (buf: byte[]) offset mgrId =
+        writeHeader buf offset mgrId 8 1
 
     /// wl_buffer.release (opcode 0)
     let bufferRelease (buf: byte[]) offset bufferId =
@@ -1887,6 +1953,11 @@ module Handlers =
         off <- Events.registryGlobal client.SendBuffer off registryId 29u "xwayland_shell_v1" 1u
         // presentation-time (vsync feedback for mpv/games/toolkits).
         off <- Events.registryGlobal client.SendBuffer off registryId 30u "wp_presentation" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 31u "zwp_keyboard_shortcuts_inhibit_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 32u "wp_content_type_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 33u "wp_tearing_control_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 34u "xdg_toplevel_icon_manager_v1" 1u
+        off <- Events.registryGlobal client.SendBuffer off registryId 35u "zwp_pointer_gestures_v1" 3u
         client.SendOffset <- off
 
     /// wl_registry.bind (opcode 0)
@@ -1994,6 +2065,21 @@ module Handlers =
             // Emit current toplevels synchronously (in this bind roundtrip); the per-frame
             // reconcile (Composit.Desktop.ForeignToplevel) then handles ongoing changes.
             state.ForeignToplevelSync state
+        | "zwp_keyboard_shortcuts_inhibit_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, KeyboardShortcutsInhibitManager)
+        | "wp_content_type_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, ContentTypeManager)
+        | "wp_tearing_control_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, TearingControlManager)
+        | "xdg_toplevel_icon_manager_v1" ->
+            client.Objects <- client.Objects.Add(newId, ToplevelIconManager)
+            // Announce the icon sizes we can render, then `done` (spec: right after bind).
+            let mutable o = client.SendOffset
+            for s in [ 16; 24; 32; 48; 64 ] do o <- Events.xdgToplevelIconSize client.SendBuffer o newId s
+            o <- Events.xdgToplevelIconDone client.SendBuffer o newId
+            client.SendOffset <- o
+        | "zwp_pointer_gestures_v1" ->
+            client.Objects <- client.Objects.Add(newId, PointerGestures)
         | _ ->
             printfn "[proto] Unknown interface: %s" iface
 
@@ -2966,6 +3052,87 @@ module Handlers =
         printfn "[proto] zwp_idle_inhibitor_v1.destroy %d" objectId
         state.IdleInhibitors <- state.IdleInhibitors |> List.filter (fun i -> i.Id <> objectId)
         client.Objects <- client.Objects.Remove(objectId)
+
+    // ========================================================================
+    // keyboard-shortcuts-inhibit / content-type / tearing-control /
+    // xdg-toplevel-icon / pointer-gestures handlers
+    // ========================================================================
+
+    /// zwp_keyboard_shortcuts_inhibit_manager_v1.inhibit_shortcuts (id, surface, seat)
+    let shortcutsInhibitManagerInhibit (client: Client) (state: CompositorState) objectId payload off =
+        let newId, off = readUint32 payload off
+        let surfaceId, off = readUint32 payload off
+        let seatId, _ = readUint32 payload off
+        match client.Objects.TryFind surfaceId with
+        | Some (Surface surface) ->
+            let inh = { WlKeyboardShortcutsInhibitor.Id = newId; Surface = surface; SeatId = seatId; Active = true }
+            client.Objects <- client.Objects.Add(newId, KeyboardShortcutsInhibitorObj inh)
+            state.ShortcutsInhibitors <- inh :: state.ShortcutsInhibitors
+            // Activate immediately so the client may grab keys while focused.
+            client.SendOffset <- Events.keyboardShortcutsActive client.SendBuffer client.SendOffset newId
+        | _ -> printfn "[proto] shortcuts-inhibit: surface %d not found" surfaceId
+
+    let shortcutsInhibitorDestroy (client: Client) (state: CompositorState) objectId =
+        state.ShortcutsInhibitors <- state.ShortcutsInhibitors |> List.filter (fun i -> i.Id <> objectId)
+        client.Objects <- client.Objects.Remove objectId
+
+    /// wp_content_type_manager_v1.get_surface_content_type (id, surface)
+    let contentTypeManagerGet (client: Client) (state: CompositorState) objectId payload off =
+        let newId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        client.Objects <- client.Objects.Add(newId, ContentTypeObj surfaceId)
+
+    /// wp_content_type_v1.set_content_type (content_type: none=0 photo=1 video=2 game=3)
+    let contentTypeSet (client: Client) (state: CompositorState) surfaceId payload off =
+        let ct, _ = readUint32 payload off
+        state.ContentTypes <- state.ContentTypes.Add(surfaceId, ct)
+
+    /// wp_tearing_control_manager_v1.get_tearing_control (id, surface)
+    let tearingControlManagerGet (client: Client) (state: CompositorState) objectId payload off =
+        let newId, off = readUint32 payload off
+        let surfaceId, _ = readUint32 payload off
+        client.Objects <- client.Objects.Add(newId, TearingControlObj surfaceId)
+
+    /// wp_tearing_control_v1.set_presentation_hint (hint: 0=vsync 1=async)
+    let tearingControlSet (client: Client) (state: CompositorState) surfaceId payload off =
+        let hint, _ = readUint32 payload off
+        state.TearingHints <- state.TearingHints.Add(surfaceId, hint)
+
+    /// xdg_toplevel_icon_manager_v1.create_icon (id)
+    let toplevelIconCreate (client: Client) (state: CompositorState) objectId payload off =
+        let newId, _ = readUint32 payload off
+        let icon = { WlToplevelIcon.Id = newId; Name = None; Buffers = []; Immutable = false }
+        client.Objects <- client.Objects.Add(newId, ToplevelIconObj icon)
+
+    /// xdg_toplevel_icon_manager_v1.set_icon (toplevel, icon|null)
+    let toplevelIconSet (client: Client) (state: CompositorState) objectId payload off =
+        let toplevelId, off = readUint32 payload off
+        let iconId, _ = readUint32 payload off
+        match (if iconId = 0u then None else client.Objects.TryFind iconId) with
+        | Some (ToplevelIconObj icon) ->
+            icon.Immutable <- true
+            match icon.Name with
+            | Some n -> state.ToplevelIcons <- state.ToplevelIcons.Add(toplevelId, n)
+            | None -> ()
+        | _ -> state.ToplevelIcons <- state.ToplevelIcons.Remove toplevelId  // icon = null clears it
+
+    /// xdg_toplevel_icon_v1.set_name (icon_name)
+    let toplevelIconSetName (client: Client) (state: CompositorState) (icon: WlToplevelIcon) payload off =
+        let name, _ = readString payload off
+        if not icon.Immutable then icon.Name <- Some name
+
+    /// xdg_toplevel_icon_v1.add_buffer (buffer, scale)
+    let toplevelIconAddBuffer (client: Client) (state: CompositorState) (icon: WlToplevelIcon) payload off =
+        let bufId, off = readUint32 payload off
+        let scale, _ = readUint32 payload off
+        if not icon.Immutable then icon.Buffers <- (bufId, int scale) :: icon.Buffers
+
+    /// Generic gesture-object creator (swipe/pinch/hold). The object is
+    /// registered so the client can use/destroy it; gesture *events* are not yet
+    /// synthesized from libinput (touchpad gesture detection is a follow-up).
+    let pointerGestureGet (client: Client) (state: CompositorState) objectId payload off (obj: WlObject) =
+        let newId, _ = readUint32 payload off
+        client.Objects <- client.Objects.Add(newId, obj)
 
     // ========================================================================
     // Viewporter Handlers (wp_viewporter)
@@ -4101,6 +4268,78 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.idleInhibitorDestroy client state objectId
             | _ -> printfn "[proto] Unknown zwp_idle_inhibitor_v1 opcode %d" opcode
+
+        // ====================================================================
+        // keyboard-shortcuts-inhibit
+        // ====================================================================
+        | KeyboardShortcutsInhibitManager ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> Handlers.shortcutsInhibitManagerInhibit client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown zwp_keyboard_shortcuts_inhibit_manager_v1 opcode %d" opcode
+        | KeyboardShortcutsInhibitorObj _ ->
+            match opcode with
+            | 0us -> Handlers.shortcutsInhibitorDestroy client state objectId
+            | _ -> printfn "[proto] Unknown zwp_keyboard_shortcuts_inhibitor_v1 opcode %d" opcode
+
+        // ====================================================================
+        // content-type
+        // ====================================================================
+        | ContentTypeManager ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> Handlers.contentTypeManagerGet client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_content_type_manager_v1 opcode %d" opcode
+        | ContentTypeObj surfaceId ->
+            match opcode with
+            | 0us -> state.ContentTypes <- state.ContentTypes.Remove surfaceId; client.Objects <- client.Objects.Remove objectId
+            | 1us -> Handlers.contentTypeSet client state surfaceId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_content_type_v1 opcode %d" opcode
+
+        // ====================================================================
+        // tearing-control
+        // ====================================================================
+        | TearingControlManager ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> Handlers.tearingControlManagerGet client state objectId payload payloadOff
+            | _ -> printfn "[proto] Unknown wp_tearing_control_manager_v1 opcode %d" opcode
+        | TearingControlObj surfaceId ->
+            match opcode with
+            | 0us -> Handlers.tearingControlSet client state surfaceId payload payloadOff  // set_presentation_hint
+            | 1us -> state.TearingHints <- state.TearingHints.Remove surfaceId; client.Objects <- client.Objects.Remove objectId  // destroy
+            | _ -> printfn "[proto] Unknown wp_tearing_control_v1 opcode %d" opcode
+
+        // ====================================================================
+        // xdg-toplevel-icon
+        // ====================================================================
+        | ToplevelIconManager ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> Handlers.toplevelIconCreate client state objectId payload payloadOff   // create_icon
+            | 2us -> Handlers.toplevelIconSet client state objectId payload payloadOff      // set_icon
+            | _ -> printfn "[proto] Unknown xdg_toplevel_icon_manager_v1 opcode %d" opcode
+        | ToplevelIconObj icon ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> Handlers.toplevelIconSetName client state icon payload payloadOff      // set_name
+            | 2us -> Handlers.toplevelIconAddBuffer client state icon payload payloadOff    // add_buffer
+            | _ -> printfn "[proto] Unknown xdg_toplevel_icon_v1 opcode %d" opcode
+
+        // ====================================================================
+        // pointer-gestures (objects only; gesture detection not yet wired)
+        // ====================================================================
+        | PointerGestures ->
+            match opcode with
+            | 0us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGestureSwipeObj  // get_swipe_gesture
+            | 1us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGesturePinchObj  // get_pinch_gesture
+            | 2us -> client.Objects <- client.Objects.Remove objectId  // release
+            | 3us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGestureHoldObj   // get_hold_gesture (v3)
+            | _ -> printfn "[proto] Unknown zwp_pointer_gestures_v1 opcode %d" opcode
+        | PointerGestureSwipeObj | PointerGesturePinchObj | PointerGestureHoldObj ->
+            match opcode with
+            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | _ -> printfn "[proto] Unknown pointer-gesture opcode %d" opcode
 
         // ====================================================================
         // Viewporter

@@ -31,6 +31,14 @@
     <Compile Include="src/Applets/Tray.fs" />
     <Compile Include="src/Applets/Config.fs" />
     <Compile Include="src/Desktop/Ports.fs" />
+    <Compile Include="src/Xdg/Dirs.fs" />
+    <Compile Include="src/Xdg/Mime.fs" />
+    <Compile Include="src/Xdg/DesktopEntry.fs" />
+    <Compile Include="src/Xdg/IconTheme.fs" />
+    <Compile Include="src/Xdg/Trash.fs" />
+    <Compile Include="src/Xdg/RecentFiles.fs" />
+    <Compile Include="src/Xdg/Thumbnails.fs" />
+    <Compile Include="src/Xdg/Xcursor.fs" />
     <Compile Include="src/Compositor.fs" />
     <Compile Include="src/Desktop/DataExchange.fs" />
     <Compile Include="src/Desktop/Activation.fs" />
