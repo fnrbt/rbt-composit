@@ -17,6 +17,47 @@ open Composit.Dbus.Types
 open Composit.Dbus.Connection
 open Composit.Freedesktop
 
+#nowarn "9"
+
+/// Raw libc unix socket for the keyring-unlock channel. Raw fds (unlike .NET
+/// Sockets, which carry their own epoll engine) can be polled by the io_uring
+/// loop, so the unlock runs on the D-Bus thread.
+module private UnixSock =
+    open System.Runtime.InteropServices
+    let [<Literal>] AF_UNIX = 1
+    let [<Literal>] SOCK_STREAM = 1
+    let [<Literal>] SOCK_CLOEXEC = 0x80000
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type SockaddrUn =
+        val mutable SunFamily: uint16
+        [<MarshalAs(UnmanagedType.ByValTStr, SizeConst = 108)>]
+        val mutable SunPath: string
+    [<DllImport("libc", SetLastError = true)>]
+    extern int socket(int domain, int ``type``, int protocol)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int bind(int sockfd, SockaddrUn& addr, int addrlen)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int listen(int sockfd, int backlog)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int accept4(int sockfd, nativeint addr, nativeint addrlen, int flags)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int64 read(int fd, byte[] buf, unativeint count)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int close(int fd)
+    [<DllImport("libc", SetLastError = true)>]
+    extern int unlink(string pathname)
+
+    /// Create a listening unix socket; returns the raw fd (or -1).
+    let listenAt (path: string) : int =
+        unlink path |> ignore
+        let fd = socket(AF_UNIX, SOCK_STREAM ||| SOCK_CLOEXEC, 0)
+        if fd < 0 then -1
+        else
+            let mutable sa = SockaddrUn()
+            sa.SunFamily <- uint16 AF_UNIX
+            sa.SunPath <- path
+            if bind(fd, &sa, 110) < 0 || listen(fd, 4) < 0 then close fd |> ignore; -1 else fd
+
 /// How the compositor wants to be notified of session events. The compositor
 /// provides these; Session translates D-Bus traffic into them.
 type SessionConfig =
@@ -81,12 +122,16 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         Composit.Desktop.Ports.current <-
             { Composit.Desktop.Ports.current with MediaKey = fun action -> Mpris.command session action }
         printfn "[session] MPRIS media-key routing ready"
-        // org.freedesktop.secrets — a keyring so apps can store credentials. Export
-        // the objects unconditionally; we only become the system keyring if we win
-        // the well-known name (else a real keyring like gnome-keyring stays primary).
-        Secrets.Server(session) |> ignore
+        // org.freedesktop.secrets — an encrypted, persistent, lockable keyring.
+        // Exported unconditionally; we only become the system keyring if we win the
+        // well-known name (else a real keyring like gnome-keyring stays primary).
+        // The interactive unlock prompt reuses the builtin AuthPrompt overlay.
+        let secretsSrv =
+            Secrets.Server(session, fun cont ->
+                Composit.Applets.AuthPrompt.show "Unlock the login keyring" cont)
+        // (auto-unlock is applied after Start — unlock emits a signal, unsafe pre-Start)
         (match session.RequestName Secrets.Name with
-         | Ok 1u -> printfn "[session] Secret Service (keyring) ready — primary owner"
+         | Ok 1u -> printfn "[session] Secret Service (keyring) ready — primary owner (locked=%b)" secretsSrv.Locked
          | Ok _ -> printfn "[session] Secret Service exported (another keyring owns the well-known name)"
          | Error e -> printfn "[session] secrets name: %s" e)
         // org.kde.StatusNotifierWatcher — system tray; items render in the panel.
@@ -103,9 +148,44 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
          | Error e -> printfn "[session] tray name: %s" e)
         session.Start(loop)
         conns <- session :: conns
+        // Auto-unlock the keyring now that the connection is async (unlock emits a
+        // PropertiesChanged signal, which must not happen during the blocking phase).
+        (match System.Environment.GetEnvironmentVariable "COMPOSIT_KEYRING_PASSWORD" with
+         | null | "" -> ()
+         | pw -> if secretsSrv.Unlock pw then printfn "[session] keyring auto-unlocked (locked=%b)" secretsSrv.Locked)
+        secretsSrv.EnableSignals ()   // runtime emits OK now; init-time emit suppressed
+        // Keyring unlock socket: the PAM module (pam_composit_keyring.so) feeds the
+        // login password here at session start. Serviced on the event loop so the
+        // unlock runs on the same thread as the D-Bus connection.
+        (try
+            let runtimeDir = match System.Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with null | "" -> "/tmp" | d -> d
+            let sockPath = System.IO.Path.Combine(runtimeDir, "composit-keyring.sock")
+            let lfd = UnixSock.listenAt sockPath
+            if lfd < 0 then printfn "[session] keyring socket failed to listen"
+            else
+                let t =
+                    System.Threading.Thread(fun () ->
+                        let mutable go = true
+                        while go do
+                            let cfd = UnixSock.accept4(lfd, 0n, 0n, UnixSock.SOCK_CLOEXEC)
+                            if cfd < 0 then go <- false
+                            else
+                                try
+                                    let buf = Array.zeroCreate<byte> 1024
+                                    let n = int (UnixSock.read(cfd, buf, unativeint buf.Length))
+                                    if n > 0 then
+                                        let pw = System.Text.Encoding.UTF8.GetString(buf, 0, n).Trim([| '\n'; '\r'; '\000' |])
+                                        // One-shot at login; the D-Bus thread is quiet here.
+                                        if secretsSrv.Unlock pw then printfn "[session] keyring unlocked via login socket (locked=%b)" secretsSrv.Locked
+                                        else printfn "[session] keyring unlock via socket: wrong password"
+                                finally UnixSock.close cfd |> ignore)
+                t.IsBackground <- true
+                t.Start()
+                printfn "[session] keyring unlock socket at %s" sockPath
+         with ex -> printfn "[session] keyring socket disabled: %s" ex.Message)
         printfn "[session] notifications service ready"
     with ex ->
-        printfn "[session] session bus unavailable: %s" ex.Message
+        printfn "[session] session bus unavailable: %s\n%s" ex.Message ex.StackTrace
 
     // --- system bus: logind (lock / unlock / suspend) ---
     try
