@@ -51,6 +51,12 @@ republishes, rsyncs, and restarts Composit on the VM console).
   which path you got in `/tmp/composit.log` (`GLES-direct scanout enabled` vs
   `CPU dumb-buffer`). No NVENC/VAAPI/ffmpeg helper is built — encoding only
   initializes with `--ws-port`/`--stream-port`, which the VM doesn't use.
+  To force the **native CPU dumb-buffer** path explicitly (no GL at all —
+  renderer rasterizes the scene on the CPU and mode-sets it directly, distinct
+  from the software-GL path), set `COMPOSIT_NO_EGL=1` (add `export
+  COMPOSIT_NO_EGL=1` to `~/composit/run-vm.sh`, then
+  `sudo systemctl restart getty@tty1`); the log then shows
+  `Mode: DRM (real display, CPU dumb buffer)`.
 - **Launch**: `virt-customize` sets autologin on **tty1**; the user's
   `.bash_profile` execs `~/composit/run-vm.sh`, which runs
   `Composit --session --theme wm2 --test-control-port 9100`. `--session` brings
