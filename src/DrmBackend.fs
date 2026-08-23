@@ -163,6 +163,10 @@ type DrmOutputState = {
     mutable CurrentFb: uint32
     mutable NextFb: uint32
     mutable WaitingForFlip: bool
+    /// When the driver rejects drmModePageFlip we fall back to a blocking mode set,
+    /// which gives us no completion event. We still want vblank-ish pacing, so the
+    /// output is parked as "waiting" until this Unix-ms deadline (see `flipPending`).
+    mutable FlipFallbackUntilMs: int64
     /// First successful frame does a full mode set; later frames page flip
     mutable ModeSet: bool
     /// DRM framebuffer ID per GBM BO (the surface's swapchain BOs cycle, so
@@ -190,6 +194,17 @@ type DrmBackendState = {
     mutable TtyFd: int
     mutable Running: bool
     FrameSignal: WlSignal<DrmOutputState>
+    /// Device number of the card, so logind's PauseDevice/ResumeDevice signals
+    /// (which identify devices by major:minor) can be matched to this backend.
+    DevMajor: uint32
+    DevMinor: uint32
+    /// True when logind opened the card for us (Session.TakeDevice) and therefore
+    /// owns DRM master on our behalf.
+    ViaLogind: bool
+    /// Set between PauseDevice and ResumeDevice: another VT has the display, we
+    /// hold no DRM master, and every ioctl on the card would fail. Nothing may be
+    /// rendered or flipped while this is true.
+    mutable Paused: bool
 }
 
 module DrmBackendImpl =
@@ -462,6 +477,7 @@ module DrmBackendImpl =
                 CurrentFb = 0u
                 NextFb = 0u
                 WaitingForFlip = false
+                FlipFallbackUntilMs = 0L
                 ModeSet = false
                 FbCache = System.Collections.Generic.Dictionary<nativeint, uint32>()
                 DumbHandle = 0u
@@ -506,38 +522,65 @@ let tryCreate () : DrmBackendState option =
         printfn "[drm] No DRM devices found"
         None
     else
-        // Try each card until one has a connected output and grants us DRM master
+        // Give a card back the way we got it: logind's devices go through
+        // ReleaseDevice so it stops accounting for them, everything else is a plain
+        // close.
+        let closeDevice (dev: DrmDevice) (viaLogind: bool) =
+            if viaLogind then
+                match Composit.Logind.current with
+                | Some s when s.CloseDevice dev.Fd -> ()
+                | _ -> DrmDevice.close dev
+            else DrmDevice.close dev
+
+        // Try each card until one has a connected output and grants us DRM master.
+        // With logind the card arrives already open and already mastered (it drops
+        // and restores master for us around VT switches), so drmSetMaster - which
+        // only works while our VT is in the foreground - is skipped entirely.
         let tryDevice (devicePath: string) =
-            match DrmDevice.tryOpen devicePath with
+            let opened =
+                match Composit.Logind.current with
+                | Some session ->
+                    match session.TakeDevicePath devicePath with
+                    | Ok (fd, inactive) ->
+                        match DrmDevice.fromFd fd devicePath with
+                        | Some dev -> Some(dev, true, inactive)
+                        | None -> session.CloseDevice fd |> ignore; None
+                    | Error e ->
+                        printfn "[drm] %s: logind TakeDevice failed (%s) — opening it directly" devicePath e
+                        DrmDevice.tryOpen devicePath |> Option.map (fun dev -> dev, false, false)
+                | None -> DrmDevice.tryOpen devicePath |> Option.map (fun dev -> dev, false, false)
+            match opened with
             | None -> None
-            | Some dev ->
-                if Drm.Native.drmIsMaster(dev.Fd) = 0 && Drm.Native.drmSetMaster(dev.Fd) <> 0 then
+            | Some (dev, viaLogind, inactive) ->
+                if not viaLogind && Drm.Native.drmIsMaster(dev.Fd) = 0 && Drm.Native.drmSetMaster(dev.Fd) <> 0 then
                     printfn "[drm] %s: another process is DRM master, skipping" devicePath
-                    DrmDevice.close dev
+                    closeDevice dev viaLogind
                     None
                 else
+                    if inactive then
+                        printfn "[drm] %s: logind handed it over paused — the session is not on the foreground VT" devicePath
                     let connected =
                         DrmBackendImpl.scanConnectors dev.Fd
                         |> List.filter (fun (_, _, _, status, modes, _) ->
                             status = ConnectorStatus.Connected && not modes.IsEmpty)
                     if connected.IsEmpty then
                         printfn "[drm] %s: no connected outputs" devicePath
-                        DrmDevice.close dev
+                        closeDevice dev viaLogind
                         None
                     else
-                        printfn "[drm] Using %s: %s (atomic=%b)" devicePath dev.Name dev.UseAtomic
-                        Some (dev, connected)
+                        printfn "[drm] Using %s: %s (atomic=%b, logind=%b)" devicePath dev.Name dev.UseAtomic viaLogind
+                        Some (dev, connected, viaLogind, inactive)
 
         match devices |> List.tryPick tryDevice with
         | None ->
             printfn "[drm] No usable DRM device (no connected outputs or no master)"
             None
-        | Some (dev, connected) ->
+        | Some (dev, connected, viaLogind, inactive) ->
             // Create GBM device
             match GbmDevice.create dev.Fd with
             | None ->
                 printfn "[drm] Failed to create GBM device"
-                DrmDevice.close dev
+                closeDevice dev viaLogind
                 None
             | Some gbm ->
                 let crtcs = DrmBackendImpl.getCrtcIds dev.Fd
@@ -557,13 +600,13 @@ let tryCreate () : DrmBackendState option =
                 if crtcId = 0u then
                     printfn "[drm] No CRTC available"
                     GbmDevice.destroy gbm
-                    DrmDevice.close dev
+                    closeDevice dev viaLogind
                     None
                 else
                     match DrmBackendImpl.initOutput dev.Fd gbm connId crtcId preferredMode with
                     | None ->
                         GbmDevice.destroy gbm
-                        DrmDevice.close dev
+                        closeDevice dev viaLogind
                         None
                     | Some output ->
                         // Try GLES on the GBM surface (direct GPU scanout).
@@ -600,9 +643,11 @@ let tryCreate () : DrmBackendState option =
                         if egl.IsNone && output.DumbPtr = 0n then
                             GbmSurface.destroy output.GbmSurface
                             GbmDevice.destroy gbm
-                            DrmDevice.close dev
+                            closeDevice dev viaLogind
                             None
                         else
+                            let major, minor =
+                                Composit.Logind.deviceNumber dev.Path |> Option.defaultValue (0u, 0u)
                             Some {
                                 DrmFd = dev.Fd
                                 GbmDevice = gbm
@@ -611,6 +656,10 @@ let tryCreate () : DrmBackendState option =
                                 TtyFd = setupVt ()
                                 Running = true
                                 FrameSignal = WlSignal()
+                                DevMajor = major
+                                DevMinor = minor
+                                ViaLogind = viaLogind
+                                Paused = inactive
                             }
 
 /// Render a solid color to framebuffer
@@ -641,10 +690,60 @@ let private fbForBo (state: DrmBackendState) (output: DrmOutputState) (bo: GbmBo
             Some fb
         | None -> None
 
+/// Pacing interval used when the driver refuses async page flips.
+let flipFallbackIntervalMs = 16
+
+let mutable private pageFlipFallbackWarned = false
+
+/// True while this output must not be repainted yet: either a real page flip is in
+/// flight (completion arrives on the DRM fd), or we are inside the synthetic
+/// post-`setModeSync` pacing window. Self-clears once that window expires.
+let flipPending (output: DrmOutputState) (nowMs: int64) : bool =
+    if not output.WaitingForFlip then false
+    elif output.FlipFallbackUntilMs = 0L then true
+    elif nowMs >= output.FlipFallbackUntilMs then
+        output.WaitingForFlip <- false
+        output.FlipFallbackUntilMs <- 0L
+        false
+    else true
+
+/// logind revoked the card (a VT switch is starting): stop scanning out. Any page
+/// flip still in flight will never complete - we hold no master - so the pending
+/// buffer goes straight back to the swapchain and the output stops counting as
+/// busy. Call PauseDeviceComplete once this returns; the switch waits on it.
+let pause (state: DrmBackendState) =
+    if not state.Paused then
+        state.Paused <- true
+        for output in state.Outputs do
+            match output.NextBo with
+            | Some bo -> GbmSurface.releaseBuffer output.GbmSurface bo
+            | None -> ()
+            output.NextBo <- None
+            output.NextFb <- 0u
+            output.WaitingForFlip <- false
+            output.FlipFallbackUntilMs <- 0L
+        printfn "[drm] paused (VT switched away)"
+
+/// logind handed the card back: master is ours again, but the CRTC now holds
+/// whatever the other session left there, so the next frame has to do a full mode
+/// set rather than a page flip. DRM framebuffers and the EGL/GBM surface survive a
+/// master drop, so nothing else needs rebuilding.
+let resume (state: DrmBackendState) =
+    if state.Paused then
+        state.Paused <- false
+        for output in state.Outputs do
+            output.ModeSet <- false
+            output.WaitingForFlip <- false
+            output.FlipFallbackUntilMs <- 0L
+        printfn "[drm] resumed (VT switched back)"
+
 /// Present the frame just rendered into the GBM surface. Call AFTER eglSwapBuffers.
 /// First frame does a blocking mode set; later frames request an async page flip
 /// (completion arrives on the DRM fd; call handlePageFlipComplete from the event loop).
 let presentGlFrame (state: DrmBackendState) (output: DrmOutputState) : bool =
+    // Paused = another VT owns the display. Every mode set / page flip would fail
+    // with EACCES, and the blocking-setModeSync fallback below would hammer it.
+    if state.Paused then false else
     match GbmSurface.lockFrontBuffer output.GbmSurface with
     | None ->
         printfn "[drm] Failed to lock front buffer"
@@ -677,7 +776,13 @@ let presentGlFrame (state: DrmBackendState) (output: DrmOutputState) : bool =
                     output.WaitingForFlip <- true
                     true
                 else
-                    // Page flip rejected (driver quirk) - blocking mode set keeps us going
+                    // Page flip rejected (driver quirk) - blocking mode set keeps us
+                    // going, but gives no flip completion event. Warn once, then pace
+                    // ourselves off a ~16ms deadline so we don't mode-set in a spin.
+                    if not pageFlipFallbackWarned then
+                        pageFlipFallbackWarned <- true
+                        printfn "[drm] drmModePageFlip rejected (ret=%d errno=%d) - falling back to blocking setModeSync, paced at ~%dms"
+                            ret (System.Runtime.InteropServices.Marshal.GetLastWin32Error()) flipFallbackIntervalMs
                     DrmBackendImpl.setModeSync state.DrmFd output.Crtc.Id newFbId
                         output.Connector.Id output.Mode |> ignore
                     match output.CurrentBo with
@@ -685,6 +790,9 @@ let presentGlFrame (state: DrmBackendState) (output: DrmOutputState) : bool =
                     | None -> ()
                     output.CurrentBo <- Some newBo
                     output.CurrentFb <- newFbId
+                    output.WaitingForFlip <- true
+                    output.FlipFallbackUntilMs <-
+                        System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 flipFallbackIntervalMs
                     true
 
 /// Handle page flip completion: the new buffer is now scanned out, so the old
@@ -700,6 +808,7 @@ let handlePageFlipComplete (output: DrmOutputState) =
     output.NextBo <- None
     output.NextFb <- 0u
     output.WaitingForFlip <- false
+    output.FlipFallbackUntilMs <- 0L
 
 /// Destroy backend
 let destroy (state: DrmBackendState) =
@@ -726,4 +835,8 @@ let destroy (state: DrmBackendState) =
 
     GbmDevice.destroy state.GbmDevice
     restoreVt state.TtyFd
-    Drm.Native.close(state.DrmFd) |> ignore
+    // A logind-owned card is handed back with ReleaseDevice (which also closes our
+    // fd); anything we opened ourselves is just closed.
+    match (if state.ViaLogind then Composit.Logind.current else None) with
+    | Some session when session.CloseDevice state.DrmFd -> ()
+    | _ -> Drm.Native.close(state.DrmFd) |> ignore
