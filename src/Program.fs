@@ -5729,7 +5729,25 @@ let handleNewClient (server: Server) (clientFd: int) =
 /// Compositor entry. `sessionInit` is invoked once the io_uring event loop
 /// exists, letting the (D-Bus-aware) Session layer hook in without the core
 /// ever referencing D-Bus. Standalone callers pass `ignore`.
+module private Caps =
+    [<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+    extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
+    let PR_CAP_AMBIENT = 47
+    let PR_CAP_AMBIENT_CLEAR_ALL = 4un
+
+    /// pam_systemd (systemd >= 254) grants user sessions CAP_WAKE_ALARM as an
+    /// *ambient* capability, which every exec'd child inherits. bubblewrap -
+    /// i.e. every Flatpak app - refuses to start a process that has capabilities
+    /// without being setuid ("Unexpected capabilities but not setuid"). We need
+    /// none of them, so drop the ambient set before spawning anything.
+    let dropAmbient () =
+        try
+            if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0un, 0un, 0un) <> 0 then
+                printfn "[init] prctl(PR_CAP_AMBIENT_CLEAR_ALL) failed (errno %d)" (System.Runtime.InteropServices.Marshal.GetLastWin32Error())
+        with ex -> printfn "[init] could not clear ambient capabilities: %s" ex.Message
+
 let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> unit) =
+    Caps.dropAmbient ()
     printfn "==================================="
     printfn "  Composit - F# Wayland Compositor"
     printfn "==================================="
@@ -5833,11 +5851,25 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Create Wayland display
         printfn "[init] Creating Wayland display..."
         use wlDisplay = new WlDisplay(loop)
-        let socketName = wlDisplay.AddSocketAuto()
-        // Export early so anything the session spawns (autostart, portal handlers)
-        // inherits it. Re-set later too, harmlessly.
+        let socketPath = wlDisplay.AddSocketAuto()
+        // Export the socket NAME (wayland-N), not its path: libwayland accepts
+        // either, but Flatpak forwards the socket named by WAYLAND_DISPLAY into
+        // the sandbox and silently falls back to wayland-0 (another compositor's)
+        // when given an absolute path. Exported early so anything the session
+        // spawns (autostart, portal handlers) inherits it; re-set later too.
+        let socketName = System.IO.Path.GetFileName socketPath
         Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
-        printfn "[init] Listening on WAYLAND_DISPLAY=%s" socketName
+        // We ARE the Wayland session for everything we spawn. A login on a VT
+        // exports XDG_SESSION_TYPE=tty, which makes GTK/Qt/Electron/Chromium
+        // conclude there is no Wayland and go looking for an X server.
+        Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", "wayland")
+        if String.IsNullOrEmpty(Environment.GetEnvironmentVariable "XDG_CURRENT_DESKTOP") then
+            Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", "composit")
+        // Electron honours this env var; Chromium/Brave need --ozone-platform-hint=auto
+        // in their flags file (~/.var/app/<id>/config/<browser>-flags.conf for flatpaks).
+        if String.IsNullOrEmpty(Environment.GetEnvironmentVariable "ELECTRON_OZONE_PLATFORM_HINT") then
+            Environment.SetEnvironmentVariable("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+        printfn "[init] Listening on WAYLAND_DISPLAY=%s (%s)" socketName socketPath
 
         // Take control of the logind session before opening anything on the seat.
         // With it, logind opens /dev/dri + /dev/input for us (no setfacl, no video/
