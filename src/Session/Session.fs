@@ -83,15 +83,7 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
     // inherit WAYLAND_DISPLAY/XDG_RUNTIME_DIR from us, so they connect back.
     if System.Environment.GetEnvironmentVariable "COMPOSIT_SPAWN_NATIVE" = "1" then
         Composit.Desktop.Ports.current <-
-            { Composit.Desktop.Ports.current with
-                SpawnClient = fun cmd ->
-                    try
-                        let psi = System.Diagnostics.ProcessStartInfo("/bin/sh")
-                        psi.ArgumentList.Add("-c")
-                        psi.ArgumentList.Add(cmd)
-                        psi.UseShellExecute <- false
-                        System.Diagnostics.Process.Start psi |> ignore
-                    with ex -> printfn "[launch] native spawn of '%s' failed: %s" cmd ex.Message }
+            { Composit.Desktop.Ports.current with SpawnClient = Composit.Desktop.Ports.nativeSpawnLauncher }
         printfn "[session] native app launcher enabled (COMPOSIT_SPAWN_NATIVE=1)"
 
     // --- session bus: org.freedesktop.Notifications service ---
