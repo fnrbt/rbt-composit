@@ -2,13 +2,17 @@
 
 ## Running locally on the laptop panel (DRM seat)
 
+The compositor takes control of its **logind session** (`src/Logind.fs`): logind opens
+/dev/dri + /dev/input for it (`Session.TakeDevice`), holds DRM master on its behalf, and
+coordinates VT switching. So the one thing that matters is *which session it runs in* —
+`TakeControl` fails if something else (mutter/gdm) already controls that session.
+
+**Log in on a free VT and run it from there** (Ctrl+Alt+F3 → agetty login gives you a
+session of your own on tty3, with its own `XDG_SESSION_ID`):
+
 ```bash
 dotnet build -c Release
-sudo systemctl stop gdm
-sudo chvt 3   # IMPORTANT: after gdm stops the active VT is gdm's empty tty1; logind only
-              # grants /dev/dri ACLs to the session on the *active* VT — switch to the
-              # VT your login session is on (check `loginctl list-sessions`)
-sudo setfacl -m u:$USER:rw /dev/input/event*   # compositor opens evdev directly
+# from a login shell on the VT you want the compositor on (loginctl list-sessions):
 systemctl --user reset-failed composit-local 2>/dev/null
 systemd-run --user --unit composit-local \
   -p StandardOutput=file:/tmp/composit-local.log -p StandardError=file:/tmp/composit-local.log \
@@ -17,10 +21,29 @@ systemd-run --user --unit composit-local \
 systemd-run --user --unit composit-foot -E WAYLAND_DISPLAY=wayland-0 -E XDG_RUNTIME_DIR=/run/user/1000 foot
 ```
 
-- `scripts/run-local.sh` mutes the VT (KD_GRAPHICS + keyboard K_OFF via sudo) so keystrokes
-  don't leak into the shell/Claude session underneath, and restores it on exit (even on crash).
-- **Exit with Ctrl+Alt+F1..F12** (handled in `dispatchKey`, local DRM only) or the wm2 root
-  menu's Exit — the compositor drops DRM master and the console comes back.
+- Session discovery (`Logind.Session.tryOpen`): `XDG_SESSION_ID` → `GetSessionByPID` → the
+  user's only seated session (or the one on the foreground VT). The middle step fails for
+  anything started with `systemd-run --user`, since those units live in `user@.service`
+  rather than `session-N.scope` — hence the scan. Pass `-E XDG_SESSION_ID=3` to systemd-run
+  to be explicit when several of your sessions have a VT.
+- No `sudo setfacl` and no `sudo chvt`: logind hands over the devices, and the session does
+  not have to be the active one to take control (devices arrive paused and activate when the
+  VT comes forward). `systemctl stop gdm` is no longer needed either — GNOME can keep tty2.
+- **Ctrl+Alt+F1..F12 switches VT** (`Seat.SwitchTo`, handled in `dispatchKey`); switching back
+  re-mode-sets and resumes input. Quit with the wm2 root menu's Exit or `systemctl --user stop
+  composit-local`.
+- Startup log says which mode is in effect: `[logind] session N on seat0 vtM ...` +
+  `[init] logind handover armed`, or `[init] No logind session: opening /dev/dri and
+  /dev/input directly ... Ctrl+Alt+Fn exits instead of switching VT`.
+- `COMPOSIT_LOGIND_FORCE=1` passes `force=true` to TakeControl, **stealing** the session from
+  whoever holds it (i.e. from mutter, if you run it inside the GNOME session). The other
+  compositor loses its devices and usually its display — only for deliberate experiments.
+- Fallback path (no logind: VM, container, an uncontrollable session) is unchanged: the
+  compositor opens the device nodes itself, needs the ACLs `scripts/run-local.sh` tries to
+  set, and Ctrl+Alt+Fn exits (dropping DRM master) as the escape hatch.
+- `scripts/run-local.sh` also mutes the launching VT (KD_GRAPHICS + keyboard K_OFF via sudo)
+  so keystrokes don't leak into the shell underneath, and restores it on exit (even on crash).
+  Both sudo steps are best-effort now.
 - Drive it remotely via the test-control port (line-JSON over TCP):
   `printf '{"cmd":"screenshot","args":{"path":"/tmp/s.png"}}\n' | ncat -w3 127.0.0.1 9100`
   (`mousedown`/`mouseup`/`keypress` go through the real input path; `click` only reaches

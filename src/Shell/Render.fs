@@ -51,7 +51,6 @@ let renderAppWindowToFramebuffer (window: AppWindow) : Framebuffer =
 /// State for managing built-in app windows
 type AppWindowManager() =
     let mutable windows: AppWindow list = []
-    let mutable tickCounter = 0
 
     /// Add a window
     member _.AddWindow(window: AppWindow) =
@@ -60,19 +59,25 @@ type AppWindowManager() =
     /// Get all windows
     member _.Windows = windows
 
-    /// Tick all apps (call once per frame or periodically)
-    member _.Tick() =
-        tickCounter <- tickCounter + 1
-        // Update clock every frame — marks its own window dirty
+    /// Tick the time-driven built-in apps. Driven by a 1 Hz event-loop timer (not
+    /// once per composite), and only the windows whose *displayed* text actually
+    /// moved are marked dirty — the panel clock is HH:mm, so it changes once a
+    /// minute, while the clock face (HH:mm:ss) and the system monitor change every
+    /// second. Returns true when something needs repainting.
+    member _.Tick() : bool =
         Clock.tick()
-        // Update desktop panel clock
+        SystemMonitor.tick()
+        let panelBefore = DesktopPanel.panelState.ClockText.Value
         DesktopPanel.tickClock()
-        // Update system monitor every 60 frames (~1 second at 60fps)
-        if tickCounter % 60 = 0 then
-            SystemMonitor.tick()
-        // Clock and panel update every frame; other windows only redraw on interaction
+        let panelChanged = DesktopPanel.panelState.ClockText.Value <> panelBefore
+        let mutable dirty = false
         for w in windows do
-            match w.Title with
-            | "Clock" | "Panel" -> w.NeedsRedraw <- true
-            | "System Monitor" -> if tickCounter % 60 = 0 then w.NeedsRedraw <- true
-            | _ -> ()
+            let needs =
+                match w.Title with
+                | "Clock" | "System Monitor" -> w.Visible
+                | "Panel" -> w.Visible && panelChanged
+                | _ -> false
+            if needs then
+                w.NeedsRedraw <- true
+                dirty <- true
+        dirty

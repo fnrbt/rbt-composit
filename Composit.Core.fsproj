@@ -1,10 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- Composit.Core: the pure compositor — event loop, render, Wayland protocol,
-       input plumbing, the Desktop/* protocol handlers, streaming. Deliberately
-       has NO reference to ../dbus or ../freedesktop, so the compiler guarantees
-       the core cannot reach D-Bus. The session/desktop layer lives in the entry
-       exe (Composit.fsproj) and hooks in via Composit.Desktop.Ports + run's
-       injected sessionInit. -->
+       input plumbing, the Desktop/* protocol handlers, streaming. It has NO
+       reference to ../freedesktop, so the desktop/session services (portals,
+       secrets, notifications, polkit...) cannot leak into the core — they live in
+       the entry exe (Composit.fsproj) and hook in via Composit.Desktop.Ports +
+       run's injected sessionInit. The one D-Bus dependency is ../dbus for
+       src/Logind.fs: seat ownership (which device fds we get, and when we must
+       let go of them for a VT switch) is a property of the backend itself, not of
+       the desktop layer. -->
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -16,6 +19,7 @@
     <Compile Include="src/Drm.fs" />
     <Compile Include="src/Gbm.fs" />
     <Compile Include="src/Egl.fs" />
+    <Compile Include="src/Logind.fs" />
     <Compile Include="src/DrmBackend.fs" />
     <Compile Include="src/Libinput.fs" />
     <Compile Include="src/Seat.fs" />
@@ -70,6 +74,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../event_loop/EventLoop.fsproj" />
+    <ProjectReference Include="../dbus/Dbus.fsproj" />
     <ProjectReference Include="../wayland/Wayland.fsproj" />
     <ProjectReference Include="../renderer/Renderer.fsproj" />
     <ProjectReference Include="../widgets/Widgets.fsproj" />

@@ -825,9 +825,9 @@ module DrmDevice =
             setClientCap fd DrmClientCap.ATOMIC 1UL
         else false
 
-    /// Open a DRM device
-    let tryOpen path =
-        let fd = openFile(path, O_RDWR ||| O_CLOEXEC)
+    /// Wrap an already-open DRM fd (logind's Session.TakeDevice hands us one, so
+    /// the compositor never has to open /dev/dri itself).
+    let fromFd (fd: int) (path: string) =
         if fd < 0 then
             None
         else
@@ -867,6 +867,10 @@ module DrmDevice =
                 Connectors = []
                 Framebuffers = Map.empty
             }
+
+    /// Open a DRM device
+    let tryOpen path =
+        fromFd (openFile(path, O_RDWR ||| O_CLOEXEC)) path
 
     /// Close a DRM device
     let close (dev: DrmDevice) =

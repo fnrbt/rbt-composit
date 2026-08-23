@@ -879,6 +879,9 @@ type Client = {
     mutable FdsToSend: System.Collections.Generic.Queue<int>
     /// Queue of received file descriptors (for create_pool messages)
     mutable ReceivedFds: System.Collections.Generic.Queue<int>
+    /// wl_compositor version this client bound (0 = not yet). Gates events that
+    /// only exist from a given version (preferred_buffer_scale is v6).
+    mutable CompositorVersion: uint32
 }
 
 // ============================================================================
@@ -975,6 +978,11 @@ type CompositorState = {
     mutable IdleDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
     /// Unix-ms timestamp of the last keyboard/pointer input (for idle detection).
     mutable LastInputTime: int64
+    /// Set whenever a client request changed visible state (commit, map/unmap,
+    /// configure ack, cursor, subsurface/popup, screencopy, frame callback...).
+    /// The main loop ORs this into Server.NeedsFrame and clears it, so the
+    /// compositor only repaints when something actually happened.
+    mutable FrameRequested: bool
     /// Set while the session is locked (ext-session-lock). Set by Composit.Desktop.SessionLock.
     mutable SessionLock: WlSessionLock option
     mutable SessionLockDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
@@ -1076,6 +1084,7 @@ module CompositorState =
         OutputConfigSerial = 0u
         IdleDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.IdleNotify
         LastInputTime = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        FrameRequested = true
         SessionLock = None
         SessionLockDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.SessionLock
         VirtualKeymap = None
@@ -1306,6 +1315,16 @@ module Events =
     let shmFormat (buf: byte[]) offset shmId format =
         let off = writeHeader buf offset shmId 12 0
         writeUint32 buf off format
+
+    /// wl_surface.preferred_buffer_scale (event opcode 2, since wl_compositor v6)
+    let surfacePreferredBufferScale (buf: byte[]) offset surfaceId (factor: int) =
+        let off = writeHeader buf offset surfaceId 12 2
+        writeInt32 buf off factor
+
+    /// wl_surface.preferred_buffer_transform (event opcode 3, since wl_compositor v6)
+    let surfacePreferredBufferTransform (buf: byte[]) offset surfaceId (transform: uint32) =
+        let off = writeHeader buf offset surfaceId 12 3
+        writeUint32 buf off transform
 
     /// wp_presentation.clock_id (opcode 0) — which clock the timestamps use.
     let presentationClockId (buf: byte[]) offset presentationId clkId =
@@ -1970,6 +1989,7 @@ module Handlers =
 
         match iface with
         | "wl_compositor" ->
+            client.CompositorVersion <- version
             client.Objects <- client.Objects.Add(newId, Compositor)
         | "wl_shm" ->
             client.Objects <- client.Objects.Add(newId, Shm)
@@ -2117,6 +2137,14 @@ module Handlers =
         }
 
         client.Objects <- client.Objects.Add(surfaceId, Surface surface)
+        // v6 clients (GTK4) take the surface's scale from these events rather than
+        // from wl_output.enter; GTK 4.22 keeps scale 0 (and crashes realizing the
+        // window icon) until the first one arrives, so send them up front.
+        if client.CompositorVersion >= 6u then
+            let mutable off = client.SendOffset
+            off <- Events.surfacePreferredBufferScale client.SendBuffer off surfaceId 1
+            off <- Events.surfacePreferredBufferTransform client.SendBuffer off surfaceId 0u
+            client.SendOffset <- off
         state.Surfaces <- surface :: state.Surfaces
 
     /// wl_compositor.create_region (opcode 1)
@@ -2302,6 +2330,8 @@ module Handlers =
     /// wl_surface.commit (opcode 6)
     let surfaceCommit (client: Client) (state: CompositorState) objectId payload off =
         printfn "[proto] wl_surface.commit"
+        // New content / geometry: the compositor needs to repaint.
+        state.FrameRequested <- true
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
@@ -3966,6 +3996,12 @@ module Handlers =
         evtOff <- Events.xdgOutputName client.SendBuffer evtOff xdgOutputId "HDMI-A-1"
         evtOff <- Events.xdgOutputDescription client.SendBuffer evtOff xdgOutputId "Composit Virtual Output"
         evtOff <- Events.xdgOutputDone client.SendBuffer evtOff xdgOutputId
+        // zxdg_output_v1 v3 deprecates xdg_output.done: clients (GTK4) ignore it
+        // and only re-evaluate the monitor on wl_output.done. Without this
+        // trailing one, GTK computes the monitor scale as mode/logical = 1920/0
+        // and every surface inherits scale 0 (GTK 4.22 then crashes in
+        // gtk_window_realize_icon).
+        evtOff <- Seat.OutputEvents.donev client.SendBuffer evtOff outputId
         client.SendOffset <- evtOff
 
 // ============================================================================
@@ -3973,6 +4009,12 @@ module Handlers =
 // ============================================================================
 
 let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (payloadOff: int) (fd: int option) =
+    // Rendering is event-driven: any client request may change what is on screen
+    // (commit, attach, map/unmap, ack_configure, set_cursor, subsurface/popup
+    // moves, screencopy, frame callbacks). Flagging the whole dispatch is the
+    // conservative chokepoint - the process still goes fully idle when no client
+    // is talking to us, which is the property that matters.
+    state.FrameRequested <- true
     match client.Objects.TryFind objectId with
     | None ->
         printfn "[proto] Unknown object %d" objectId
@@ -4551,6 +4593,7 @@ let createClient fd =
         SendOffset = 0
         FdsToSend = System.Collections.Generic.Queue<int>()
         ReceivedFds = System.Collections.Generic.Queue<int>()
+        CompositorVersion = 0u
     }
 
 /// Send frame callbacks and buffer releases for surfaces owned by this client.

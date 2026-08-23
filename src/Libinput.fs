@@ -330,6 +330,14 @@ type InputDevice = {
 type OpenRestrictedDelegate = delegate of string * int * nativeint -> int
 type CloseRestrictedDelegate = delegate of int * nativeint -> unit
 
+/// Device open/close hooks, installed by the compositor when a logind session owns
+/// the seat (see Composit.Logind). With them, libinput never touches /dev/input
+/// itself: logind opens the nodes, revokes them on a VT switch and hands fresh ones
+/// back afterwards. `openHook` returns a negative fd to mean "not mine, open it the
+/// normal way"; `closeHook` returns true when it has taken care of the fd.
+let mutable openHook: (string -> int) option = None
+let mutable closeHook: (int -> bool) option = None
+
 /// Libinput context for reading input events
 type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRestrictedDelegate, closeDel: CloseRestrictedDelegate) =
     let mutable disposed = false
@@ -344,11 +352,16 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
     static let mutable staticIfacePtr: nativeint = 0n
 
     static let openRestricted (path: string) (flags: int) (userData: nativeint) : int =
-        let fd = Native.libc_open(path, flags ||| Native.O_CLOEXEC)
-        fd
+        match openHook with
+        | Some take ->
+            let fd = take path
+            if fd >= 0 then fd else Native.libc_open(path, flags ||| Native.O_CLOEXEC)
+        | None -> Native.libc_open(path, flags ||| Native.O_CLOEXEC)
 
     static let closeRestricted (fd: int) (userData: nativeint) : unit =
-        Native.libc_close(fd) |> ignore
+        match closeHook with
+        | Some release when release fd -> ()
+        | _ -> Native.libc_close(fd) |> ignore
 
     static member private EnsureIface() : nativeint =
         if staticIfacePtr = 0n then
@@ -405,6 +418,7 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
     /// Dispatch pending events (call after fd is readable)
     member _.Dispatch() =
         Native.libinput_dispatch(ctx) |> ignore
+
 
     /// Get next event (returns None when no more events)
     member this.GetEvent() : InputEvent option =
@@ -589,11 +603,14 @@ type LibinputContext private (ctx: nativeint, udev: nativeint, openDel: OpenRest
             | None -> ()
         loop ()
 
-    /// Suspend input processing (for VT switch)
+    /// Suspend input processing (for a VT switch): closes every device through
+    /// close_restricted. logind has revoked those evdev fds anyway.
     member _.Suspend() =
         Native.libinput_suspend(ctx)
 
-    /// Resume input processing (for VT switch)
+    /// Resume input processing (after a VT switch): re-opens the seat's devices
+    /// through open_restricted, which on the logind path is served from the fds
+    /// logind pushed us in ResumeDevice - no round trip.
     member _.Resume() =
         Native.libinput_resume(ctx) |> ignore
 

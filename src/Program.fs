@@ -119,6 +119,9 @@ type Server = {
     mutable Clients: (Client * int * EventLoop.EventSource option) list  // Client, fd, event source
     mutable Running: bool
     mutable FrameCount: uint64
+    /// Event-driven rendering: the main loop only composites when this is set
+    /// (see `requestFrame`). Starts true so the first frame is always drawn.
+    mutable NeedsFrame: bool
     mutable UseDrm: bool
     mutable LibinputCtx: LibinputContext option
     /// Pointer position (accumulated from relative motion)
@@ -195,6 +198,12 @@ and EncoderBackend =
     | GpuNvenc of Composit.NvencEncoder.GpuEncoderPipeline
     | IntelVaapi of Composit.VaapiEncoder.VaapiEncoder
     | CpuFfmpeg of Composit.Encoder.VideoEncoder
+
+/// Ask the main loop to composite a frame. Everything that changes what is on
+/// screen (input, focus/stacking, workspace and theme switches, menus, the lock
+/// curtain, builtin-window repaints) funnels through here, so an idle desktop
+/// costs nothing.
+let inline requestFrame (server: Server) = server.NeedsFrame <- true
 
 /// Read message from client with possible file descriptors
 let readClientMessage (fd: int) : (byte[] * int * int[]) option =
@@ -2122,6 +2131,13 @@ let private tryLoadFontPath (path: string) =
             None
 
 let private wm2RendererTitleFont () =
+    // Hot path: called for every wm2 titlebar measurement/draw. The env lookups
+    // and File.Exists probes below are only worth doing once, so the cache check
+    // comes first (the font selection can't change within a process).
+    match wm2RendererTitleFontCache with
+    | Some (_, cached) -> cached
+    | None ->
+
     let primary =
         match Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT") with
         | null | "" ->
@@ -2137,26 +2153,23 @@ let private wm2RendererTitleFont () =
     let fallbacks = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FALLBACK_FONTS")
     let sizeValue = Environment.GetEnvironmentVariable("COMPOSIT_WM2_TITLE_FONT_SIZE")
     let key = sprintf "%s|%s|%s" (defaultArg (Option.ofObj primary) "") (defaultArg (Option.ofObj fallbacks) "") (defaultArg (Option.ofObj sizeValue) "")
-    match wm2RendererTitleFontCache with
-    | Some (cachedKey, cached) when cachedKey = key -> cached
-    | _ ->
-        let loaded =
-            match tryLoadFontPath primary with
-            | None -> None
-            | Some primaryFont ->
-                let fallbackFonts =
-                    splitFontPathList fallbacks
-                    |> List.choose tryLoadFontPath
-                let fontSize =
-                    if String.IsNullOrWhiteSpace sizeValue then
-                        Text.unitsPerEm primaryFont
-                    else
-                        match Double.TryParse(sizeValue, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
-                        | true, parsed when parsed > 0.0 -> parsed
-                        | _ -> Text.unitsPerEm primaryFont
-                Some { Fonts = primaryFont :: fallbackFonts; FontSize = fontSize }
-        wm2RendererTitleFontCache <- Some (key, loaded)
-        loaded
+    let loaded =
+        match tryLoadFontPath primary with
+        | None -> None
+        | Some primaryFont ->
+            let fallbackFonts =
+                splitFontPathList fallbacks
+                |> List.choose tryLoadFontPath
+            let fontSize =
+                if String.IsNullOrWhiteSpace sizeValue then
+                    Text.unitsPerEm primaryFont
+                else
+                    match Double.TryParse(sizeValue, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                    | true, parsed when parsed > 0.0 -> parsed
+                    | _ -> Text.unitsPerEm primaryFont
+            Some { Fonts = primaryFont :: fallbackFonts; FontSize = fontSize }
+    wm2RendererTitleFontCache <- Some (key, loaded)
+    loaded
 
 let private wm2TitleTextWidth (text: string) =
     match wm2RendererTitleFont () with
@@ -2864,6 +2877,28 @@ let isOnCurrentWorkspace (server: Server) (sw: SceneWindow) : bool =
 /// Reactive mirror + action hook so the panel pager can show/switch workspaces.
 let mutable onWorkspaceChanged : int -> unit = ignore
 
+/// Does any built-in window the scene actually draws need repainting?
+/// AppWindow.NeedsRedraw is set from a lot of places (applet state, menus, portal
+/// dialogs, theme swaps), so scanning is far more robust than hooking every setter.
+/// Only drawn windows are considered - `hideSceneWindow` leaves NeedsRedraw set on
+/// windows it takes out of the scene, and those would otherwise spin the loop
+/// forever because nothing ever clears the flag.
+let builtinNeedsRepaint (server: Server) =
+    let dirty (w: AppWindow) = w.NeedsRedraw
+    let popupDirty (win: AppWindow option) =
+        match win with
+        | Some w -> w.Height > 0 && dirty w
+        | None -> false
+    (match server.PanelWindow with Some p -> dirty p | None -> false)
+    || popupDirty server.LauncherWindow
+    || popupDirty server.NotifWindow
+    || popupDirty server.QuickWindow
+    || (server.SceneStack
+        |> List.exists (fun sw ->
+            match sw with
+            | BuiltinWindow w -> w.Visible && dirty w && workspaceOf server sw = server.CurrentWorkspace
+            | WaylandWindow _ -> false))
+
 let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
     let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
     // Only the current workspace's windows are drawn / hit-tested (hitTestScene
@@ -3409,7 +3444,30 @@ let compositeSurfacesRenderer (server: Server) (fb: nativeint) (_fbStride: int) 
 /// This is the headless e2e screenshot path: no video encoder is involved, so it
 /// works in any mode including GL-direct NVENC where the headless framebuffer is
 /// otherwise never read back.
-let screenshotToPng (server: Server) (path: string) =
+/// Screenshots requested from other threads (test-control runs its handlers on
+/// the thread pool, where there is no GL context). The main loop serves them
+/// right after a composite, from the real GPU readback, so zero-copy dmabuf
+/// client windows (GTK4, GL apps) are in the picture - a software re-render
+/// cannot draw those (BlitExternalTexture is GPU-only).
+let private screenshotRequests =
+    System.Collections.Concurrent.ConcurrentQueue<string * System.Threading.Tasks.TaskCompletionSource<Result<unit, string>>>()
+
+let serveScreenshotRequests (server: Server) =
+    let mutable item = Unchecked.defaultof<_>
+    while screenshotRequests.TryDequeue(&item) do
+        let path, tcs = item
+        try
+            match server.HeadlessFramebuffer, gpuBackend with
+            | Some gpuFb, Some _ ->
+                readbackIfNeeded server
+                saveFramebufferAsPng path gpuFb server.ScreenWidth server.ScreenHeight
+            | Some fb, None ->
+                saveFramebufferAsPng path fb server.ScreenWidth server.ScreenHeight
+            | None, _ -> failwith "no framebuffer"
+            tcs.TrySetResult(Ok ()) |> ignore
+        with ex -> tcs.TrySetResult(Error ex.Message) |> ignore
+
+let screenshotToPngSoftware (server: Server) (path: string) =
     let width = server.ScreenWidth
     let height = server.ScreenHeight
     let fb = Array.zeroCreate<byte> (width * height * 4)
@@ -3424,6 +3482,21 @@ let screenshotToPng (server: Server) (path: string) =
     backend.Submit cmds
     backend.Finish() |> ignore
     saveFramebufferAsPng path fb width height
+
+/// Save a PNG of the screen. Safe from any thread: queues a request the main
+/// loop serves after its next composite (GPU readback); falls back to a software
+/// re-render only if the loop does not answer (e.g. during shutdown).
+let screenshotToPng (server: Server) (path: string) =
+    let tcs = System.Threading.Tasks.TaskCompletionSource<Result<unit, string>>()
+    screenshotRequests.Enqueue((path, tcs))
+    server.NeedsFrame <- true
+    if tcs.Task.Wait(3000) then
+        match tcs.Task.Result with
+        | Ok () -> ()
+        | Error e -> failwith e
+    else
+        printfn "[screenshot] main loop did not answer in 3s; software re-render"
+        screenshotToPngSoftware server path
 
 /// Send xdg_toplevel configure with Activated state added or removed
 let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool) =
@@ -3575,6 +3648,7 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         | None, None -> true
         | _ -> false
     if sameWindow then () else
+    requestFrame server   // focus ring / titlebar activation changed
 
     // The newly-focused client uses its own (compositor) keymap by default.
     server.FocusKeymapIsVirtual <- false
@@ -3619,6 +3693,7 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
 /// Raise a SceneWindow to the front of SceneStack.
 /// Also keeps CompositorState.Toplevels in sync for Wayland windows.
 let raiseSceneWindow (server: Server) (sw: SceneWindow) =
+    requestFrame server   // z-order changed
     let swId = SceneWindow.id sw
     server.SceneStack <- sw :: (server.SceneStack |> List.filter (fun s -> SceneWindow.id s <> swId))
     match sw with
@@ -3701,6 +3776,7 @@ let captureScreenshot (server: Server) =
 /// Switch the shown workspace and refocus the topmost window now visible.
 let switchWorkspace (server: Server) (ws: int) =
     if ws >= 0 && ws < workspaceCount && ws <> server.CurrentWorkspace then
+        requestFrame server
         server.CurrentWorkspace <- ws
         let top = server.SceneStack |> List.tryFind (isOnCurrentWorkspace server)
         setFocus server top
@@ -3865,6 +3941,38 @@ let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool)
 /// Record keyboard/pointer activity for idle detection (ext-idle-notify).
 let markInput (server: Server) =
     server.CompositorState.LastInputTime <- System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+    // Every input event (libinput, remote/WS, test-control) funnels through here,
+    // so this single call keeps the cursor/hover/drag feedback frame-accurate.
+    requestFrame server
+
+/// Drop every key we are holding on the clients' behalf. Used when input is about
+/// to be taken away from us (VT switch): the focused client never sees the release
+/// events for keys still down, so send them ourselves, clear the modifier state and
+/// stop key repeat.
+let releaseHeldKeys (server: Server) (time: uint32) =
+    // Modifier keycodes we track in ModifiersDepressed, plus the Fn key that
+    // triggered the switch (delivered as a release below by its own bit-less path).
+    let held =
+        [ 42u, 1u; 54u, 1u          // shift
+          29u, 4u; 97u, 4u          // ctrl
+          56u, 8u; 100u, 8u         // alt
+          125u, 64u; 126u, 64u ]    // super
+        |> List.filter (fun (_, bit) -> server.ModifiersDepressed &&& bit <> 0u)
+        |> List.map fst
+    server.RepeatKeycode <- None
+    server.SuperPressed <- false
+    server.ModifiersDepressed <- 0u
+    for kc in held do
+        deliverKey server time kc false false
+    // One modifiers event with everything cleared, so clients agree with us.
+    match server.CompositorState.FocusedSurface with
+    | Some surface ->
+        match findClientForSurface server.CompositorState.Clients surface with
+        | Some client ->
+            sendKeyboardModifiers client server.CompositorState 0u 0u 0u 0u
+            if client.SendOffset > 0 then flushClient client
+        | None -> ()
+    | None -> ()
 
 let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) =
     let st = server.CompositorState
@@ -3937,14 +4045,31 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         | 165u -> Composit.Desktop.Ports.current.MediaKey "previous"; consumed <- true    // XF86AudioPrev
         | 166u -> Composit.Desktop.Ports.current.MediaKey "stop"; consumed <- true        // XF86AudioStop
         | _ -> ()
-    // Ctrl+Alt+F1..F12: shut down and return to the VT. The compositor holds DRM
-    // master without VT_PROCESS handling, so the kernel can't switch consoles under
-    // us — exiting (which drops master and lets fbcon restore) is the escape hatch.
+    // Ctrl+Alt+F1..F12: switch VT. With a logind session that is a real switch —
+    // logind revokes our devices, activates the target VT, and hands everything
+    // back when we are foreground again. Without one (VM, no logind, direct device
+    // access) the kernel can't switch consoles out from under a DRM master that
+    // does no VT_PROCESS handling, so the old escape hatch stands: exit, which
+    // drops master and lets fbcon restore the console.
     if not consumed && pressed && server.DrmBackend.IsSome
        && server.ModifiersDepressed &&& 4u <> 0u && server.ModifiersDepressed &&& 8u <> 0u
        && ((keycode >= 59u && keycode <= 68u) || keycode = 87u || keycode = 88u) then
-        printfn "[input] Ctrl+Alt+Fn pressed — shutting down to release the VT"
-        server.Running <- false
+        let vt =
+            if keycode = 87u then 11u
+            elif keycode = 88u then 12u
+            else uint32 (keycode - 58u)
+        match Composit.Logind.current with
+        | Some session when vt <> session.VtNr ->
+            printfn "[input] Ctrl+Alt+F%d — switching to VT %d" vt vt
+            // Release everything the clients think is held: we are about to stop
+            // delivering input, and a Ctrl/Alt left "down" would stick until the
+            // next press when we come back.
+            releaseHeldKeys server time
+            session.SwitchTo vt
+        | Some _ -> ()   // already on that VT
+        | None ->
+            printfn "[input] Ctrl+Alt+Fn pressed — no logind session, shutting down to release the VT"
+            server.Running <- false
         consumed <- true
     // Builtin lock screen: while up, every key feeds the lock (PIN / unlock) and
     // never reaches apps. Ctrl+Alt+Fn above still escapes on the local DRM seat.
@@ -4143,6 +4268,7 @@ let private addHiddenWindow (server: Server) (sw: SceneWindow) =
         server.HiddenWindows <- server.HiddenWindows @ [ sw ]
 
 let private hideSceneWindow (server: Server) (sw: SceneWindow) =
+    requestFrame server
     addHiddenWindow server sw
     match sw with
     | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped <- false
@@ -4155,6 +4281,7 @@ let private hideSceneWindow (server: Server) (sw: SceneWindow) =
     | _ -> ()
 
 let private restoreHiddenWindow (server: Server) id =
+    requestFrame server
     match server.HiddenWindows |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
     | None -> ()
     | Some sw ->
@@ -4329,17 +4456,39 @@ let private resizeEdgeFlags edge =
     | WindowDecorations.BottomLeft -> 6u
     | WindowDecorations.BottomRight -> 10u
 
+/// Next time the CPU dumb-buffer DRM path may mode-set (Unix ms). setModeSync is
+/// blocking and has no completion event, so it is paced by hand.
+let mutable private dumbModesetNextMs = 0L
+
+/// True while the display is busy and a repaint would be wasted: a DRM page flip
+/// is in flight, or we are inside the dumb-buffer/flip-fallback pacing window.
+let presentBusy (server: Server) (nowMs: int64) =
+    (nowMs < dumbModesetNextMs)
+    || (match server.DrmBackend with
+        // Paused = logind took the card away for another VT. Nothing may be drawn
+        // or flipped until ResumeDevice; the resume wakes the loop and asks for a
+        // frame, so "busy" here parks the compositor without spinning.
+        | Some drm -> drm.Paused || (drm.Outputs |> Seq.exists (fun o -> DrmBackend.flipPending o nowMs))
+        | None -> false)
+
+/// True when the busy state will end on a wall-clock deadline rather than on a DRM
+/// fd event (dumb-buffer modeset pacing, page-flip fallback), so the loop must poll
+/// instead of sleeping until an fd wakes it.
+let presentBusyTimed (server: Server) (nowMs: int64) =
+    (nowMs < dumbModesetNextMs)
+    || (match server.DrmBackend with
+        | Some drm -> drm.Outputs |> Seq.exists (fun o -> o.WaitingForFlip && o.FlipFallbackUntilMs <> 0L)
+        | None -> false)
+
 /// Main render loop iteration
 let renderFrame (server: Server) =
     server.FrameCount <- server.FrameCount + 1UL
 
-    // Tick built-in app windows (updates clock, system stats, etc.)
-    server.AppWindows.Tick()
-    Composit.Applets.Toasts.tick () |> ignore
-    Composit.Applets.LockScreen.tickAutoLock
-        (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) server.CompositorState.LastInputTime
-    DataExchange.pumpCaptures ()        // drain desktop→browser clipboard captures
-
+    // NOTE: the wall-clock housekeeping that used to live here (clock/system-monitor
+    // ticks, toast expiry, auto-lock, idle-notify, clipboard capture pumping) now
+    // runs off event-loop timers registered in `main`, so it keeps ticking at a
+    // fixed rate whether or not we composite - and an idle desktop composites
+    // nothing at all.
     updateWm2ButtonGrab server
 
     // Sync scene stack with Wayland toplevel lifecycle
@@ -4353,19 +4502,27 @@ let renderFrame (server: Server) =
     ForeignToplevel.reconcile server.CompositorState |> List.iter flushClient
     // Deliver any virtual-keyboard input to the focused surface
     drainVirtualInput server
-    // Fire ext-idle-notify idled/resumed events
-    IdleNotify.reconcile server.CompositorState (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) |> List.iter flushClient
     // Send ext-session-lock `locked` once the lock surface is up
     SessionLock.reconcile server.CompositorState |> List.iter flushClient
 
     match server.DrmBackend with
+    | Some drm when drm.Paused ->
+        // Another VT owns the display: skip the DRM path entirely rather than
+        // falling through to the headless one (presentBusy normally keeps us out of
+        // renderFrame altogether while paused).
+        ()
     | Some drm ->
         match drm.Egl, gpuBackend with
         | Some _, Some gpu ->
             // GLES-direct scanout: composite on the GPU into the FBO, copy to the
             // GBM surface, swap, and page-flip the resulting buffer. No CPU readback.
+            let nowFlipMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             for output in drm.Outputs do
-                if not output.WaitingForFlip then
+                if DrmBackend.flipPending output nowFlipMs then
+                    // Scanout is busy - keep the request pending; the flip completion
+                    // (or the fallback pacing window expiring) will bring us back.
+                    requestFrame server
+                else
                     // Renders the scene into the GL FBO (skipReadback=true); screencopy
                     // and CPU encoders pull pixels later via readbackIfNeeded.
                     renderToHeadless server true
@@ -4381,7 +4538,12 @@ let renderFrame (server: Server) =
                         sendPresentationFeedback client server.CompositorState server.FrameCount
                         flushClient client
         | _ ->
-            // CPU fallback: render to the dumb buffer and mode-set it
+            // CPU fallback: render to the dumb buffer and mode-set it.
+            // setModeSync is blocking and gives no completion event, so pace it to
+            // ~60Hz instead of mode-setting as fast as the loop can spin.
+            let nowDumbMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            if nowDumbMs < dumbModesetNextMs then requestFrame server else
+            dumbModesetNextMs <- nowDumbMs + int64 DrmBackend.flipFallbackIntervalMs
             for output in drm.Outputs do
                 if output.DumbPtr <> 0n && output.DumbFb <> 0u then
                     if server.FrameCount = 1UL then
@@ -5677,6 +5839,30 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", socketName)
         printfn "[init] Listening on WAYLAND_DISPLAY=%s" socketName
 
+        // Take control of the logind session before opening anything on the seat.
+        // With it, logind opens /dev/dri + /dev/input for us (no setfacl, no video/
+        // input group membership) and VT switching becomes a real switch instead of
+        // an exit. Headless never touches it - there is no seat to own.
+        let logindSession =
+            if headless then None
+            else Composit.Logind.Session.tryOpen loop
+        match logindSession with
+        | Some _ ->
+            // libinput's open_restricted/close_restricted now go through
+            // Session.TakeDevice/ReleaseDevice. Install before CreateUdev, which
+            // opens every device on the seat as it assigns it.
+            Composit.Libinput.openHook <- Some (fun path ->
+                match Composit.Logind.current with
+                | Some s -> s.OpenForLibinput path
+                | None -> -1)
+            Composit.Libinput.closeHook <- Some (fun fd ->
+                match Composit.Logind.current with
+                | Some s -> s.CloseDevice fd
+                | None -> false)
+        | None ->
+            if not headless then
+                printfn "[init] No logind session: opening /dev/dri and /dev/input directly (needs ACLs), and Ctrl+Alt+Fn exits instead of switching VT"
+
         // Try to create DRM backend
         let drmBackend =
             if headless then
@@ -5694,6 +5880,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     printfn "[init] DRM backend failed, falling back to headless"
                     None
 
+        // App launcher: a real seat runs apps as our own children; the headless
+        // AI-server deployment docker-execs into its apps container. Explicit
+        // COMPOSIT_SPAWN_NATIVE=1/0 wins either way.
+        (match Environment.GetEnvironmentVariable "COMPOSIT_SPAWN_NATIVE", drmBackend with
+         | "0", _ -> ()
+         | "1", _ | _, Some _ ->
+             Composit.Desktop.Ports.current <-
+                 { Composit.Desktop.Ports.current with SpawnClient = Composit.Desktop.Ports.nativeSpawnLauncher }
+             printfn "[init] app launcher: native (sh -c), apps inherit WAYLAND_DISPLAY=%s" (Environment.GetEnvironmentVariable "WAYLAND_DISPLAY")
+         | _ -> printfn "[init] app launcher: docker exec into wayland-client-apps-1 (set COMPOSIT_SPAWN_NATIVE=1 for native)")
+
         // Try to create libinput context for input devices
         printfn "[init] Trying libinput..."
         let libinputCtx =
@@ -5701,7 +5898,24 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 printfn "[init] Skipping libinput in headless mode"
                 None
             else
-                match LibinputContext.CreateUdev("seat0") with
+                // Started on a background VT: logind hands the evdev fds over revoked,
+                // libinput rejects them, and close_restricted would ReleaseDevice
+                // them. Keep them taken instead so logind pushes fresh fds
+                // (ResumeDevice) when our VT comes forward and libinput_resume can
+                // pick them up.
+                let startedInactive =
+                    match logindSession with Some s -> not s.Active | None -> false
+                if startedInactive then
+                    printfn "[init] session is not on the foreground VT — input devices arrive when it is"
+                    logindSession.Value.BeginSuspend()
+                let ctx = LibinputContext.CreateUdev("seat0")
+                if startedInactive then
+                    // Put libinput into its suspended state now: libinput_resume is
+                    // a no-op on a context that was never suspended, and resume is
+                    // how the devices get (re)enumerated once our VT comes forward.
+                    (match ctx with Some c -> c.Suspend() | None -> ())
+                    logindSession.Value.EndSuspend()
+                match ctx with
                 | Some ctx ->
                     printfn "[init] Libinput initialized (fd=%d)" ctx.Fd
                     // Drain the initial DeviceAdded burst now so we can detect the
@@ -5714,7 +5928,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                             printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
                         | Some _ -> ()
                         | None -> draining <- false
-                    if ctx.DeviceCount = 0 && drmBackend.IsSome then
+                    let startedInactive =
+                        match logindSession with Some s -> not s.Active | None -> false
+                    if ctx.DeviceCount = 0 && drmBackend.IsSome && not startedInactive then
                         // A local display with no input devices is an unrecoverable
                         // lockout (no way to type, click, or Ctrl+Alt+Fn out) — bail
                         // out before taking over the screen.
@@ -5783,6 +5999,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             Clients = []
             Running = true
             FrameCount = 0UL
+            NeedsFrame = true
             UseDrm = drmBackend.IsSome
             LibinputCtx = libinputCtx
             PointerX = float screenW / 2.0
@@ -5821,6 +6038,106 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             StreamServer = None
             WebRtcSender = None
         }
+
+        // logind device handover. From here a VT switch is a pause/resume cycle
+        // instead of a shutdown: logind revokes the card and the evdev nodes, waits
+        // for our PauseDeviceComplete, switches, and pushes fresh fds back. The
+        // signals land on the event loop, so all of this runs on the compositor
+        // thread with no locking.
+        // Started inactive = input is effectively suspended until the first activation.
+        let mutable inputSuspended =
+            match logindSession with Some s -> not s.Active | None -> false
+        match logindSession with
+        | Some session ->
+            let isCard (major: uint32) (minor: uint32) =
+                match server.DrmBackend with
+                | Some drm -> drm.ViaLogind && drm.DevMajor = major && drm.DevMinor = minor
+                | None -> false
+            // logind does not order ResumeDevice against the Active property change,
+            // so never resume libinput straight from either signal: debounce it to a
+            // one-shot timer that fires once the burst has settled, by which time
+            // every pushed fd is in the stash for open_restricted to pick up.
+            let mutable resumeGen = 0
+            let scheduleInputResume (delayMs: int) =
+                resumeGen <- resumeGen + 1
+                let gen = resumeGen
+                loop.AddTimer(delayMs, fun () ->
+                    if gen = resumeGen then
+                        match server.LibinputCtx with
+                        | Some ctx when inputSuspended ->
+                            inputSuspended <- false
+                            ctx.Resume()
+                            // libinput_resume is synchronous, so anything still
+                            // parked is a device it did not reopen: give it back
+                            // rather than leak an fd (and logind's claim) per switch.
+                            session.ReleaseUnclaimedResumed()
+                            printfn "[logind] input resumed"
+                        | _ -> ()
+                        requestFrame server
+                    false) |> ignore
+            let suspendInput () =
+                match server.LibinputCtx with
+                | Some ctx when not inputSuspended ->
+                    inputSuspended <- true
+                    printfn "[logind] input suspended"
+                    session.BeginSuspend()
+                    ctx.Suspend()
+                    session.EndSuspend()
+                | _ -> ()
+            session.OnPause <- (fun major minor kind ->
+                if isCard major minor then
+                    match server.DrmBackend with
+                    | Some drm -> DrmBackend.pause drm
+                    | None -> ()
+                elif kind <> "gone" then
+                    // Input device, VT switching away ("pause"/"force"): libinput_suspend
+                    // drops all of them in one go (their fds are revoked anyway).
+                    // BeginSuspend keeps them taken, so logind pushes fresh fds
+                    // (ResumeDevice) when the VT returns. "gone" is logind echoing a
+                    // ReleaseDevice of ours (or an unplug) for ONE device and says
+                    // nothing about the seat - never suspend the rest for it.
+                    suspendInput ()
+                // "pause" holds the VT switch until we ack; "force"/"gone" are
+                // after-the-fact notifications and must not be acked.
+                if kind = "pause" then session.PauseDeviceComplete(major, minor))
+            session.OnResume <- (fun major minor fd ->
+                if isCard major minor then
+                    // logind re-set DRM master on the open file description we
+                    // already hold, so this second fd for the same device is
+                    // redundant - close it and keep rendering on the original.
+                    Composit.Logind.closeFd fd
+                    match server.DrmBackend with
+                    | Some drm -> DrmBackend.resume drm
+                    | None -> ()
+                    requestFrame server
+                else
+                    // evdev fds are freshly opened replacements; park them for the
+                    // debounced libinput_resume.
+                    session.StashResumedFd(major, minor, fd)
+                    // logind pushes one ResumeDevice per device, spread over a
+                    // while; resume once the burst has gone quiet.
+                    scheduleInputResume 250)
+            // Backstop for anything logind did not hand us (a device TakeDevice
+            // refused and we opened ourselves): the Active property is authoritative
+            // about who owns the seat, and both pause/resume are idempotent.
+            session.OnActiveChanged <- (fun active ->
+                printfn "[logind] session %s" (if active then "active (VT ours again)" else "inactive (VT switched away)")
+                if active then
+                    // Fallback in case logind pushes no fds at all (devices we
+                    // opened ourselves); a ResumeDevice burst re-arms it sooner.
+                    scheduleInputResume 1500
+                    match server.DrmBackend with
+                    | Some drm -> DrmBackend.resume drm
+                    | None -> ()
+                    requestFrame server
+                else
+                    suspendInput ()
+                    match server.DrmBackend with
+                    | Some drm -> DrmBackend.pause drm
+                    | None -> ())
+            session.Start()
+            printfn "[init] logind handover armed: VT %d on %s, Ctrl+Alt+Fn switches VTs" session.VtNr session.SeatId
+        | None -> ()
 
         Composit.Shell.Theme.applyToWidgets (Composit.Shell.Theme.currentUiTheme())
         WindowDecorations.syncFromTheme()
@@ -6108,7 +6425,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | Some port ->
                 let handlers: Composit.TestControl.CommandHandlers = {
                     Screenshot = fun path ->
-                        // PNG path: pure software render, no GPU/NVENC dependency (e2e tests).
+                        // PNG path: served by the main loop from the GPU readback (so dmabuf
+                        // client windows are included); software re-render if no GPU.
                         if path.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then
                             screenshotToPng server path
                             Ok { Path = path; Width = server.ScreenWidth; Height = server.ScreenHeight }
@@ -6431,6 +6749,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                         for output in drm.Outputs do
                             if output.WaitingForFlip then
                                 DrmBackend.handlePageFlipComplete output)
+                    // Waking on the flip is enough: NeedsFrame is only cleared when we
+                    // actually composite, so a repaint requested while scanout was busy
+                    // is still pending and the loop below will draw it now.
             ) |> ignore
             printfn "[init] DRM page-flip events added to event loop"
         | _ -> ()
@@ -6438,14 +6759,87 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Start accepting connections
         wlDisplay.Start()
 
+        // ── Event-loop timers ────────────────────────────────────────────────
+        // Rendering is event-driven (see `requestFrame`), so everything that used
+        // to ride on the 60Hz repaint gets its own timer. Each one only asks for a
+        // frame when it actually changed something.
+
+        // 1Hz: clock face / panel clock / system-monitor gauges, folded together with
+        // the safety repaint that guards against a dirty path we failed to hook up.
+        // Merging them matters: an idle wm2 desktop shows a seconds clock, so it has
+        // to composite once a second anyway - two separate 1Hz timers would have
+        // doubled that for nothing.
+        loop.AddTimer(1000, fun () ->
+            server.AppWindows.Tick() |> ignore
+            requestFrame server
+            true) |> ignore
+
+        // 4Hz housekeeping: toast expiry, auto-lock, idle-notify, clipboard capture.
+        let mutable lastLocked = Composit.Applets.LockScreen.Locked
+        loop.AddTimer(250, fun () ->
+            let nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            if Composit.Applets.Toasts.tick () then requestFrame server
+            Composit.Applets.LockScreen.tickAutoLock nowMs server.CompositorState.LastInputTime
+            // The curtain can also go up from logind/D-Bus, which never touches input.
+            if Composit.Applets.LockScreen.Locked <> lastLocked then
+                lastLocked <- Composit.Applets.LockScreen.Locked
+                requestFrame server
+            match IdleNotify.reconcile server.CompositorState nowMs with
+            | [] -> ()
+            | clients -> clients |> List.iter flushClient
+            DataExchange.pumpCaptures ()        // drain desktop→browser clipboard captures
+            // wm2's press-and-hold delete affordance re-arms from wall-clock time.
+            match server.Grab with
+            | Wm2ButtonGrab _ -> requestFrame server
+            | _ -> ()
+            true) |> ignore
+
+        // Streaming needs a steady cadence rather than a dirty-driven one: while a
+        // viewer is attached, tick a synthetic vblank so the encoder keeps feeding.
+        if server.WsServer.IsSome || server.StreamServer.IsSome || server.WebRtcSender.IsSome then
+            loop.AddTimer(16, fun () ->
+                let hasConsumer =
+                    (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
+                    (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
+                    (server.WsServer |> Option.exists (fun w -> w.HasClients))
+                if hasConsumer then requestFrame server
+                true) |> ignore
+
         // Main loop
-        let frameTime = 1000 / 60  // 60 fps target
         let mutable screenshotSaved = false
-        let mutable loopCount = 0UL
         let mutable xwmAttempted = false
+        // Fingerprint of what the taskbar shows, so the panel window list is only
+        // rebuilt when the toplevel set / titles / focus / workspace actually move.
+        let mutable panelFingerprint = ""
         while server.Running do
+            let nowLoopMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            let busy = presentBusy server nowLoopMs
+            // Fold in repaints requested by protocol handlers this iteration.
+            if server.CompositorState.FrameRequested then
+                server.CompositorState.FrameRequested <- false
+                server.NeedsFrame <- true
+            // A builtin window that dirtied itself (menus, applets, portal dialogs)
+            // needs a composite too. Only windows the scene actually draws count -
+            // an off-screen one keeps NeedsRedraw set and would spin the loop.
+            if not server.NeedsFrame && builtinNeedsRepaint server then server.NeedsFrame <- true
+            // Keep the --screenshot harness advancing until it has captured its frame.
+            let screenshotWarmup = not screenshotSaved && screenshotPath.IsSome
+            if screenshotWarmup then server.NeedsFrame <- true
+
+            // Block until something happens. 0 = we owe a frame right now; a short
+            // poll while scanout is busy; otherwise sleep until the next timer
+            // (Dispatch clamps to the nearest deadline, so this is ~250ms max).
+            // Key repeat is driven from this loop, so it needs its own cadence.
+            let timeout =
+                if server.NeedsFrame && not busy && not screenshotWarmup then 0
+                elif server.RepeatKeycode.IsSome || screenshotWarmup then 8
+                elif server.NeedsFrame && busy then
+                    // A real page flip wakes us via the DRM fd; only deadline-based
+                    // pacing (no completion event) needs a short poll.
+                    if presentBusyTimed server nowLoopMs then 8 else 1000
+                else 1000
             // Poll for events - this handles client connections and data via io_uring callbacks
-            loop.Dispatch(frameTime) |> ignore
+            loop.Dispatch(timeout) |> ignore
 
             // Bring up the X11 WM half once Xwayland is ready (one-shot; connecting
             // earlier would block on the X setup before Xwayland has sent it).
@@ -6500,10 +6894,27 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 server.CompositorState.PendingGrab <- NoGrabRequest
             | NoGrabRequest -> ()
 
-            // Update desktop panel window list from unified scene stack
+            // Update desktop panel window list from unified scene stack. Rebuilding
+            // this allocates a list per call, so it is gated on a cheap fingerprint
+            // of everything the taskbar actually shows.
             if not noPanel then
                 let focusedId = server.FocusedWindow |> Option.map SceneWindow.id
-                let windowInfos =
+                let fingerprint =
+                    let sb = System.Text.StringBuilder()
+                    sb.Append(server.CurrentWorkspace).Append('|')
+                      .Append(defaultArg (focusedId |> Option.map string) "-").Append('|') |> ignore
+                    for sw in server.SceneStack do
+                        if isOnCurrentWorkspace server sw then
+                            sb.Append(SceneWindow.id sw).Append(':').Append(SceneWindow.title sw).Append(';') |> ignore
+                    sb.Append('#') |> ignore
+                    for sw in server.HiddenWindows do
+                        if workspaceOf server sw = server.CurrentWorkspace then
+                            sb.Append(SceneWindow.id sw).Append(':').Append(SceneWindow.title sw).Append(';') |> ignore
+                    sb.ToString()
+                if fingerprint <> panelFingerprint then
+                  panelFingerprint <- fingerprint
+                  requestFrame server
+                  let windowInfos =
                     // Live windows on this workspace, then this workspace's minimized
                     // ones (clicking a minimized taskbar entry restores it).
                     let visible = server.SceneStack |> List.filter (isOnCurrentWorkspace server)
@@ -6521,17 +6932,27 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                           Title = SceneWindow.title sw
                           AppId = appId
                           Focused = focusedId = Some swId } : Composit.Ui.Menu.WindowInfo)
-                Composit.Shell.Apps.DesktopPanel.updateWindows windowInfos
-                // Keep System Settings' Display/About panes current.
+                  Composit.Shell.Apps.DesktopPanel.updateWindows windowInfos
+                  Composit.Applets.SystemState.WindowCount <- windowInfos.Length
+                // Keep System Settings' Display pane current. These are plain
+                // mutables read at draw time, so they stay outside the fingerprint
+                // gate - a resolution change doesn't move any taskbar entry.
                 Composit.Applets.SystemState.Resolution <- (server.ScreenWidth, server.ScreenHeight)
-                Composit.Applets.SystemState.WindowCount <- windowInfos.Length
                 Composit.Applets.SystemState.DisplayMode <-
                     if server.UseDrm then "DRM display"
                     elif server.WsServer.IsSome then "Streaming"
                     else "Headless"
 
-            // Render frame
-            renderFrame server
+            // Render frame - only when something asked for one and scanout is free.
+            let renderedThisIteration =
+                if server.NeedsFrame && not (presentBusy server (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) then
+                    server.NeedsFrame <- false
+                    renderFrame server
+                    true
+                else false
+
+            // Screenshots asked for from other threads are served here, on the GL thread.
+            if renderedThisIteration || server.NeedsFrame = false then serveScreenshotRequests server
 
             // Process screencopy frames after rendering (copies framebuffer to client buffers)
             // Only readback from GPU if there are pending screencopy requests
@@ -6555,7 +6976,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
                     (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
                     (server.WsServer |> Option.exists (fun w -> w.HasClients))
-                if not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
+                // Nothing new was composited this iteration, so there is nothing new
+                // to encode - the FBO still holds the frame we already sent.
+                if not renderedThisIteration || not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
                 lastVideoSendMs <- videoNowMs
                 let ts = uint32 (videoNowMs &&& 0xFFFFFFFFL)
                 let wsOpt = server.WsServer
@@ -6637,7 +7060,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | None -> ()
 
             match server.WsServer with
-            | Some ws when ws.NeedsBitmapFallback && server.FrameCount % 6UL = 0UL ->
+            | Some ws when renderedThisIteration && ws.NeedsBitmapFallback && server.FrameCount % 6UL = 0UL ->
                 let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                 readbackIfNeeded server
                 match server.HeadlessFramebuffer with
@@ -6697,6 +7120,13 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
         match server.DrmBackend with
         | Some drm -> DrmBackend.destroy drm
+        | None -> ()
+
+        // Hand the session back: logind releases every device we still hold and
+        // stops treating us as the session controller. The VT itself is restored to
+        // text mode by DrmBackend.destroy above.
+        match logindSession with
+        | Some session -> session.ReleaseControl()
         | None -> ()
 
         printfn "[cleanup] Done!"
