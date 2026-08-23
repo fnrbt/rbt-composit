@@ -29,6 +29,18 @@ type DesktopPorts =
       /// (routed to MPRIS players by the session).
       MediaKey: string -> unit }
 
+/// Native launcher: run the command as a direct child via `sh -c`. Children
+/// inherit WAYLAND_DISPLAY/XDG_RUNTIME_DIR from us, so they connect back. This
+/// is what a real seat (DRM laptop, demo VM) wants; the AI server wants docker.
+let nativeSpawnLauncher (cmd: string) =
+    try
+        let psi = System.Diagnostics.ProcessStartInfo("/bin/sh")
+        psi.ArgumentList.Add("-c")
+        psi.ArgumentList.Add(cmd)
+        psi.UseShellExecute <- false
+        System.Diagnostics.Process.Start psi |> ignore
+    with ex -> printfn "[launch] native spawn of '%s' failed: %s" cmd ex.Message
+
 /// The default launcher: docker exec into the apps container. This is the
 /// behavior previously hardcoded as `launchAppCommand` in Program.fs.
 let private dockerExecLauncher (cmd: string) =
