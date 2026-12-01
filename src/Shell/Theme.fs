@@ -2,7 +2,8 @@
 module Composit.Shell.Theme
 
 open System
-open Renderer
+open Rbt.Renderer
+open Wisp.Reactive
 
 type DecorationStyle = Tab | FullWidth | Amber | Slate | Neon | Motif | Wm2
 
@@ -74,9 +75,7 @@ type DecorationRule = {
 }
 
 type RuntimeThemeState = {
-    mutable UiTheme: Theme
     mutable DefaultDecorationTheme: Theme
-    mutable MotifMetal: MotifMetalVariant
     DecorationRules: ResizeArray<DecorationRule>
 }
 
@@ -352,65 +351,33 @@ let allThemes = [
     wm2Theme
 ]
 
+let private uiTheme = signal motifTheme
+let private motifMetal = signal Pixel
+
 let private runtime = {
-    UiTheme = motifTheme
     DefaultDecorationTheme = motifTheme
-    MotifMetal = Pixel
     DecorationRules = ResizeArray<DecorationRule>()
 }
 
-let toWidgetPalette (theme: Theme) : Composit.Ui.Theme.ColorPalette = {
-    Bg = theme.DesktopColor
-    Surface = theme.SurfaceColor
-    SurfaceHigh = theme.ControlBg
-    SurfaceBright = theme.SurfaceLight
-    Border = theme.MidShadow
-    BorderLight = theme.MidHighlight
-    BorderFocus = theme.PrimaryColor
-    Text = theme.TextColor
-    TextSecondary = theme.TextDimColor
-    TextTertiary = theme.TextDimColor
-    TextDisabled = theme.MidShadow
-    Accent = theme.PrimaryColor
-    AccentHover = theme.PrimaryHover
-    AccentDim = theme.ActiveBorderColor
-    AccentSubtle = theme.ActiveTabColor
-    SelectionBg = theme.ActiveTabColor
-    Success = theme.SuccessColor
-    Warning = theme.WarningColor
-    Error = theme.ErrorColor
-    Shadow = Color.rgba 0uy 0uy 0uy 24uy
-    ShadowMedium = Color.rgba 0uy 0uy 0uy 48uy
-    ShadowStrong = Color.rgba 0uy 0uy 0uy 80uy
-    Overlay = Color.rgba 0uy 0uy 0uy 72uy
-    Transparent = Color.rgba 0uy 0uy 0uy 0uy
-    White = Color.white
-    Black = Color.black
-}
-
-let applyToWidgets (theme: Theme) =
-    Composit.Ui.Theme.applyTheme (toWidgetPalette theme)
-
-let currentUiTheme () = runtime.UiTheme
+let currentUiTheme () = uiTheme.Value
 
 /// xdg-desktop-portal appearance color-scheme: 1 = prefer-dark, 2 = prefer-light,
 /// derived from the panel background luminance.
 let currentColorScheme () : int =
-    let bg = runtime.UiTheme.PanelBg
+    let bg = uiTheme.Peek().PanelBg
     let lum = 0.299 * float bg.R + 0.587 * float bg.G + 0.114 * float bg.B
     if lum < 128.0 then 1 else 2
 
 /// Accent colour as (r,g,b) in 0..1, for the appearance accent-color setting.
 let currentAccent () : float * float * float =
-    let c = runtime.UiTheme.PrimaryColor
+    let c = uiTheme.Peek().PrimaryColor
     (float c.R / 255.0, float c.G / 255.0, float c.B / 255.0)
 let defaultDecorationTheme () = runtime.DefaultDecorationTheme
-let currentMotifMetal () = runtime.MotifMetal
-let setMotifMetal v = runtime.MotifMetal <- v
+let currentMotifMetal () = motifMetal.Value
+let setMotifMetal v = motifMetal.Value <- v
 
 let setUiTheme (theme: Theme) =
-    runtime.UiTheme <- theme
-    applyToWidgets theme
+    uiTheme.Value <- theme
 
 let setDefaultDecorationTheme (theme: Theme) =
     runtime.DefaultDecorationTheme <- theme
@@ -466,5 +433,3 @@ let ruleByKind (kind: DecorationTargetKind) (theme: Theme) =
     { Name = sprintf "kind:%A:%s" kind theme.Name
       Theme = theme
       Matches = fun target -> target.Kind = kind }
-
-do applyToWidgets runtime.UiTheme

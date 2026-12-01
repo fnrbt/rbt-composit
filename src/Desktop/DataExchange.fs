@@ -14,7 +14,7 @@ open System.Runtime.InteropServices
 open Composit.Compositor
 open Composit.Compositor.Wire
 
-module WP = Composit.WlProtocol
+module WP = Rbt.Wayland.WlProtocol
 
 module private Native =
     [<DllImport("libc")>]
@@ -682,52 +682,52 @@ let private dcOfferReceive (client: Client) (state: CompositorState) objectId (m
 let private dataDispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
     match client.Objects.TryFind objectId with
     | Some (DataDeviceManager _) ->
-        match Composit.WlProtocol.decodeWlDataDeviceManagerRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.WlDataDeviceManagerRequest.CreateDataSource id) -> createDataSource client state objectId id
-        | Some (Composit.WlProtocol.WlDataDeviceManagerRequest.GetDataDevice(id, seat)) -> getDataDevice client state objectId id seat
+        match Rbt.Wayland.WlProtocol.decodeWlDataDeviceManagerRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.WlDataDeviceManagerRequest.CreateDataSource id) -> createDataSource client state objectId id
+        | Some (Rbt.Wayland.WlProtocol.WlDataDeviceManagerRequest.GetDataDevice(id, seat)) -> getDataDevice client state objectId id seat
         | None -> ()
     | Some (DataDeviceObj _) ->
-        // requests decoded by the XML-generated Composit.WlProtocol
-        match Composit.WlProtocol.decodeWlDataDeviceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.WlDataDeviceRequest.StartDrag(source, origin, icon, serial)) -> startDrag client state source origin icon serial
-        | Some (Composit.WlProtocol.WlDataDeviceRequest.SetSelection(source, _serial)) -> setSelection client state source
-        | Some Composit.WlProtocol.WlDataDeviceRequest.Release -> retireObject client objectId
+        // requests decoded by the XML-generated Rbt.Wayland.WlProtocol
+        match Rbt.Wayland.WlProtocol.decodeWlDataDeviceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.WlDataDeviceRequest.StartDrag(source, origin, icon, serial)) -> startDrag client state source origin icon serial
+        | Some (Rbt.Wayland.WlProtocol.WlDataDeviceRequest.SetSelection(source, _serial)) -> setSelection client state source
+        | Some Rbt.Wayland.WlProtocol.WlDataDeviceRequest.Release -> retireObject client objectId
         | None -> ()
     | Some (DataSourceObj source) ->
-        match Composit.WlProtocol.decodeWlDataSourceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.WlDataSourceRequest.Offer mime) -> sourceOffer client state objectId mime
-        | Some (Composit.WlProtocol.WlDataSourceRequest.SetActions actions) -> sourceSetActions client state objectId actions
-        | Some Composit.WlProtocol.WlDataSourceRequest.Destroy -> destroySelectionSource client state source objectId
+        match Rbt.Wayland.WlProtocol.decodeWlDataSourceRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.WlDataSourceRequest.Offer mime) -> sourceOffer client state objectId mime
+        | Some (Rbt.Wayland.WlProtocol.WlDataSourceRequest.SetActions actions) -> sourceSetActions client state objectId actions
+        | Some Rbt.Wayland.WlProtocol.WlDataSourceRequest.Destroy -> destroySelectionSource client state source objectId
         | None -> ()
     | Some (DataOfferObj _) ->
-        match Composit.WlProtocol.decodeWlDataOfferRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.WlDataOfferRequest.Accept(_serial, mime)) -> offerAccept client state objectId mime
-        | Some (Composit.WlProtocol.WlDataOfferRequest.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS, not the payload
+        match Rbt.Wayland.WlProtocol.decodeWlDataOfferRequest (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.WlDataOfferRequest.Accept(_serial, mime)) -> offerAccept client state objectId mime
+        | Some (Rbt.Wayland.WlProtocol.WlDataOfferRequest.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS, not the payload
             if client.ReceivedFds.Count > 0 then offerReceive client state objectId mime (client.ReceivedFds.Dequeue())
             else printfn "[proto] data_offer.receive missing fd"
-        | Some Composit.WlProtocol.WlDataOfferRequest.Finish -> offerFinish client state objectId
-        | Some (Composit.WlProtocol.WlDataOfferRequest.SetActions(actions, preferred)) -> offerSetActions client state objectId actions preferred
-        | Some Composit.WlProtocol.WlDataOfferRequest.Destroy -> retireObject client objectId
+        | Some Rbt.Wayland.WlProtocol.WlDataOfferRequest.Finish -> offerFinish client state objectId
+        | Some (Rbt.Wayland.WlProtocol.WlDataOfferRequest.SetActions(actions, preferred)) -> offerSetActions client state objectId actions preferred
+        | Some Rbt.Wayland.WlProtocol.WlDataOfferRequest.Destroy -> retireObject client objectId
         | None -> ()
     | Some (PrimarySelectionDeviceManager) ->
-        match Composit.WlProtocol.decodeZwpPrimarySelectionDeviceManagerV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.CreateSource id) -> primaryCreateSource client state objectId id
-        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.GetDevice(id, seat)) -> primaryGetDevice client state objectId id seat
-        | Some Composit.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.Destroy | None -> ()
+        match Rbt.Wayland.WlProtocol.decodeZwpPrimarySelectionDeviceManagerV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.CreateSource id) -> primaryCreateSource client state objectId id
+        | Some (Rbt.Wayland.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.GetDevice(id, seat)) -> primaryGetDevice client state objectId id seat
+        | Some Rbt.Wayland.WlProtocol.ZwpPrimarySelectionDeviceManagerV1Request.Destroy | None -> ()
     | Some (PrimarySelectionDeviceObj _) ->
-        match Composit.WlProtocol.decodeZwpPrimarySelectionDeviceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.ZwpPrimarySelectionDeviceV1Request.SetSelection(source, _serial)) -> primarySetSelection client state objectId source
-        | Some Composit.WlProtocol.ZwpPrimarySelectionDeviceV1Request.Destroy | None -> ()
+        match Rbt.Wayland.WlProtocol.decodeZwpPrimarySelectionDeviceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpPrimarySelectionDeviceV1Request.SetSelection(source, _serial)) -> primarySetSelection client state objectId source
+        | Some Rbt.Wayland.WlProtocol.ZwpPrimarySelectionDeviceV1Request.Destroy | None -> ()
     | Some (PrimarySelectionSourceObj _) ->
-        match Composit.WlProtocol.decodeZwpPrimarySelectionSourceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.ZwpPrimarySelectionSourceV1Request.Offer mime) -> primarySourceOffer client state objectId mime
-        | Some Composit.WlProtocol.ZwpPrimarySelectionSourceV1Request.Destroy | None -> ()
+        match Rbt.Wayland.WlProtocol.decodeZwpPrimarySelectionSourceV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpPrimarySelectionSourceV1Request.Offer mime) -> primarySourceOffer client state objectId mime
+        | Some Rbt.Wayland.WlProtocol.ZwpPrimarySelectionSourceV1Request.Destroy | None -> ()
     | Some (PrimarySelectionOfferObj _) ->
-        match Composit.WlProtocol.decodeZwpPrimarySelectionOfferV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
-        | Some (Composit.WlProtocol.ZwpPrimarySelectionOfferV1Request.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS
+        match Rbt.Wayland.WlProtocol.decodeZwpPrimarySelectionOfferV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpPrimarySelectionOfferV1Request.Receive(mime, _fd)) ->  // real fd via SCM_RIGHTS
             if client.ReceivedFds.Count > 0 then primaryOfferReceive client state objectId mime (client.ReceivedFds.Dequeue())
             else printfn "[proto] primary offer.receive missing fd"
-        | Some Composit.WlProtocol.ZwpPrimarySelectionOfferV1Request.Destroy | None -> ()
+        | Some Rbt.Wayland.WlProtocol.ZwpPrimarySelectionOfferV1Request.Destroy | None -> ()
     | Some DataControlManager ->
         match WP.decodeZwlrDataControlManagerV1Request (System.ReadOnlySpan<byte>(payload, off, payload.Length - off)) (int opcode) with
         | Some (WP.ZwlrDataControlManagerV1Request.CreateDataSource id) -> dcCreateDataSource client state id

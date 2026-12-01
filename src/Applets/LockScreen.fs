@@ -13,14 +13,19 @@
 /// `Locked`, feeds locked keystrokes to `feedKey`, and calls `tickAutoLock`.
 module Composit.Applets.LockScreen
 
-open Renderer
-open Composit.Ui.Widget
-open Composit.Ui.Reactive
+open Rbt.Renderer
+open Wisp.Layout
+open Wisp.Reactive
 
 let mutable Locked = false
 let private entry = System.Text.StringBuilder()
 let private rev = signal 0
 let mutable private wrong = false
+let private localMinute () =
+    let now = System.DateTime.Now
+    now.AddTicks(-(now.Ticks % System.TimeSpan.TicksPerMinute))
+let private clock = signal (localMinute ())
+let tickClock () = clock.Value <- localMinute ()
 
 /// Active screensaver/power inhibitors (org.freedesktop.ScreenSaver etc.). While
 /// > 0, auto-lock and idle dimming are suppressed ("keep the screen awake").
@@ -43,6 +48,7 @@ let private pin () =
 let lock () =
     if not Locked then
         Locked <- true
+        tickClock ()
         entry.Clear() |> ignore
         wrong <- false
         rev.Value <- rev.Value + 1
@@ -105,23 +111,20 @@ let private fgDim = Color.rgb 150uy 156uy 168uy
 let private fgMid = Color.rgb 205uy 208uy 218uy
 let private errColor = Color.rgb 224uy 108uy 108uy
 
-/// The full-screen lock overlay (clock, date, PIN field, hint), centered.
-let view () : Widget =
-    dynamic (fun () ->
+/// The retained full-screen lock overlay (clock, date, PIN field, hint).
+let view () =
+    let hint () =
         rev.Value |> ignore
-        let now = System.DateTime.Now
-        let dots = String.replicate entry.Length "•"
-        let hint =
-            match pin () with
-            | None -> "Press Enter to unlock"
-            | Some _ -> if wrong then "Wrong PIN — try again" else "Enter PIN, then Enter"
-        let hintColor = if wrong then errColor else fgDim
-        center (
-            columnSpaced 14.0 [
-                rowCenter [ textBoldStyled 76.0 fg (now.ToString("HH:mm")) ]
-                rowCenter [ textStyled 22.0 fgDim (now.ToString("dddd, MMMM d")) ]
-                rowCenter [ textStyled 20.0 fgMid "Locked" ]
-                rowCenter [ textStyled 28.0 fg (if dots = "" then " " else dots) ]
-                rowCenter [ textStyled 15.0 hintColor hint ]
-            ])
-    )
+        match pin () with
+        | None -> false, "Press Enter to unlock"
+        | Some _ when wrong -> true, "Wrong PIN — try again"
+        | Some _ -> false, "Enter PIN, then Enter"
+    center
+        (columnA MStart CCenter 14.0
+            [ Toolkit.textf 76.0 fg true (fun () -> clock.Value.ToString("HH:mm"))
+              Toolkit.textf 22.0 fgDim false (fun () -> clock.Value.ToString("dddd, MMMM d"))
+              Toolkit.text 20.0 fgMid "Locked"
+              Toolkit.textf 28.0 fg false (fun () ->
+                  rev.Value |> ignore
+                  if entry.Length = 0 then " " else String.replicate entry.Length "•")
+              switchBy hint id (fun (failed, message) -> Toolkit.text 15.0 (if failed then errColor else fgDim) message) ])

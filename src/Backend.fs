@@ -3,10 +3,10 @@
 module Composit.Backend
 
 open System
-open Composit.WlCore
-open Composit.EventLoop
+open Rbt.EventLoop.WlCore
+open Rbt.EventLoop.EventLoop
 open Composit.Output
-open Renderer
+open Rbt.Renderer
 
 /// Fast path for an opaque, topmost client update. Every other scene change or
 /// command whose coverage cannot be proven disjoint falls back to full raster.
@@ -86,7 +86,7 @@ module SceneDamage =
             for (x, y, w, h) in regions do
                 for row in y .. y + h - 1 do
                     for col in x .. x + w - 1 do
-                        if src.[(row - oy) * source.W + col - ox] >>> 24 <> 255u then opaque <- false
+                        if Pixel.a src.[(row - oy) * source.W + col - ox] <> 255uy then opaque <- false
             if not opaque then false
             else
                 let dst = target.Px.Span

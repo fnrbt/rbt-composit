@@ -4,22 +4,26 @@
 /// password (masked); Enter submits, Esc cancels, and the continuation runs.
 module Composit.Applets.AuthPrompt
 
-open Composit.Ui.Widget
-open Composit.Ui.Reactive
+open Wisp.Layout
+open Wisp.Reactive
 
 let mutable Visible = false
-let mutable private message = ""
+let mutable onVisibilityChanged: bool -> unit = ignore
+let private message = signal ""
 let private entry = System.Text.StringBuilder()
 let private rev = signal 0
 let mutable private onSubmit : string option -> unit = ignore
 
 /// Show the prompt with `msg`; `cont` receives the password (None = cancelled).
 let show (msg: string) (cont: string option -> unit) =
-    message <- msg
-    entry.Clear() |> ignore
-    onSubmit <- cont
+    let wasVisible = Visible
     Visible <- true
-    rev.Value <- rev.Value + 1
+    onSubmit <- cont
+    entry.Clear() |> ignore
+    batch (fun () ->
+        message.Value <- msg
+        rev.Value <- rev.Peek() + 1)
+    if not wasVisible then onVisibilityChanged true
 
 let private finish (result: string option) =
     Visible <- false
@@ -27,6 +31,7 @@ let private finish (result: string option) =
     onSubmit <- ignore
     entry.Clear() |> ignore
     rev.Value <- rev.Value + 1
+    onVisibilityChanged false
     cb result
 
 /// US-QWERTY evdev scancode → character (incl. shifted symbols are ignored;
@@ -56,18 +61,19 @@ let feedKey (kc: uint32) : unit =
         | Some c -> entry.Append c |> ignore; rev.Value <- rev.Value + 1
         | None -> ()
 
-/// Full-screen widget with a centered prompt card (built at output size like the
-/// lock screen; `center` places it).
-let view () : Widget =
-    rev.Value |> ignore
-    let t = Toolkit.theme ()
-    let dots = String.replicate entry.Length "•"
-    center
-        (Toolkit.frame true t.PanelBg
-            (pad 18.0 (sizedW 420.0
-                (Toolkit.vstack 10.0
-                    [ Toolkit.heading "Authentication Required"
-                      Toolkit.separator
-                      Toolkit.label message
-                      Toolkit.frame true t.PanelBg (pad 8.0 (sizedW 380.0 (Toolkit.label (if dots = "" then "Password…" else dots + "|"))))
-                      Toolkit.caption "Enter to confirm · Esc to cancel" ]))))
+/// Retained full-screen overlay; only the masked field changes as keys arrive.
+let view () =
+    dyn Toolkit.theme (fun () ->
+        let t = Toolkit.theme ()
+        let password () =
+            rev.Value |> ignore
+            if entry.Length = 0 then "Password…" else String.replicate entry.Length "•" + "|"
+        center
+            (Toolkit.frame true t.PanelBg
+                (padding 18.0 (Toolkit.width 420.0
+                    (Toolkit.vstack 10.0
+                        [ Toolkit.heading "Authentication Required"
+                          Toolkit.separator ()
+                          Toolkit.paragraphf (fun () -> message.Value)
+                          Toolkit.frame false t.DocumentBg (padding 8.0 (Toolkit.fieldf password))
+                          Toolkit.caption "Enter to confirm · Esc to cancel" ])))))

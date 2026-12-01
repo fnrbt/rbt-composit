@@ -5,7 +5,7 @@ module Composit.XwaylandWm
 open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 
 [<StructLayout(LayoutKind.Sequential)>]
 type private ScreenIterator =

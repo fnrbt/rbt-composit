@@ -3,7 +3,7 @@
 /// executable references freedesktop. Rbt.Composit.Core uses D-Bus for logind.
 module Composit.Main
 
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 
 [<EntryPoint>]
 let main argv =

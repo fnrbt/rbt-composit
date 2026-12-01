@@ -9,7 +9,7 @@ module Composit.Desktop.SessionLock
 
 open Composit.Compositor
 
-module W = Composit.WlProtocol
+module W = Rbt.Wayland.WlProtocol
 
 let private dispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
     let span = System.ReadOnlySpan<byte>(payload, off, payload.Length - off)

@@ -9,7 +9,5 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Rbt.Composit.Core.fsproj" />
-    <ProjectReference Include="../../renderer/Renderer.fsproj" />
-    <ProjectReference Include="../../widgets/Widgets.fsproj" />
   </ItemGroup>
 </Project>

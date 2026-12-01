@@ -5,7 +5,7 @@ open System.Collections.Generic
 open System.ComponentModel
 open System.Runtime.InteropServices
 open System.Threading.Tasks
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 
 module private Wake =
     [<DllImport("libc", SetLastError = true)>]

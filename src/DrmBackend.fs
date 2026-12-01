@@ -8,7 +8,7 @@ open System.Runtime.InteropServices
 open FSharp.NativeInterop
 open Composit.Drm
 open Composit.Gbm
-open Composit.WlCore
+open Rbt.EventLoop.WlCore
 open Composit.Output
 
 #nowarn "9"

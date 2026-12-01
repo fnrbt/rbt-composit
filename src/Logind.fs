@@ -30,9 +30,9 @@ module Composit.Logind
 open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
-open Composit.EventLoop
-open Composit.Dbus.Types
-open Composit.Dbus.Connection
+open Rbt.EventLoop.EventLoop
+open Rbt.Dbus.Types
+open Rbt.Dbus.Connection
 
 let [<Literal>] private Service = "org.freedesktop.login1"
 let [<Literal>] private ManagerPath = "/org/freedesktop/login1"

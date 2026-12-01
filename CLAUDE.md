@@ -1,10 +1,10 @@
 # Rbt.Composit - F# Wayland Compositor
 
-## Building with the pinned dependencies
+## Building with Forge packages
 
-From the checkout, `dll=$(scripts/build-headless-local.sh)` stages the current
-source and the pinned revisions from sibling repositories in `/tmp`, builds
-`Rbt.Composit.fsproj` in Release, and prints the path to `Rbt.Composit.dll`.
+From the checkout, `dll=$(scripts/build-headless-local.sh)` stages just this repository
+in `/tmp`, restores the versioned Forge NuGet packages, builds `Rbt.Composit.fsproj`
+in Release, and prints the path to `Rbt.Composit.dll`. No sibling checkouts are required.
 Use `dotnet "$dll" --headless` or `scripts/record-wisp.py --composit "$dll"`. Add `--software-render` to a headless run to select the CPU rasterizer instead of probing EGL.
 Headless regression gates (isolated runtime directories; do not point them at a live desktop):
 
@@ -20,8 +20,10 @@ For a different build, `stage=$(scripts/build-headless-local.sh --stage-only)`
 prints the workspace path instead. Build from `$stage/rbt-composit` and use
 `--artifacts-path "$stage/artifacts"` to isolate the two projects' intermediates.
 
-For Docker, run `COMPOSIT_BUILD_CONTEXT=$(scripts/build-headless-local.sh --stage-only) docker compose up --build`
-so the build sees the same pinned sibling projects, not the host workspace.
+For Docker, run `COMPOSIT_BUILD_CONTEXT=$(scripts/build-headless-local.sh --stage-only) docker compose up --build`.
+Both builds need read access to the Forge NuGet registry for the Rbt renderer packages.
+Compose mounts `~/.nuget/NuGet/NuGet.Config` only during the build; set `COMPOSIT_NUGET_CONFIG`
+to use a different build credential. Do not copy credentials into the staged checkout.
 
 ## Running locally on the laptop panel (DRM seat)
 

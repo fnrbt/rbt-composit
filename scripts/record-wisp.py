@@ -3,7 +3,7 @@
 
 Build Rbt.Composit and the gallery with the local Wayland transport first, e.g.:
   compositor=$(scripts/build-headless-local.sh)
-  dotnet build ../rbt-wisp/tk86/gallery/Gallery.fsproj -p:WispPlatformProject=\"$PWD/../rbt-widgets/platform/Platform.fsproj\"
+  dotnet build ../rbt-wisp/tk86/gallery/Gallery.fsproj
   scripts/record-wisp.py --composit "$compositor"
 Pass --composit or --app to select the built DLLs. Requires dotnet, Xvfb (offscreen Xft only)
 and ffmpeg. No access to the host display, session bus or DRM seat is needed.

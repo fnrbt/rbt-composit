@@ -3,21 +3,23 @@
 /// NetworkManager / UPower over D-Bus (same inbound pattern as Toasts).
 module Composit.Applets.SystemState
 
+open Wisp.Reactive
+
 type NetConn = { Name: string; Kind: string }
 
-let mutable Hostname =
+let Hostname =
     try System.Net.Dns.GetHostName() with _ -> "localhost"
 
 /// Friendly NetworkManager state text ("connected", "disconnected", …).
-let mutable NetworkState = "unknown"
+let NetworkState = signal "unknown"
 /// Primary connection type as reported by NM (e.g. "802-11-wireless").
-let mutable PrimaryKind = ""
-let mutable Connections: NetConn list = []
+let PrimaryKind = signal ""
+let Connections = signal ([]: NetConn list)
 /// (percent, stateText) when a battery is present; None on AC-only machines.
-let mutable Battery: (int * string) option = None
+let Battery = signal (None: (int * string) option)
 /// Current output resolution (width, height); set by the compositor.
-let mutable Resolution: (int * int) = (1920, 1080)
+let Resolution = signal (1920, 1080)
 /// Number of connected clients / mapped windows, for the About pane.
-let mutable WindowCount = 0
+let WindowCount = signal 0
 /// How the compositor is presenting (e.g. "DRM", "Headless", "Streaming").
-let mutable DisplayMode = "Headless"
+let DisplayMode = signal "Headless"

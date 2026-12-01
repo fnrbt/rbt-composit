@@ -107,8 +107,8 @@ let private foreignDispatch (client: Client) (state: CompositorState) (objectId:
     let span = System.ReadOnlySpan<byte>(payload, off, payload.Length - off)
     match client.Objects.TryFind objectId with
     | Some ForeignToplevelManager ->
-        match Composit.WlProtocol.decodeZwlrForeignToplevelManagerV1Request span (int opcode) with
-        | Some Composit.WlProtocol.ZwlrForeignToplevelManagerV1Request.Stop ->
+        match Rbt.Wayland.WlProtocol.decodeZwlrForeignToplevelManagerV1Request span (int opcode) with
+        | Some Rbt.Wayland.WlProtocol.ZwlrForeignToplevelManagerV1Request.Stop ->
             // acknowledge with `finished` and stop tracking this manager + its handles
             // (clients like wlrctl block until they receive `finished`).
             client.SendOffset <- Events.foreignToplevelManagerFinished client.SendBuffer client.SendOffset objectId
@@ -117,13 +117,13 @@ let private foreignDispatch (client: Client) (state: CompositorState) (objectId:
                 |> Map.filter (fun _ o -> match o with ForeignToplevelManager | ForeignToplevelHandleObj _ -> false | _ -> true)
         | None -> ()
     | Some (ForeignToplevelHandleObj h) ->
-        match Composit.WlProtocol.decodeZwlrForeignToplevelHandleV1Request span (int opcode) with
-        | Some (Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Activate _seat) ->  // focus (deferred to main loop)
+        match Rbt.Wayland.WlProtocol.decodeZwlrForeignToplevelHandleV1Request span (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwlrForeignToplevelHandleV1Request.Activate _seat) ->  // focus (deferred to main loop)
             match state.Toplevels |> List.tryFind (fun tl -> tl.Uid = h.ToplevelUid) with
             | Some tl -> printfn "[foreign-toplevel] activate uid=%d" h.ToplevelUid; state.PendingActivation <- Some tl.XdgSurface.Surface
             | None -> ()
-        | Some Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Close -> printfn "[foreign-toplevel] close uid=%d" h.ToplevelUid; requestClose state h.ToplevelUid
-        | Some Composit.WlProtocol.ZwlrForeignToplevelHandleV1Request.Destroy -> client.Objects <- client.Objects.Remove(objectId)
+        | Some Rbt.Wayland.WlProtocol.ZwlrForeignToplevelHandleV1Request.Close -> printfn "[foreign-toplevel] close uid=%d" h.ToplevelUid; requestClose state h.ToplevelUid
+        | Some Rbt.Wayland.WlProtocol.ZwlrForeignToplevelHandleV1Request.Destroy -> client.Objects <- client.Objects.Remove(objectId)
         | Some _ | None -> ()  // max/min/fullscreen/rectangle: not yet implemented
     | _ -> ()
 

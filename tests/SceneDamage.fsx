@@ -1,4 +1,4 @@
-open Renderer
+open Rbt.Renderer
 open Composit.Compositor
 
 let equal expected actual = if expected <> actual then failwithf "expected %A, got %A" expected actual

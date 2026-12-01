@@ -3,6 +3,8 @@ services:
     build:
       context: ${COMPOSIT_BUILD_CONTEXT:?Set COMPOSIT_BUILD_CONTEXT to the output of scripts/build-headless-local.sh --stage-only}
       dockerfile: rbt-composit/Dockerfile
+      secrets:
+        - nuget_config
     ports:
       - "9000:9000/udp"
       - "9001:9001/tcp"
@@ -16,3 +18,7 @@ services:
               count: 1
               capabilities: [gpu]
     restart: unless-stopped
+
+secrets:
+  nuget_config:
+    file: ${COMPOSIT_NUGET_CONFIG:-${HOME}/.nuget/NuGet/NuGet.Config}

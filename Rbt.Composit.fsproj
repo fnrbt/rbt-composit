@@ -15,9 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="Rbt.Composit.Core.fsproj" />
-    <ProjectReference Include="../event_loop/EventLoop.fsproj" />
-    <ProjectReference Include="../dbus/Dbus.fsproj" />
-    <ProjectReference Include="../freedesktop/Freedesktop.fsproj" />
+    <PackageReference Include="Rbt.Freedesktop" Version="0.1.0" />
   </ItemGroup>
   <!-- Build CUDA BGRA→NV12 kernel (optional - GPU encoding won't work without it) -->
   <Target Name="BuildCudaKernel" BeforeTargets="Build">
@@ -33,6 +31,5 @@
   </Target>
   <ItemGroup>
     <Content Include="web/index.html" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="../renderer/NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" Link="NotoSans-Regular.ttf" />
   </ItemGroup>
 </Project>

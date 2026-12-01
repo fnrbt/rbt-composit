@@ -71,8 +71,8 @@ open System.Buffers.Binary
 open System.Collections.Generic
 open System.Runtime.InteropServices
 open FSharp.NativeInterop
-open Composit.WlCore
-open Composit.Protocol.Wire
+open Rbt.EventLoop.WlCore
+open Rbt.Wayland.Protocol.Wire
 
 #nowarn "9"
 
@@ -143,8 +143,8 @@ type WlBuffer = {
     Pool: WlShmPool option
     /// Offset within the pool
     PoolOffset: int
-    /// Cached Framebuffer wrapping the buffer data (avoids creating new MemoryManager per frame)
-    mutable CachedFramebuffer: Renderer.Types.Framebuffer option
+    /// Packed renderer image updated from the client buffer when damaged.
+    mutable CachedFramebuffer: Rbt.Renderer.Types.Framebuffer option
     /// Persistent GL_TEXTURE_2D for SHM buffers on the GPU compositing path: uploaded
     /// once per commit and reused across frames (0 = not yet uploaded).
     mutable GlTex2D: uint32
@@ -973,8 +973,8 @@ type Client = {
     PendingWrites: System.Collections.Generic.Queue<PendingClientWrite>
     mutable PendingWriteBytes: int
     mutable PendingWriteFds: int
-    mutable RegisterWritable: (unit -> EventLoop.EventSource) option
-    mutable WritableSource: EventLoop.EventSource option
+    mutable RegisterWritable: (unit -> Rbt.EventLoop.EventLoop.EventSource) option
+    mutable WritableSource: Rbt.EventLoop.EventLoop.EventSource option
     mutable TransportFailed: bool
     mutable CloseAfterFlush: bool
     mutable WriteClosing: bool
@@ -1517,20 +1517,20 @@ module Events =
 
     /// wl_data_device.data_offer (opcode 0)
     // wl_data_device / _source / _offer event encoders now delegate to the XML-generated
-    // Composit.WlProtocol (opcodes correct by construction). The generated encoders write
+    // Rbt.Wayland.WlProtocol (opcodes correct by construction). The generated encoders write
     // at span offset 0 and return the byte count; we slice SendBuffer at `offset` and add.
     let dataDeviceDataOffer (buf: byte[]) offset deviceId offerId =
-        offset + Composit.WlProtocol.encodeWlDataDeviceDataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceDataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
     let dataDeviceSelection (buf: byte[]) offset deviceId offerId =
-        offset + Composit.WlProtocol.encodeWlDataDeviceSelection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceSelection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
     let dataOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
-        offset + Composit.WlProtocol.encodeWlDataOfferOffer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataOfferOffer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
 
     /// fd is sent via ancillary data; the generated encoder takes but ignores it.
     let dataSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
-        offset + Composit.WlProtocol.encodeWlDataSourceSend (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceSend (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
 
     /// zwp_linux_dmabuf_v1.format (opcode 0)
     let linuxDmabufFormat (buf: byte[]) offset dmabufId format =
@@ -1612,22 +1612,22 @@ module Events =
     // ========================================================================
 
     /// zwp_primary_selection_device_v1.data_offer (opcode 0)
-    // primary-selection event encoders delegate to generated Composit.WlProtocol.
+    // primary-selection event encoders delegate to generated Rbt.Wayland.WlProtocol.
     let primarySelectionDeviceDataOffer (buf: byte[]) offset deviceId offerId =
-        offset + Composit.WlProtocol.encodeZwpPrimarySelectionDeviceV1DataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
+        offset + Rbt.Wayland.WlProtocol.encodeZwpPrimarySelectionDeviceV1DataOffer (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
     let primarySelectionDeviceSelection (buf: byte[]) offset deviceId offerId =
-        offset + Composit.WlProtocol.encodeZwpPrimarySelectionDeviceV1Selection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
+        offset + Rbt.Wayland.WlProtocol.encodeZwpPrimarySelectionDeviceV1Selection (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId offerId
 
     let primarySelectionOfferOffer (buf: byte[]) offset offerId (mimeType: string) =
-        offset + Composit.WlProtocol.encodeZwpPrimarySelectionOfferV1Offer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
+        offset + Rbt.Wayland.WlProtocol.encodeZwpPrimarySelectionOfferV1Offer (System.Span<byte>(buf, offset, buf.Length - offset)) offerId mimeType
 
     /// fd via ancillary; the generated encoder takes but ignores it.
     let primarySelectionSourceSend (buf: byte[]) offset sourceId (mimeType: string) =
-        offset + Composit.WlProtocol.encodeZwpPrimarySelectionSourceV1Send (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
+        offset + Rbt.Wayland.WlProtocol.encodeZwpPrimarySelectionSourceV1Send (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mimeType (-1)
 
     let primarySelectionSourceCancelled (buf: byte[]) offset sourceId =
-        offset + Composit.WlProtocol.encodeZwpPrimarySelectionSourceV1Cancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+        offset + Rbt.Wayland.WlProtocol.encodeZwpPrimarySelectionSourceV1Cancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
     // ========================================================================
     // Pointer Constraints Events
@@ -1681,21 +1681,21 @@ module Events =
 
     /// wl_data_device.enter (opcode 1)
     let dataDeviceEnter (buf: byte[]) offset deviceId serial surfaceId x y offerId =
-        offset + Composit.WlProtocol.encodeWlDataDeviceEnter (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId serial surfaceId x y offerId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceEnter (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId serial surfaceId x y offerId
 
     let dataDeviceLeave (buf: byte[]) offset deviceId =
-        offset + Composit.WlProtocol.encodeWlDataDeviceLeave (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceLeave (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
 
     let dataDeviceMotion (buf: byte[]) offset deviceId time x y =
-        offset + Composit.WlProtocol.encodeWlDataDeviceMotion (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId time x y
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceMotion (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId time x y
 
     let dataDeviceDrop (buf: byte[]) offset deviceId =
-        offset + Composit.WlProtocol.encodeWlDataDeviceDrop (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataDeviceDrop (System.Span<byte>(buf, offset, buf.Length - offset)) deviceId
 
     /// wl_data_source.target (opcode 0); mime is allow-null (None = rejected).
     let dataSourceTarget (buf: byte[]) offset sourceId (mimeType: string option) =
         let mime = match mimeType with Some m -> m | None -> null
-        offset + Composit.WlProtocol.encodeWlDataSourceTarget (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mime
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceTarget (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId mime
 
     // wl_data_source events (wayland.xml): target=0, send=1, cancelled=2,
     // dnd_drop_performed=3, dnd_finished=4, action=5. These were previously
@@ -1704,22 +1704,22 @@ module Events =
     // abort the data source and write nothing.
 
     let dataSourceCancelled (buf: byte[]) offset sourceId =
-        offset + Composit.WlProtocol.encodeWlDataSourceCancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceCancelled (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
     let dataSourceDndDropPerformed (buf: byte[]) offset sourceId =
-        offset + Composit.WlProtocol.encodeWlDataSourceDndDropPerformed (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceDndDropPerformed (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
     let dataSourceDndFinished (buf: byte[]) offset sourceId =
-        offset + Composit.WlProtocol.encodeWlDataSourceDndFinished (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceDndFinished (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId
 
     let dataSourceAction (buf: byte[]) offset sourceId action =
-        offset + Composit.WlProtocol.encodeWlDataSourceAction (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId action
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataSourceAction (System.Span<byte>(buf, offset, buf.Length - offset)) sourceId action
 
     let dataOfferSourceActions (buf: byte[]) offset offerId actions =
-        offset + Composit.WlProtocol.encodeWlDataOfferSourceActions (System.Span<byte>(buf, offset, buf.Length - offset)) offerId actions
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataOfferSourceActions (System.Span<byte>(buf, offset, buf.Length - offset)) offerId actions
 
     let dataOfferAction (buf: byte[]) offset offerId action =
-        offset + Composit.WlProtocol.encodeWlDataOfferAction (System.Span<byte>(buf, offset, buf.Length - offset)) offerId action
+        offset + Rbt.Wayland.WlProtocol.encodeWlDataOfferAction (System.Span<byte>(buf, offset, buf.Length - offset)) offerId action
 
     // ========================================================================
     // Fractional Scale Events
@@ -1863,30 +1863,30 @@ module Events =
         let n = Text.Encoding.UTF8.GetBytes(s + "\x00").Length
         (n + 3) &&& ~~~3
 
-    // foreign-toplevel event encoders delegate to generated Composit.WlProtocol.
+    // foreign-toplevel event encoders delegate to generated Rbt.Wayland.WlProtocol.
     let foreignToplevelManagerToplevel (buf: byte[]) offset managerId handleId =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelManagerV1Toplevel (System.Span<byte>(buf, offset, buf.Length - offset)) managerId handleId
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelManagerV1Toplevel (System.Span<byte>(buf, offset, buf.Length - offset)) managerId handleId
 
     let foreignToplevelManagerFinished (buf: byte[]) offset managerId =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelManagerV1Finished (System.Span<byte>(buf, offset, buf.Length - offset)) managerId
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelManagerV1Finished (System.Span<byte>(buf, offset, buf.Length - offset)) managerId
 
     let foreignToplevelHandleTitle (buf: byte[]) offset handleId (title: string) =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Title (System.Span<byte>(buf, offset, buf.Length - offset)) handleId title
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelHandleV1Title (System.Span<byte>(buf, offset, buf.Length - offset)) handleId title
 
     let foreignToplevelHandleAppId (buf: byte[]) offset handleId (appId: string) =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1AppId (System.Span<byte>(buf, offset, buf.Length - offset)) handleId appId
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelHandleV1AppId (System.Span<byte>(buf, offset, buf.Length - offset)) handleId appId
 
     /// state is a wl_array of uint32 enum values; pack to bytes for the generated array writer.
     let foreignToplevelHandleState (buf: byte[]) offset handleId (states: uint32[]) =
         let bytes = Array.zeroCreate<byte> (states.Length * 4)
         System.Buffer.BlockCopy(states, 0, bytes, 0, bytes.Length)
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1State (System.Span<byte>(buf, offset, buf.Length - offset)) handleId bytes
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelHandleV1State (System.Span<byte>(buf, offset, buf.Length - offset)) handleId bytes
 
     let foreignToplevelHandleDone (buf: byte[]) offset handleId =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Done (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelHandleV1Done (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
 
     let foreignToplevelHandleClosed (buf: byte[]) offset handleId =
-        offset + Composit.WlProtocol.encodeZwlrForeignToplevelHandleV1Closed (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
+        offset + Rbt.Wayland.WlProtocol.encodeZwlrForeignToplevelHandleV1Closed (System.Span<byte>(buf, offset, buf.Length - offset)) handleId
 
 // ============================================================================
 // Native SHM Helpers
@@ -4383,8 +4383,8 @@ module Handlers =
             | Some im ->
                 match state.Clients |> List.tryFind (fun c -> c.Fd = im.OwnerClientFd) with
                 | Some imc ->
-                    imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodV2Activate (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
-                    imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodV2Done (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
+                    imc.SendOffset <- imc.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodV2Activate (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
+                    imc.SendOffset <- imc.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodV2Done (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.Id
                 | None -> ()
             | None -> ()
         | _ -> ()

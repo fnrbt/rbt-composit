@@ -2,8 +2,8 @@ module AppletSnapshot
 
 open System
 open System.IO
-open Renderer
-open Composit.Ui.Widget
+open Rbt.Renderer
+open Wisp.Layout
 open Composit.Applets
 module Theme = Composit.Shell.Theme
 
@@ -21,8 +21,9 @@ module Png =
     let private be (v: uint32) = [| byte (v>>>24); byte (v>>>16); byte (v>>>8); byte v |]
     let private chunk (s: Stream) (ty: byte[]) (d: byte[]) =
         s.Write(be (uint32 d.Length)); s.Write ty; s.Write d; s.Write(be (crc (Array.append ty d)))
-    let save (path: string) (w: int) (h: int) (px: Memory<uint32>) =
-        let sp = px.Span
+    let save (path: string) (fb: Framebuffer) =
+        let w, h = fb.W, fb.H
+        let sp = fb.Px.Span
         use fs = File.Create path
         fs.Write [| 0x89uy;0x50uy;0x4Euy;0x47uy;0x0Duy;0x0Auy;0x1Auy;0x0Auy |]
         chunk fs "IHDR"B (Array.concat [ be (uint32 w); be (uint32 h); [|8uy;6uy;0uy;0uy;0uy|] ])
@@ -30,9 +31,9 @@ module Png =
         for y in 0..h-1 do
             raw.WriteByte 0uy
             for x in 0..w-1 do
-                let p = sp.[y*w+x]
-                raw.WriteByte(byte ((p>>>16)&&&0xFFu)); raw.WriteByte(byte ((p>>>8)&&&0xFFu))
-                raw.WriteByte(byte (p&&&0xFFu)); raw.WriteByte(byte ((p>>>24)&&&0xFFu))
+                let c = Color.fromPremul (Pixel.toColor sp.[y*w+x])
+                raw.WriteByte c.R; raw.WriteByte c.G
+                raw.WriteByte c.B; raw.WriteByte c.A
         let rb = raw.ToArray()
         let mutable a1 = 1u
         let mutable a2 = 0u
@@ -46,21 +47,21 @@ module Png =
         chunk fs "IEND"B [||]
 
 /// A demo applet showing the themed primitives.
-let demo () : Widget =
+let demo () : Element =
     Toolkit.panel (
         Toolkit.vstack 8.0 [
             Toolkit.heading "Composit Settings"
             Toolkit.caption "themed applet toolkit"
-            Toolkit.separator
+            Toolkit.separator ()
             Toolkit.sectionLabel "Network"
             Toolkit.infoRow "Wi-Fi" "MagicDoor — connected"
             Toolkit.infoRow "Ethernet" "unplugged"
-            Toolkit.separator
+            Toolkit.separator ()
             Toolkit.sectionLabel "Preferences"
             Toolkit.toggleRow "Dark mode" true
             Toolkit.toggleRow "Notifications" true
             Toolkit.toggleRow "Auto-suspend" false
-            Toolkit.separator
+            Toolkit.separator ()
             Toolkit.hstack 8.0 [
                 Toolkit.button "Cancel" ignore
                 Toolkit.button "Apply" ignore
@@ -74,13 +75,7 @@ let main argv =
     match Theme.themeByName themeName with
     | Some t -> Theme.setTheme t
     | None -> printfn "unknown theme '%s', using default" themeName
-
-    let fontPath =
-        [ "../../renderer/NotoSans-Regular.ttf"
-          "/home/shelly/Dev/renderer/NotoSans-Regular.ttf" ]
-        |> List.tryFind File.Exists
-        |> Option.defaultValue "/home/shelly/Dev/renderer/NotoSans-Regular.ttf"
-    Composit.Ui.Layout.initFont fontPath
+    Toolkit.initFont (Composit.Program.regularFontPath ())
 
     let menuMode = argv |> Array.contains "menu"
     let notifMode = argv |> Array.contains "notif"
@@ -88,44 +83,53 @@ let main argv =
     let settingsMode = argv |> Array.contains "settings"
     let authMode = argv |> Array.contains "auth"
     let w, h =
-        if menuMode then 280, 470
-        elif notifMode then 360, 420
+        if menuMode then 280, 468
+        elif notifMode then 388, 428
         elif quickMode then 330, 420
         elif settingsMode then 440, 320
         elif authMode then 480, 280
         else 360, 380
-    Composit.Ui.Layout.initOverlayBounds { X = 0.0; Y = 0.0; Width = float w; Height = float h }
-    let backend = Raster.create ()
     let bg = (Toolkit.theme ()).DesktopColor
-    let content =
-        if menuMode then
-            Toolkit.frame true (Toolkit.theme ()).PanelBg
-                (pad 6.0 (sizedW 252.0 (Composit.Shell.Apps.DesktopPanel.appMenuContent ())))
-        elif notifMode then
-            Toasts.push "Slack" "New message from Anna" "Are we still on for 3pm?"
-            Toasts.push "Calendar" "Standup in 5 minutes" ""
-            Toasts.push "Updates" "12 packages can be upgraded" "Open the software updater to apply."
-            Toolkit.frame true (Toolkit.theme ()).PanelBg
-                (pad 6.0 (sizedW 340.0 (Toasts.centerView ())))
-        elif quickMode then
-            (try Composit.Applets.Volume.refresh () with _ -> ())
-            Composit.Shell.Apps.DesktopPanel.quickContent ()
-        elif settingsMode then
-            // optional trailing tab index, e.g. "settings 1" for the Sound pane
-            (argv |> Array.tryItem (Array.findIndex ((=) "settings") argv + 1)
-             |> Option.bind (fun s -> match System.Int32.TryParse s with true, n -> Some n | _ -> None)
-             |> Option.iter Composit.Shell.Apps.SystemSettings.setTab)
-            (try Composit.Applets.Volume.refresh () with _ -> ())
-            Toolkit.frame true (Toolkit.theme ()).PanelBg (pad 8.0 (Composit.Shell.Apps.SystemSettings.view ()))
-        elif authMode then
-            Composit.Applets.AuthPrompt.show "An application is attempting to perform an action that requires privileges." ignore
-            for kc in [ 35u; 23u; 31u ] do Composit.Applets.AuthPrompt.feedKey kc   // type 3 chars → dots
-            Composit.Applets.AuthPrompt.view ()
-        else demo ()
-    let widget = Toolkit.frame false (Toolkit.theme ()).DesktopColor (pad 14.0 content)
-    let fb = Composit.Ui.Render.renderWithBg bg backend w h widget
-    let suffix = if menuMode then "-menu" elif notifMode then "-notif" elif quickMode then "-quick" elif settingsMode then "-settings" else ""
+    let root, dispose =
+        Wisp.Reactive.createRoot (fun dispose ->
+            let content =
+                if menuMode then
+                    let popup = Composit.Shell.Apps.createLauncherPopup ()
+                    Composit.Shell.Apps.DesktopPanel.toggleLauncher ()
+                    sizedBox (float popup.Width) (float popup.Height) popup.Root
+                elif notifMode then
+                    Toasts.push "Slack" "New message from Anna" "Are we still on for 3pm?"
+                    Toasts.push "Calendar" "Standup in 5 minutes" ""
+                    Toasts.push "Updates" "12 packages can be upgraded"
+                        "Open the software updater to apply these updates. You can keep working while the packages download."
+                    let popup = Composit.Shell.Apps.createNotifPopup w
+                    Composit.Shell.Apps.DesktopPanel.toggleNotif ()
+                    sizedBox (float popup.Width) (float popup.Height) popup.Root
+                elif quickMode then
+                    (try Composit.Applets.Volume.refresh () with _ -> ())
+                    Composit.Shell.Apps.DesktopPanel.quickContent ()
+                elif settingsMode then
+                    (argv |> Array.tryItem (Array.findIndex ((=) "settings") argv + 1)
+                     |> Option.bind (fun s -> match System.Int32.TryParse s with true, n -> Some n | _ -> None)
+                     |> Option.iter Composit.Shell.Apps.SystemSettings.setTab)
+                    (try Composit.Applets.Volume.refresh () with _ -> ())
+                    Toolkit.frame true (Toolkit.theme ()).PanelBg (padding 8.0 (Composit.Shell.Apps.SystemSettings.view ()))
+                elif authMode then
+                    Composit.Applets.AuthPrompt.show "An application is attempting to perform an action that requires privileges." ignore
+                    for kc in [ 35u; 23u; 31u ] do Composit.Applets.AuthPrompt.feedKey kc
+                    Composit.Applets.AuthPrompt.view ()
+                else demo ()
+            Toolkit.frame false (Toolkit.theme ()).DesktopColor (padding 14.0 content), dispose)
+    let fb = Composit.Shell.Render.renderRoot root w h bg
+    dispose ()
+    let suffix =
+        if menuMode then "-menu"
+        elif notifMode then "-notif"
+        elif quickMode then "-quick"
+        elif settingsMode then "-settings"
+        elif authMode then "-auth"
+        else ""
     let outPath = sprintf "/tmp/toolkit-%s%s.png" themeName suffix
-    Png.save outPath fb.W fb.H fb.Px
+    Png.save outPath fb
     printfn "wrote %s (%dx%d)" outPath fb.W fb.H
     0

@@ -6,11 +6,11 @@ open System
 open System.Runtime.InteropServices
 open System.Runtime.CompilerServices
 open FSharp.NativeInterop
-open Composit.WlCore
-open Composit.EventLoop
+open Rbt.EventLoop.WlCore
+open Rbt.EventLoop.EventLoop
 open Composit.Output
 open Composit.Backend
-open Composit.Display
+open Rbt.Wayland.Display
 open Composit.DrmBackend
 open Composit.Compositor
 open Composit.Desktop
@@ -18,14 +18,9 @@ open Composit.WindowDecorations
 open Composit.Libinput
 open Composit.Shell.Render
 open Composit.Shell.Apps
-open Composit.Ui.Widget
-open Composit.Ui.Layout
-open Renderer
+open Rbt.Renderer
 
 #nowarn "9"
-
-/// Helper to create Renderer.Rect (since Widget.Rect shadows it)
-let inline rendererRect x y w h : Renderer.Types.Rect = { Pos = vec2 x y; Size = vec2 w h }
 
 // ============================================================================
 // Native I/O Helpers
@@ -87,7 +82,7 @@ type Server = {
     WlDisplay: WlDisplay
     mutable DrmBackend: DrmBackendState option
     CompositorState: CompositorState
-    mutable Clients: (Client * int * EventLoop.EventSource option) list  // Client, fd, event source
+    mutable Clients: (Client * int * Rbt.EventLoop.EventLoop.EventSource option) list  // Client, fd, event source
     mutable Running: bool
     mutable FrameCount: uint64
     LockPresentation: Composit.PresentationBarrier.PresentationBarrier<WlSessionLock>
@@ -294,27 +289,25 @@ let saveFramebufferAsPng (path: string) (fb: byte[]) (width: int) (height: int) 
     printfn "[screenshot] Saved PNG %s (%dx%d)" path width height
 
 /// Save a renderer framebuffer as PPM for direct paint fixtures.
-let saveRendererFramebufferAsPpm (path: string) (fb: Renderer.Types.Framebuffer) =
-    match Renderer.Types.Framebuffer.tryGetArray fb with
-    | None -> failwith "Renderer framebuffer is not array-backed"
-    | Some pixels ->
-        use file = System.IO.File.Create(path)
-        use writer = new System.IO.StreamWriter(file)
-        writer.WriteLine("P6")
-        writer.WriteLine($"{fb.W} {fb.H}")
-        writer.WriteLine("255")
-        writer.Flush()
+let saveRendererFramebufferAsPpm (path: string) (fb: Framebuffer) =
+    use file = System.IO.File.Create(path)
+    use writer = new System.IO.StreamWriter(file)
+    writer.WriteLine("P6")
+    writer.WriteLine($"{fb.W} {fb.H}")
+    writer.WriteLine("255")
+    writer.Flush()
 
-        let rgb = Array.zeroCreate<byte> (fb.W * fb.H * 3)
-        for y in 0 .. fb.H - 1 do
-            for x in 0 .. fb.W - 1 do
-                let p = pixels.[y * fb.W + x]
-                let dst = (y * fb.W + x) * 3
-                rgb.[dst] <- Renderer.Types.Pixel.r p
-                rgb.[dst + 1] <- Renderer.Types.Pixel.g p
-                rgb.[dst + 2] <- Renderer.Types.Pixel.b p
+    let pixels = fb.Px.Span
+    let rgb = Array.zeroCreate<byte> (fb.W * 3)
+    for y in 0 .. fb.H - 1 do
+        for x in 0 .. fb.W - 1 do
+            let p = pixels.[y * fb.W + x]
+            let dst = x * 3
+            rgb.[dst] <- Pixel.r p
+            rgb.[dst + 1] <- Pixel.g p
+            rgb.[dst + 2] <- Pixel.b p
         file.Write(rgb, 0, rgb.Length)
-        printfn "[fixture] Saved %s (%dx%d)" path fb.W fb.H
+    printfn "[fixture] Saved %s (%dx%d)" path fb.W fb.H
 
 /// Save a small thumbnail and output as base64 for serial extraction
 let saveFramebufferThumbnail (fb: byte[]) (width: int) (height: int) (scale: int) =
@@ -536,22 +529,12 @@ let mutable private compositorFont : Text.FontData option = None
 let mutable private compositorBoldFont : Text.FontData option = None
 let mutable private menuFont : Text.FontData option = None
 
-/// Regular UI font path: a normal scalable TrueType (NotoSans), used by the
-/// compositor's own text (getCompositorFont) and the widgets library
-/// (Composit.Ui.Layout.initFont). The wm2 Lucida bitmaps are NOT used here —
-/// only the title (Lucida Bold 14px) and menu (Lucida Medium 14px) use them, at
-/// native size, because bitmap fonts only look right unscaled.
+/// Scalable compositor font. wm2 title and menu text use Lucida bitmaps at
+/// their native size instead.
 let regularFontPath () =
-    [ System.Environment.GetEnvironmentVariable "COMPOSIT_FONT"
-      // Normal scalable TrueType for the widgets/UI. The wm2 Lucida bitmaps are
-      // fixed-size, so they're used only for the title + menu (which render at
-      // their native 14px); everything else scales cleanly with a TTF.
-      System.IO.Path.Combine(System.Environment.CurrentDirectory, "NotoSans-Regular.ttf")
-      System.IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf")
-      System.IO.Path.GetFullPath(System.IO.Path.Combine(System.Environment.CurrentDirectory, "..", "renderer", "NotoSans-Regular.ttf")) ]
-    |> List.filter (fun p -> not (System.String.IsNullOrWhiteSpace p))
-    |> List.tryFind System.IO.File.Exists
-    |> Option.defaultValue "./NotoSans-Regular.ttf"
+    let overridePath = Environment.GetEnvironmentVariable "COMPOSIT_FONT"
+    if not (String.IsNullOrWhiteSpace overridePath) && IO.File.Exists overridePath then overridePath
+    else IO.Path.Combine(AppContext.BaseDirectory, "assets", "noto-sans", "NotoSans-Regular.ttf")
 
 let getCompositorFont () =
     match compositorFont with
@@ -663,11 +646,11 @@ let private fillRectWithPaint (ctx: DrawContext) x y w h paint =
     ]
     ctx.Emit(FillPath(p, paint, FillRule.NonZero))
 
-let private fillRendererRectWithPaint (ctx: DrawContext) (r: Renderer.Types.Rect) paint =
+let private fillRendererRectWithPaint (ctx: DrawContext) (r: Rect) paint =
     fillRectWithPaint ctx (float r.Pos.X) (float r.Pos.Y) (float r.Size.X) (float r.Size.Y) paint
 
 let private drawBevelBox (ctx: DrawContext) x y w h fillColor hi midHi midSh sh =
-    ctx.Emit(FillRect(rendererRect (float x) (float y) (float w) (float h), fillColor))
+    ctx.Emit(FillRect(rect (float x) (float y) (float w) (float h), fillColor))
     ctx.Emit(Line(vec2 (float x) (float y), vec2 (float (x + w - 1)) (float y), hi, 1.0<px>))
     ctx.Emit(Line(vec2 (float x) (float (y + 1)), vec2 (float x) (float (y + h - 1)), hi, 1.0<px>))
     ctx.Emit(Line(vec2 (float (x + 1)) (float (y + 1)), vec2 (float (x + w - 2)) (float (y + 1)), midHi, 1.0<px>))
@@ -832,7 +815,7 @@ let private drawMotifPixelRows (ctx: DrawContext) x y (rows: string[]) =
         let mutable runStart = 0
         for col in 1 .. row.Length / 6 do
             if col = row.Length / 6 || not (sameAt row runStart col) then
-                ctx.Emit(FillRect(rendererRect (float (x + runStart)) (float (y + rowIndex)) (float (col - runStart)) 1.0, colorAt row runStart))
+                ctx.Emit(FillRect(rect (float (x + runStart)) (float (y + rowIndex)) (float (col - runStart)) 1.0, colorAt row runStart))
                 runStart <- col
 
 /// Draw BeOS-style beveled border frame
@@ -844,7 +827,7 @@ let drawBeosBorder (ctx: DrawContext) (geom: DecorationGeometry) (isActive: bool
     let baseColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
 
     // Fill background behind border
-    let outerRect = rendererRect (float ox) (float (oy + tbh)) (float ow) (float (oh - tbh))
+    let outerRect = rect (float ox) (float (oy + tbh)) (float ow) (float (oh - tbh))
     ctx.Emit(FillRect(outerRect, baseColor))
 
     // 5 bevel layers for raised frame:
@@ -883,7 +866,7 @@ let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (i
     let gradBot = if isActive then t.ActiveTabGradientBottom else t.InactiveTabGradientBottom
     let tabMid = if isActive then t.ActiveTabColor else t.InactiveTabColor
     // Solid base
-    ctx.Emit(FillRect(rendererRect (float tabX) (float tabY) (float tabW) (float tabH), tabMid))
+    ctx.Emit(FillRect(rect (float tabX) (float tabY) (float tabW) (float tabH), tabMid))
     // Gradient overlay
     let tabPath = [
         PathSeg.MoveTo(vec2 (float tabX) (float tabY))
@@ -935,7 +918,7 @@ let drawBeosTab (ctx: DrawContext) (geom: DecorationGeometry) (title: string) (i
     // Zoom glyph: small inner rectangle (BeOS zoom shows overlapping rects)
     let zix, ziy = zbx + 3, zby + 3
     let ziw, zih = bs - 6, bs - 6
-    ctx.Emit(StrokeRect(rendererRect (float zix) (float ziy) (float ziw) (float zih), tabSh, 1.0<px>))
+    ctx.Emit(StrokeRect(rect (float zix) (float ziy) (float ziw) (float zih), tabSh, 1.0<px>))
 
     // Title text
     let titleColor = if isActive then t.ActiveTitleText else t.InactiveTitleText
@@ -954,20 +937,20 @@ let drawAmberDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: s
 
     // Drop shadow on active windows
     if isActive then
-        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        let shadowRect = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
         ctx.Emit(BoxShadow(shadowRect, 0.0, 3.0, 12, 0.0<px>, Color.rgba 0uy 0uy 0uy 90uy, false, Some (cr * 1.0<px>)))
 
     // Thin border frame
     let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
-    let outerFrame = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    let outerFrame = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
     ctx.Emit(FillRoundedRect(outerFrame, cr * 1.0<px>, borderColor))
 
     // Client area fill (inside border)
-    let clientRect = rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
+    let clientRect = rect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
     ctx.Emit(FillRect(clientRect, Color.rgb 230uy 230uy 225uy))
 
     // Tab with rounded top corners (6px TL/TR, 0 BL/BR)
-    let tabRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let tabRect = rect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
     let gradTop = if isActive then t.ActiveTabGradientTop else t.InactiveTabGradientTop
     let gradMid = if isActive then t.ActiveTabColor else t.InactiveTabColor
     let gradBot = if isActive then t.ActiveTabGradientBottom else t.InactiveTabGradientBottom
@@ -1016,16 +999,16 @@ let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: s
 
     // Soft drop shadow
     if isActive then
-        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        let shadowRect = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
         ctx.Emit(BoxShadow(shadowRect, 0.0, 1.0, 6, 0.0<px>, Color.rgba 0uy 0uy 0uy 50uy, false, Some (cr * 1.0<px>)))
 
     // Outer frame with subtle rounded corners
-    let outerRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    let outerRect = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
     let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
     ctx.Emit(FillRoundedRect(outerRect, cr * 1.0<px>, borderColor))
 
     // Title bar with 2-stop gradient
-    let titleRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let titleRect = rect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
     let gradTop = if isActive then t.ActiveTabGradientTop else t.InactiveTabGradientTop
     let gradBot = if isActive then t.ActiveTabGradientBottom else t.InactiveTabGradientBottom
     let titleBarColor = if isActive then t.ActiveTabColor else t.InactiveTabColor
@@ -1046,12 +1029,12 @@ let drawSlateDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: s
 
     // Active: thin 2px accent stripe at top (steel blue)
     if isActive then
-        let stripeRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) 2.0
+        let stripeRect = rect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) 2.0
         ctx.Emit(FillRect(stripeRect, Color.rgb 70uy 130uy 180uy))
 
     // Pill-shaped buttons (small rounded rects)
     let btnRect (br: WindowDecorations.ButtonRect) =
-        rendererRect (float br.Left) (float br.Top) (float br.Width) (float br.Height)
+        rect (float br.Left) (float br.Top) (float br.Width) (float br.Height)
     ctx.Emit(FillRoundedRect(btnRect geom.CloseButtonRect, float t.ButtonRadius * 1.0<px>, t.ErrorColor))
     ctx.Emit(FillRoundedRect(btnRect geom.MaximizeButtonRect, float t.ButtonRadius * 1.0<px>, t.SuccessColor))
     ctx.Emit(FillRoundedRect(btnRect geom.MinimizeButtonRect, float t.ButtonRadius * 1.0<px>, t.WarningColor))
@@ -1073,20 +1056,20 @@ let drawNeonDecorations (ctx: DrawContext) (geom: DecorationGeometry) (title: st
 
     // Warm glowing shadow on active windows
     if isActive then
-        let shadowRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        let shadowRect = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
         ctx.Emit(BoxShadow(shadowRect, 0.0, 0.0, 16, 0.0<px>, Color.rgba 255uy 180uy 0uy 100uy, false, Some (cr * 1.0<px>)))
 
     // Dark border frame
     let borderColor = if isActive then t.ActiveBorderColor else t.InactiveBorderColor
-    let outerFrame = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+    let outerFrame = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
     ctx.Emit(FillRoundedRect(outerFrame, cr * 1.0<px>, borderColor))
 
     // Client fill
-    let clientRect = rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
+    let clientRect = rect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight)
     ctx.Emit(FillRect(clientRect, Color.rgb 42uy 42uy 47uy))
 
     // Tab with rounded top corners (8px)
-    let tabRect = rendererRect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
+    let tabRect = rect (float geom.TitleBarX) (float geom.TitleBarY) (float geom.TitleBarWidth) (float tbh)
     let tabColor = if isActive then t.ActiveTabColor else t.InactiveTabColor
     ctx.Emit(FillRoundedRect4(tabRect, cr * 1.0<px>, cr * 1.0<px>, 0.0<px>, 0.0<px>, tabColor))
 
@@ -1274,7 +1257,7 @@ let private emitElement (ctx: DrawContext) (l: int) (t: int) (w: int) (h: int)
                         (active: bool) (p: MetalParams) (strengthMul: float32)
                         (variant: Composit.Shell.Theme.MotifMetalVariant) =
     if w <= 0 || h <= 0 then () else
-    let rect = rendererRect (float l) (float t) (float w) (float h)
+    let rect = rect (float l) (float t) (float w) (float h)
     let fl, ft, fr, fb = float32 l, float32 t, float32 (l + w), float32 (t + h)
     // Decide which axis the procedural pattern runs along based on aspect
     // ratio. Element is "wide" if width >> height (e.g. title bars); "tall"
@@ -1416,13 +1399,13 @@ let drawMotifDecorations (ctx: DrawContext) (geom: DecorationGeometry) (titleTex
 
     let fill x y w h color =
         if w > 0 && h > 0 then
-            ctx.Emit(FillRect(rendererRect (float x) (float y) (float w) (float h), color))
+            ctx.Emit(FillRect(rect (float x) (float y) (float w) (float h), color))
     let hline x1 x2 y color =
         if x2 >= x1 then fill x1 y (x2 - x1 + 1) 1 color
     let vline x y1 y2 color =
         if y2 >= y1 then fill x y1 1 (y2 - y1 + 1) color
 
-    let outerRect = rendererRect (float ox) (float oy) (float ow) (float oh)
+    let outerRect = rect (float ox) (float oy) (float ow) (float oh)
     if isActive then
         // Modern: layered elevation — ambient halo + tight drop + accent glow.
         ctx.Emit(BoxShadow(outerRect, 0.0, 20.0, 56, 0.0<px>, Color.rgba 0uy 0uy 0uy 90uy, false, Some 0.0<px>))
@@ -2228,7 +2211,7 @@ let private wm2TitleCommandsAt tabW tabHeight fittedTitle =
                                 let start = col
                                 while col < glyph.BitWidth && (mask &&& (1 <<< (glyph.BitWidth - col - 1))) <> 0 do
                                     col <- col + 1
-                                yield FillRect(rendererRect (float (x + start)) (float (y + rowIndex)) (float (col - start)) 1.0, Color.black)
+                                yield FillRect(rect (float (x + start)) (float (y + rowIndex)) (float (col - start)) 1.0, Color.black)
                     baselineY <- baselineY - 6 ]
 
 let private wm2ResizeRegion frameW =
@@ -2387,11 +2370,11 @@ let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (titl
         let cr = t.WindowCornerRadius
 
         // Outer frame
-        let outerRect = rendererRect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
+        let outerRect = rect (float geom.OuterX) (float geom.OuterY) (float geom.OuterWidth) (float geom.OuterHeight)
         ctx.Emit(FillRoundedRect(outerRect, cr * 1.0<px>, borderColor))
 
         // Title bar
-        let titleRect = rendererRect
+        let titleRect = rect
                             (float geom.TitleBarX)
                             (float geom.TitleBarY)
                             (float geom.TitleBarWidth)
@@ -2409,7 +2392,7 @@ let drawDecorationsToContext (ctx: DrawContext) (geom: DecorationGeometry) (titl
 
         // Buttons
         let btnRect (br: WindowDecorations.ButtonRect) =
-            rendererRect (float br.Left) (float br.Top) (float br.Width) (float br.Height)
+            rect (float br.Left) (float br.Top) (float br.Width) (float br.Height)
         ctx.Emit(FillRoundedRect(btnRect geom.CloseButtonRect, float t.ButtonRadius * 1.0<px>, t.ErrorColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MaximizeButtonRect, float t.ButtonRadius * 1.0<px>, t.SuccessColor))
         ctx.Emit(FillRoundedRect(btnRect geom.MinimizeButtonRect, float t.ButtonRadius * 1.0<px>, t.WarningColor))
@@ -2483,10 +2466,10 @@ let private renderDecorationFixture (argv: string[]) =
     ctx.Clear(clearColor)
     drawDecorationsToContext ctx geom title isActive (Some theme)
     if fillClient then
-        ctx.Emit(FillRect(rendererRect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight), clientColor))
+        ctx.Emit(FillRect(rect (float geom.ClientX) (float geom.ClientY) (float geom.ClientWidth) (float geom.ClientHeight), clientColor))
         drawWm2ResizeHandle ctx geom isActive theme
 
-    let backend = Renderer.Raster.create()
+    let backend = Raster.create()
     let fb = ctx.Render(backend, width, height)
     let dir = System.IO.Path.GetDirectoryName(outputPath)
     if not (String.IsNullOrEmpty dir) then
@@ -2577,8 +2560,8 @@ let private drawWm2MenuOverlayNode (ctx: DrawContext) (menu: Wm2MenuState) point
         let fontSize = 14.0
         let ascent = Text.winAscent font fontSize
 
-        ctx.Emit(FillRect(rendererRect (float x) (float y) (float menu.Width) (float height), Color.black))
-        ctx.Emit(FillRect(rendererRect (float (x + 1)) (float (y + 1)) (float (menu.Width - 2)) (float (height - 2)), gray80))
+        ctx.Emit(FillRect(rect (float x) (float y) (float menu.Width) (float height), Color.black))
+        ctx.Emit(FillRect(rect (float (x + 1)) (float (y + 1)) (float (menu.Width - 2)) (float (height - 2)), gray80))
         ctx.Emit(Line(vec2 (float (x + 2)) (float (y + 7)), vec2 (float (x + menu.Width - 3)) (float (y + 7)), Color.black, 1.0<px>))
         ctx.Emit(Line(vec2 (float (x + 2)) (float (y + height - 3)), vec2 (float (x + menu.Width - 3)) (float (y + height - 3)), Color.black, 1.0<px>))
         ctx.Emit(Line(vec2 (float (x + 2)) (float (y + 7)), vec2 (float (x + 2)) (float (y + height - 3)), Color.black, 1.0<px>))
@@ -2591,7 +2574,7 @@ let private drawWm2MenuOverlayNode (ctx: DrawContext) (menu: Wm2MenuState) point
             let textY = float rowY + ascent + 1.0
             let paint =
                 if selected = Some i then
-                    ctx.Emit(FillRect(rendererRect (float (x + 4)) (float rowY) (float (menu.Width - 8)) (float menu.EntryHeight), Color.black))
+                    ctx.Emit(FillRect(rect (float (x + 4)) (float rowY) (float (menu.Width - 8)) (float menu.EntryHeight), Color.black))
                     Solid gray80
                 else
                     Solid Color.black
@@ -2602,7 +2585,7 @@ let private drawWm2ButtonGrabOverlay (ctx: DrawContext) (geom: DecorationGeometr
     | Wm2ButtonGrab(grabbed, _, _) when SceneWindow.id grabbed = SceneWindow.id sw ->
         let r = geom.MinimizeButtonRect
         if r.Width > 0.0f && r.Height > 0.0f then
-            ctx.Emit(FillRect(rendererRect (float r.Left) (float r.Top) (float r.Width) (float r.Height), Color.black))
+            ctx.Emit(FillRect(rect (float r.Left) (float r.Top) (float r.Width) (float r.Height), Color.black))
     | _ -> ()
 
 type private SceneRect = {
@@ -2966,20 +2949,63 @@ let private renderSceneGraphNode (ctx: DrawContext) (server: Server) node =
     | SceneCursorFallback(x, y) ->
         ctx.Emit(Blit(fallbackCursorFb.Value, vec2 x y, 1.0))
 
+let private overlayRoots = System.Collections.Generic.Dictionary<string, Wisp.Layout.Element * (unit -> unit)>()
+let private toastRoots = System.Collections.Generic.Dictionary<int, Wisp.Layout.Element * (unit -> unit)>()
+
+let private ownedRoot build =
+    Wisp.Reactive.createRoot (fun dispose -> build (), dispose)
+
+let private overlayRoot (server: Server) name (build: unit -> Wisp.Layout.Element) =
+    match overlayRoots.TryGetValue name with
+    | true, (root, _) -> root
+    | _ ->
+        let root, dispose = ownedRoot build
+        root.OnInvalidate <- Some (fun () ->
+            let unlocked = server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked
+            let visible =
+                match name with
+                | "lock" -> server.CompositorState.SessionLock.IsNone && Composit.Applets.LockScreen.Locked
+                | "help" -> unlocked && Composit.Applets.HelpOverlay.Visible
+                | "auth" -> unlocked && Composit.Applets.AuthPrompt.Visible
+                | _ -> false
+            if visible then requestFrame server)
+        overlayRoots.[name] <- root, dispose
+        root
+
+let private drawOverlay (ctx: DrawContext) root width height =
+    let fb = renderRoot root width height (Color.rgba 0uy 0uy 0uy 0uy)
+    ctx.Emit(Blit(fb, vec2 0.0 0.0, 1.0))
+
 /// Draw notification toasts stacked at the top-right, above the scene.
 let private drawToasts (ctx: DrawContext) (server: Server) =
-    if not (Composit.Applets.Toasts.isEmpty ()) then
-        let w = Composit.Applets.Toasts.width
-        let margin = 12
-        let x = server.ScreenWidth - w - margin
-        let mutable y = margin
-        for t in Composit.Applets.Toasts.activeToasts () do
-            let widget = Composit.Applets.Toasts.view t
-            let sz = Composit.Ui.Layout.measure widget (Composit.Ui.Layout.Constraints.loose (float w) infinity)
-            let h = int (ceil sz.Height)
-            let cmds = Composit.Ui.Render.buildCmds widget (float w) (float h)
-            ctx.Emit(Group(Matrix3x2.translate (float x) (float y), 1.0, cmds))
-            y <- y + h + 8
+    let active = Composit.Applets.Toasts.activeToasts ()
+    let ids = active |> Seq.map (fun t -> t.Id) |> Set.ofSeq
+    for id in toastRoots.Keys |> Seq.toArray do
+        if not (Set.contains id ids) then
+            let root, dispose = toastRoots.[id]
+            detachRoot root
+            dispose ()
+            toastRoots.Remove id |> ignore
+    let w = Composit.Applets.Toasts.width
+    let x = server.ScreenWidth - w - 12
+    let mutable y = 12
+    for t in active do
+        let root =
+            match toastRoots.TryGetValue t.Id with
+            | true, (root, _) -> root
+            | _ ->
+                let root, dispose = ownedRoot (fun () -> Composit.Applets.Toasts.view t)
+                root.OnInvalidate <- Some (fun () ->
+                    if server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked then
+                        requestFrame server)
+                toastRoots.[t.Id] <- root, dispose
+                root
+        root.Layout(Wisp.Layout.BoxConstraints.loose (float w) (float server.ScreenHeight))
+        Wisp.Layout.flushLayout ()
+        let h = max 1 (int (ceil root.Size.H))
+        let fb = renderRoot root w h (Color.rgba 0uy 0uy 0uy 0uy)
+        ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
+        y <- y + h + 8
 
 let private renderDesktopSceneGraph (ctx: DrawContext) (server: Server) (graph: DesktopSceneGraph) =
     ctx.Clear(graph.ClearColor)
@@ -3048,21 +3074,15 @@ let renderScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
             // Builtin lock curtain: themed dark fill + the centered lock widget,
             // hiding the desktop entirely (input is withheld in dispatchKey).
             ctx.Clear(Color.rgb 18uy 20uy 26uy)
-            let widget = Composit.Applets.LockScreen.view ()
-            let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
-            ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
+            drawOverlay ctx (overlayRoot server "lock" Composit.Applets.LockScreen.view) width height
         else
             renderDesktopScene ctx server width height
             // Keyboard cheat sheet, floated over the desktop (Super+/).
             if Composit.Applets.HelpOverlay.Visible then
-                let widget = Composit.Applets.HelpOverlay.view ()
-                let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
-                ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
+                drawOverlay ctx (overlayRoot server "help" Composit.Applets.HelpOverlay.view) width height
             // Polkit password prompt, floated over the desktop.
             if Composit.Applets.AuthPrompt.Visible then
-                let widget = Composit.Applets.AuthPrompt.view ()
-                let cmds = Composit.Ui.Render.buildCmds widget (float width) (float height)
-                ctx.Emit(Group(Matrix3x2.translate 0.0 0.0, 1.0, cmds))
+                drawOverlay ctx (overlayRoot server "auth" Composit.Applets.AuthPrompt.view) width height
 
 /// Raster backend (created once, reused per frame)
 let mutable private rasterBackend : Backend option = None
@@ -3140,7 +3160,7 @@ let setupGpuContext (server: Server) =
 /// working) and Present() pushes it to the GBM surface for direct scanout.
 let tryInitGpuBackendOnEgl (egl: Composit.Egl.EglState) (w: int) (h: int) =
     try
-        let rEgl : Renderer.Egl.EglContext =
+        let rEgl : Rbt.Renderer.Egl.EglContext =
             { Display = egl.Display; Surface = egl.Surface; Context = egl.Context }
         let gb = GlBackend.createPersistentOn rEgl w h
         gpuBackend <- Some gb
@@ -3558,6 +3578,7 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         | _ -> false
     if sameWindow then () else
     requestFrame server   // focus ring / titlebar activation changed
+    Wisp.Layout.Focus.blur ()
 
     // The newly-focused client uses its own (compositor) keymap by default.
     server.FocusKeymapIsVirtual <- false
@@ -3838,7 +3859,7 @@ let routeKeyToIme (server: Server) (time: uint32) (keycode: uint32) (pressed: bo
         match st.Clients |> List.tryFind (fun c -> c.Fd = im.OwnerClientFd) with
         | Some imc ->
             let serial = CompositorState.nextSerial st
-            imc.SendOffset <- imc.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Key (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.GrabId.Value serial time keycode (if pressed then 1u else 0u)
+            imc.SendOffset <- imc.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Key (System.Span<byte>(imc.SendBuffer, imc.SendOffset, imc.SendBuffer.Length - imc.SendOffset)) im.GrabId.Value serial time keycode (if pressed then 1u else 0u)
             flushClient imc
             true
         | None -> false
@@ -3958,6 +3979,94 @@ let releaseHeldKeys (server: Server) (time: uint32) =
             if client.SendOffset > 0 then flushClient client
         | None -> ()
     | None -> ()
+
+module private AppKeyboard =
+    [<DllImport("libxkbcommon.so.0")>]
+    extern nativeint xkb_context_new(int flags)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern nativeint xkb_keymap_new_from_string(nativeint context, string text, int format, int flags)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern nativeint xkb_state_new(nativeint keymap)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern int xkb_state_update_mask(nativeint state, uint32 depressed, uint32 latched, uint32 locked, uint32 group, uint32 latchedGroup, uint32 lockedGroup)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern uint32 xkb_state_key_get_one_sym(nativeint state, uint32 key)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern uint32 xkb_keysym_to_utf32(uint32 sym)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern void xkb_keymap_unref(nativeint keymap)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern void xkb_context_unref(nativeint context)
+    [<DllImport("libxkbcommon.so.0")>]
+    extern void xkb_state_unref(nativeint state)
+
+    let private state = lazy (
+        let context = xkb_context_new 0
+        let keymap = xkb_keymap_new_from_string(context, Composit.Seat.defaultKeymap, 1, 0)
+        let state = xkb_state_new keymap
+        xkb_keymap_unref keymap
+        xkb_context_unref context
+        state)
+
+    let dispose () = if state.IsValueCreated then xkb_state_unref state.Value
+
+    let dispatch (window: AppWindow) mods keycode pressed =
+        let shift, ctrl, alt = mods &&& 1u <> 0u, mods &&& 4u <> 0u, mods &&& 8u <> 0u
+        xkb_state_update_mask(state.Value, mods, 0u, 0u, 0u, 0u, 0u) |> ignore
+        let sym = xkb_state_key_get_one_sym(state.Value, keycode + 8u)
+        let rec preview (e: Wisp.Layout.Element) =
+            let mutable handled = false
+            let mutable blocked = false
+            let mutable i = e.Children.Count - 1
+            while i >= 0 && not handled && not blocked do
+                let h, b = preview e.Children.[i]
+                handled <- h
+                blocked <- b
+                i <- i - 1
+            if not handled && not blocked then
+                handled <- e.OnPreviewKeyDown |> Option.exists (fun f -> f (int keycode + 8) sym shift ctrl alt)
+                blocked <- e.BlocksPreviewBehind
+            handled, blocked
+        if pressed && fst (preview window.Root) then ()
+        elif pressed && sym = 0xff09u then
+            let targets = ResizeArray<int * (unit -> bool)>()
+            let rec collect (e: Wisp.Layout.Element) =
+                if e.BlocksPreviewBehind then targets.Clear()
+                e.TabFocus |> Option.iter targets.Add
+                for child in e.Children do collect child
+            collect window.Root
+            let n = targets.Count
+            let index = targets.FindIndex(fun (id, _) -> id = Wisp.Layout.Focus.currentId.Peek())
+            let mutable pos = if index = -1 && shift then 0 else index
+            let mutable remaining = n
+            let mutable moved = false
+            while remaining > 0 && not moved do
+                pos <- (pos + (if shift then n - 1 else 1)) % n
+                moved <- (snd targets.[pos]) ()
+                remaining <- remaining - 1
+        else
+            match Wisp.Layout.Focus.binding with
+            | Some (Wisp.Layout.RawBinding sink) ->
+                if pressed then sink.KeyDown(int keycode + 8, sym, shift, ctrl, alt) |> ignore
+                else sink.KeyUp(int keycode + 8, sym, shift, ctrl, alt)
+            | Some (Wisp.Layout.TextBinding (value, onKey)) when pressed && not ctrl ->
+                let scalar = xkb_keysym_to_utf32 sym
+                let key =
+                    match sym with
+                    | 0xff08u -> "Backspace" | 0xff0du -> "Enter" | 0xff1bu -> "Escape"
+                    | 0xffffu -> "Delete" | 0xff50u -> "Home" | 0xff57u -> "End"
+                    | 0xff52u -> "ArrowUp" | 0xff54u -> "ArrowDown"
+                    | 0xff51u -> "ArrowLeft" | 0xff53u -> "ArrowRight"
+                    | _ when scalar >= 32u && scalar <> 127u -> Char.ConvertFromUtf32(int scalar)
+                    | _ -> ""
+                if key <> "" && not (onKey key shift) then
+                    match key with
+                    | "Backspace" when value.Peek().Length > 0 -> value.Value <- value.Peek().Substring(0, value.Peek().Length - 1)
+                    | "Escape" -> Wisp.Layout.Focus.blur ()
+                    | _ when scalar >= 32u && scalar <> 127u -> value.Value <- value.Peek() + key
+                    | _ -> ()
+            | _ -> ()
+        window.NeedsRedraw <- true
 
 let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) =
     let st = server.CompositorState
@@ -4087,6 +4196,12 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
             raiseSceneWindow server target
         consumed <- true
     if not consumed then
+        match server.FocusedWindow with
+        | Some (BuiltinWindow window) ->
+            AppKeyboard.dispatch window server.ModifiersDepressed keycode pressed
+            consumed <- true
+        | _ -> ()
+    if not consumed then
         deliverKey server time keycode pressed (modsBefore <> server.ModifiersDepressed)
 
 /// Deliver queued virtual-keyboard key/modifier events to the focused surface (delivered
@@ -4142,16 +4257,29 @@ let private sceneWindowGeometry (sw: SceneWindow) =
         | _ -> None
     | None -> None
 
+let mutable private capturedAppPointer: (AppWindow * Wisp.Layout.Element * int * int) option = None
+
+let rec private elementPosition (e: Wisp.Layout.Element) =
+    match e.Parent with
+    | Some parent -> let x, y = elementPosition parent in x + e.X, y + e.Y
+    | None -> e.X, e.Y
+
+let private moveCapturedAppPointer kind px py =
+    match capturedAppPointer with
+    | Some (window, element, ox, oy) ->
+        let x, y = elementPosition element
+        element.OnPointer |> Option.iter (fun handler -> handler kind (float (px - ox) - x) (float (py - oy) - y))
+        window.NeedsRedraw <- true
+        if kind = Wisp.Layout.Up then capturedAppPointer <- None
+        true
+    | None -> false
+
 let private dispatchAppWindowClick (window: AppWindow) originX originY px py =
-    let localX = float (px - originX)
-    let localY = float (py - originY)
-    let widget = window.Builder()
-    let bounds : Composit.Ui.Widget.Rect = { X = 0.0; Y = 0.0; Width = float window.Width; Height = float window.Height }
-    let layoutNode = Composit.Ui.Layout.layout widget bounds
-    let onClick, _ = Composit.Ui.Layout.hitTest layoutNode localX localY
-    match onClick with
-    | Some handler ->
-        handler()
+    layoutRoot window.Root window.Width window.Height
+    match Wisp.Layout.hitTest window.Root (float (px - originX)) (float (py - originY)) with
+    | Some (element, x, y) ->
+        capturedAppPointer <- Some (window, element, originX, originY)
+        element.OnPointer |> Option.iter (fun handler -> handler Wisp.Layout.Down x y)
         window.NeedsRedraw <- true
         true
     | None -> false
@@ -4160,6 +4288,57 @@ let private dispatchDecoratedAppWindowClick (window: AppWindow) px py =
     match sceneWindowNode None (BuiltinWindow window) with
     | Some node -> dispatchAppWindowClick window node.ClientBounds.X node.ClientBounds.Y px py
     | None -> false
+let private appAtPointer (server: Server) =
+    let x, y = int server.PointerX, int server.PointerY
+    let contains (w: AppWindow) =
+        w.Visible && w.Width > 0 && w.Height > 0 &&
+        x >= w.X && x < w.X + w.Width && y >= w.Y && y < w.Y + w.Height
+    match [server.LauncherWindow; server.NotifWindow; server.QuickWindow; server.PanelWindow]
+          |> List.choose id |> List.tryFind contains with
+    | Some w -> Some (w, w.X, w.Y)
+    | None ->
+        match hitTestScene server server.PointerX server.PointerY with
+        | SceneBuiltinClientHit w ->
+            match sceneWindowNode None (BuiltinWindow w) with
+            | Some node -> Some (w, node.ClientBounds.X, node.ClientBounds.Y)
+            | None -> None
+        | _ -> None
+
+let mutable private appHover: (bool -> unit) option = None
+
+let private updateAppHover server =
+    let hover =
+        match appAtPointer server with
+        | Some (w, x, y) ->
+            layoutRoot w.Root w.Width w.Height
+            Wisp.Layout.hoverTest w.Root (server.PointerX - float x) (server.PointerY - float y)
+        | None -> None
+    if not (obj.ReferenceEquals(hover, appHover)) then
+        appHover |> Option.iter (fun f -> f false)
+        hover |> Option.iter (fun f -> f true)
+        appHover <- hover
+
+let private dispatchAppContextMenu server =
+    match appAtPointer server with
+    | Some (w, x, y) ->
+        layoutRoot w.Root w.Width w.Height
+        Wisp.Layout.dispatchContextMenu w.Root (server.PointerX - float x) (server.PointerY - float y)
+        w.NeedsRedraw <- true
+        true
+    | None -> false
+
+let private scrollAppAtPointer server dy =
+    match appAtPointer server with
+    | Some (w, x, y) ->
+        layoutRoot w.Root w.Width w.Height
+        match Wisp.Layout.scrollHitTest w.Root (server.PointerX - float x) (server.PointerY - float y) with
+        | Some element ->
+            element.OnScroll |> Option.iter (fun f -> f dy)
+            w.NeedsRedraw <- true
+            true
+        | None -> true
+    | None -> false
+
 
 /// Hit-test and dispatch a press against the always-on-top panel and its popups
 /// (launcher, notification center), which sit above the scene stack. Returns true
@@ -4182,12 +4361,7 @@ let private tryHandlePanelClick (server: Server) (px: int) (py: int) (pressed: b
         match server.QuickWindow with Some qw -> dispatchAppWindowClick qw qw.X qw.Y px py |> ignore | None -> ()
     if panelHit && pressed && not popupHit then
         match server.PanelWindow with
-        | Some panel ->
-            if dispatchAppWindowClick panel panel.X panel.Y px py then
-                // A panel button may have opened/closed a popup; force a redraw.
-                match server.LauncherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
-                match server.NotifWindow with Some nw -> nw.NeedsRedraw <- true | None -> ()
-                match server.QuickWindow with Some qw -> qw.NeedsRedraw <- true | None -> ()
+        | Some panel -> dispatchAppWindowClick panel panel.X panel.Y px py |> ignore
         | None -> ()
     if pressed && not panelHit && not popupHit then
         Composit.Shell.Apps.DesktopPanel.closeLauncher()
@@ -4718,6 +4892,8 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
         if not isLocked then
             server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
             server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
+        moveCapturedAppPointer Wisp.Layout.Move (int server.PointerX) (int server.PointerY) |> ignore
+        updateAppHover server
 
         // Handle active grab (move/resize)
         match server.Grab with
@@ -4806,6 +4982,9 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
             state.PointerGrab <- None
             if not (pointerHasLock state) then focusPointerTarget server |> ignore
 
+    | PointerButton evt when evt.Button = 0x111u && evt.State = ButtonState.Pressed && dispatchAppContextMenu server ->
+        ()
+
     | PointerButton evt ->
         let pressed = (evt.State = ButtonState.Pressed)
         printfn "[input] Button %d %s at (%.0f, %.0f)" evt.Button (if pressed then "pressed" else "released") server.PointerX server.PointerY
@@ -4842,6 +5021,8 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
 
         let px = int server.PointerX
         let py = int server.PointerY
+        if not pressed && evt.Button = 0x110u then
+            moveCapturedAppPointer Wisp.Layout.Up px py |> ignore
 
         match hitPopup server px py with
         | Some (popup, relX, relY) ->
@@ -4861,7 +5042,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
 
         // The panel and its popups (launcher / notification center) sit above the
         // scene stack and aren't in the scene hit-test; handle them first.
-        if tryHandlePanelClick server px py pressed then () else
+        if tryHandlePanelClick server px py (pressed && evt.Button = 0x110u) then () else
 
         // Hit test unified scene stack
         let sceneHit = hitTestScene server server.PointerX server.PointerY
@@ -4890,7 +5071,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
             | None -> ()
 
         | SceneBuiltinClientHit appWin ->
-            if pressed then
+            if pressed && evt.Button = 0x110u then
                 let sw = BuiltinWindow appWin
                 if not (isWm2Theme()) then
                     setFocus server (Some sw)
@@ -4964,6 +5145,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
                 wm2OpenRootMenu server px py
 
     | PointerScroll evt ->
+        if scrollAppAtPointer server (-(defaultArg evt.Vertical 0.0) * 10.0) then () else
         // Find surface under cursor for scroll events
         match server.CompositorState.PointerFocusedSurface with
         | Some surface ->
@@ -5185,6 +5367,8 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 // Set absolute pointer position
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
+                moveCapturedAppPointer Wisp.Layout.Move (int server.PointerX) (int server.PointerY) |> ignore
+                updateAppHover server
                 // Handle active grab (move/resize)
                 match server.Grab with
                 | MoveGrab(toplevel, startX, startY, origX, origY) ->
@@ -5236,6 +5420,9 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
             | Composit.Streaming.MouseButton(button, pressed) when uint32 (0x10F + button) = 0x111u && isWm2Theme() ->
                 wm2HandleRightButton server pressed |> ignore
 
+            | Composit.Streaming.MouseButton(button, true) when button = 2 && dispatchAppContextMenu server ->
+                ()
+
             | Composit.Streaming.MouseButton(button, pressed) ->
                 // Map web client button codes to evdev: 1→BTN_LEFT(0x110), 2→BTN_RIGHT(0x111), 3→BTN_MIDDLE(0x112)
                 let evdevButton = uint32 (0x10F + button)
@@ -5249,6 +5436,8 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
 
                 let px = int server.PointerX
                 let py = int server.PointerY
+                if not pressed && evdevButton = 0x110u then
+                    moveCapturedAppPointer Wisp.Layout.Up px py |> ignore
 
                 match hitPopup server px py with
                 | Some (popup, relX, relY) ->
@@ -5266,7 +5455,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
 
                 // The panel and its popups (launcher / notification center) sit
                 // above the scene stack; handle them before window hit-testing.
-                if not (tryHandlePanelClick server px py pressed) then
+                if not (tryHandlePanelClick server px py (pressed && evdevButton = 0x110u)) then
                     // Hit test unified scene stack
                     let sceneHit = hitTestScene server server.PointerX server.PointerY
 
@@ -5289,7 +5478,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                         | None -> ()
 
                     | SceneBuiltinClientHit appWin ->
-                        if pressed then
+                        if pressed && evdevButton = 0x110u then
                             let sw = BuiltinWindow appWin
                             if not (isWm2Theme()) then
                                 setFocus server (Some sw)
@@ -5340,6 +5529,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 dispatchKey server time scancode false
 
             | Composit.Streaming.Scroll(dx, dy) ->
+                if scrollAppAtPointer server (float (-dy) * 15.0) then () else
                 match server.CompositorState.PointerFocusedSurface with
                 | Some surface ->
                     match findClientForSurface server.CompositorState.Clients surface with
@@ -5538,7 +5728,7 @@ module private Caps =
                 printfn "[init] prctl(PR_CAP_AMBIENT_CLEAR_ALL) failed (errno %d)" (System.Runtime.InteropServices.Marshal.GetLastWin32Error())
         with ex -> printfn "[init] could not clear ambient capabilities: %s" ex.Message
 
-let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> unit) =
+let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop -> unit) =
     Caps.dropAmbient ()
     printfn "==================================="
     printfn "  Rbt.Composit - F# Wayland Compositor"
@@ -5791,11 +5981,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         Composit.Libinput.screenW <- screenW
         Composit.Libinput.screenH <- screenH
 
-        // Point the widgets library (panel, builtin windows) at the same DE font
-        // as the compositor's own text — otherwise it loads its own NotoSans
-        // fallback and only the decorations would be Lucida.
-        Composit.Ui.Layout.initFont (regularFontPath ())
-        printfn "[init] DE font: %s" (regularFontPath ())
+        Composit.Applets.Toolkit.initFont (regularFontPath ())
+
 
         // CPU-side framebuffer: the render target in headless raster mode, and the
         // readback destination for screencopy/screenshots/CPU encoders in GL modes.
@@ -5865,6 +6052,16 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             StreamServer = None
             WebRtcSender = None
         }
+        Wisp.Layout.Scheduler.requestFrame <- ignore
+        Composit.Applets.Toasts.onActiveChanged <- fun () ->
+            if server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked then
+                requestFrame server
+        Composit.Applets.AuthPrompt.onVisibilityChanged <- fun _ ->
+            if server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked then
+                requestFrame server
+        Composit.Shell.Apps.DesktopPanel.onPopupChanged <- fun () ->
+            if server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked then
+                requestFrame server
         compState.CanResizeOutput <- server.DrmBackend.IsNone
         compState.ApplyOutputSize <- (fun (w, h) beforeOutputEvents ->
             resizeOutput server w h beforeOutputEvents
@@ -5972,7 +6169,6 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             printfn "[init] logind handover armed: VT %d on %s, Ctrl+Alt+Fn switches VTs" session.VtNr session.SeatId
         | None -> ()
 
-        Composit.Shell.Theme.applyToWidgets (Composit.Shell.Theme.currentUiTheme())
         WindowDecorations.syncFromTheme()
         printfn "[init] Theme: %s" ((Composit.Shell.Theme.currentUiTheme()).Name)
 
@@ -6029,12 +6225,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
         // File-chooser dialog: a hidden builtin window shown on demand by the
         // portal FileChooser backend (added to the scene only while visible).
-        let fileChooserWin : AppWindow =
-            { Title = "File Chooser"; X = 0; Y = 0; Width = 480; Height = 420
-              Visible = false; Builder = (fun () -> Composit.Applets.FileChooser.view ())
-              NeedsRedraw = true; DecorationTheme = None }
+        let fileChooserWin = createWindow "File Chooser" 0 0 480 420 Composit.Applets.FileChooser.view
+        fileChooserWin.Visible <- false
         server.AppWindows.AddWindow(fileChooserWin)
-        Composit.Applets.FileChooser.setDirtyHook (fun () -> fileChooserWin.NeedsRedraw <- true)
+        Composit.Applets.FileChooser.setDirtyHook (fun () ->
+            fileChooserWin.Visible <- Composit.Applets.FileChooser.Visible
+            fileChooserWin.NeedsRedraw <- true
+            if not fileChooserWin.Visible then
+                match server.FocusedWindow with
+                | Some (BuiltinWindow w) when obj.ReferenceEquals(w, fileChooserWin) -> setFocus server None
+                | _ -> ()
+            requestFrame server)
         Composit.Desktop.Ports.requestFileChooser <- fun title save name cont ->
             Composit.Applets.FileChooser.openDialog title save name cont
             fileChooserWin.Visible <- true
@@ -6072,12 +6273,6 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | None ->
                 // Not in the live stack → a minimized window clicked in the taskbar.
                 restoreHiddenWindow server id
-
-        Composit.Shell.Apps.DesktopPanel.onCloseWindow <- fun id ->
-            printfn "[panel] Close window %d" id
-            match server.SceneStack |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
-            | Some (WaylandWindow toplevel) -> requestToplevelClose server toplevel |> ignore
-            | _ -> ()
 
         Composit.Shell.Apps.DesktopPanel.onExit <- fun () ->
             printfn "[session] exit requested from menu"
@@ -6536,8 +6731,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Add libinput to event loop
         match server.LibinputCtx with
         | Some ctx ->
-            server.Loop.AddFd(ctx.Fd, EventLoop.PollFlags.In, fun (fd, flags, _) ->
-                if flags.HasFlag(EventLoop.PollFlags.In) then
+            server.Loop.AddFd(ctx.Fd, Rbt.EventLoop.EventLoop.PollFlags.In, fun (fd, flags, _) ->
+                if flags.HasFlag(Rbt.EventLoop.EventLoop.PollFlags.In) then
                     ctx.ProcessEvents(handleInputEvent server)
             ) |> ignore
             printfn "[init] Libinput added to event loop"
@@ -6546,8 +6741,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Add DRM fd to event loop for page-flip completion events (GL scanout path)
         match server.DrmBackend with
         | Some drm when drm.Egl.IsSome ->
-            server.Loop.AddFd(drm.DrmFd, EventLoop.PollFlags.In, fun (_, flags, _) ->
-                if flags.HasFlag(EventLoop.PollFlags.In) then
+            server.Loop.AddFd(drm.DrmFd, Rbt.EventLoop.EventLoop.PollFlags.In, fun (_, flags, _) ->
+                if flags.HasFlag(Rbt.EventLoop.EventLoop.PollFlags.In) then
                     Composit.Drm.DrmEvents.handleEvents drm.DrmFd (fun _seq _tvSec _tvUsec userData ->
                         for output in drm.Outputs do
                             if output.Crtc.Id = uint32 userData && output.WaitingForFlip && output.FlipFallbackUntilMs = 0L then
@@ -6571,13 +6766,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Ticking sets NeedsRedraw only on applets whose content changed.
         loop.AddTimer(1000, fun () ->
             server.AppWindows.Tick() |> ignore
+            if server.CompositorState.SessionLock.IsNone && Composit.Applets.LockScreen.Locked then
+                Composit.Applets.LockScreen.tickClock ()
             true) |> ignore
 
         // 4Hz housekeeping: toast expiry, auto-lock, idle-notify, clipboard capture.
         let mutable lastLocked = Composit.Applets.LockScreen.Locked
         loop.AddTimer(250, fun () ->
             let nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            if Composit.Applets.Toasts.tick () then requestFrame server
+            if Composit.Applets.Toasts.tick ()
+               && server.CompositorState.SessionLock.IsNone && not Composit.Applets.LockScreen.Locked then
+                requestFrame server
             Composit.Applets.LockScreen.tickAutoLock nowMs server.CompositorState.LastInputTime
             // The curtain can also go up from logind/D-Bus, which never touches input.
             if Composit.Applets.LockScreen.Locked <> lastLocked then
@@ -6705,17 +6904,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                             match sw with
                             | WaylandWindow tl -> tl.AppId
                             | BuiltinWindow _ -> ""
-                        { Composit.Ui.Menu.WindowInfo.Id = swId
+                        { Composit.Shell.Apps.WindowInfo.Id = swId
                           Title = SceneWindow.title sw
                           AppId = appId
-                          Focused = focusedId = Some swId } : Composit.Ui.Menu.WindowInfo)
+                          Focused = focusedId = Some swId } : Composit.Shell.Apps.WindowInfo)
                   Composit.Shell.Apps.DesktopPanel.updateWindows windowInfos
-                  Composit.Applets.SystemState.WindowCount <- windowInfos.Length
+                  Composit.Applets.SystemState.WindowCount.Value <- windowInfos.Length
                 // Keep System Settings' Display pane current. These are plain
                 // mutables read at draw time, so they stay outside the fingerprint
                 // gate - a resolution change doesn't move any taskbar entry.
-                Composit.Applets.SystemState.Resolution <- (server.ScreenWidth, server.ScreenHeight)
-                Composit.Applets.SystemState.DisplayMode <-
+                Composit.Applets.SystemState.Resolution.Value <- (server.ScreenWidth, server.ScreenHeight)
+                Composit.Applets.SystemState.DisplayMode.Value <-
                     if server.UseDrm then "DRM display"
                     elif server.WsServer.IsSome then "Streaming"
                     else "Headless"
@@ -6868,6 +7067,19 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
         // Cleanup
         printfn "[cleanup] Shutting down..."
+        Wisp.Layout.Scheduler.requestFrame <- ignore
+        Composit.Applets.Toasts.onActiveChanged <- ignore
+        Composit.Applets.AuthPrompt.onVisibilityChanged <- ignore
+        Composit.Shell.Apps.DesktopPanel.onPopupChanged <- ignore
+        disposeWindows server.AppWindows.Windows
+        for (root, dispose) in overlayRoots.Values do
+            detachRoot root
+            dispose ()
+        overlayRoots.Clear()
+        for (root, dispose) in toastRoots.Values do
+            detachRoot root
+            dispose ()
+        toastRoots.Clear()
         for (_, fd, _) in server.Clients do removeClient server fd
         Composit.XwaylandWm.stop ()
         Composit.Xwayland.stop ()
@@ -6910,6 +7122,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         match logindSession with
         | Some session -> session.ReleaseControl()
         | None -> ()
+        AppKeyboard.dispose ()
 
         printfn "[cleanup] Done!"
         0

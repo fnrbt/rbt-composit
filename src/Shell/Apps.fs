@@ -3,67 +3,45 @@ module Composit.Shell.Apps
 
 open System
 open System.IO
-open Composit.Ui.Reactive
-open Composit.Ui.Widget
+open Rbt.Renderer
+open Wisp.Layout
+open Wisp.Reactive
 open Composit.Compositor
 
-module Reactive = Composit.Ui.Reactive
-module Menu = Composit.Ui.Menu
+module Toasts = Composit.Applets.Toasts
+module Tray = Composit.Applets.Tray
 module Toolkit = Composit.Applets.Toolkit
 module SystemState = Composit.Applets.SystemState
 module Volume = Composit.Applets.Volume
 
-let private colorSwatch = Composit.Ui.Widgets.colorSwatch
+let private colorSwatch color =
+    canvas 16.0 16.0 (fun x y w h -> [ FillRect(rect x y w h, color) ])
 
-let private beosPanel child =
-    let t = Theme.currentUiTheme()
-    box t.Shadow (
-        Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
-            box t.Highlight (
-                Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
-                    box t.SurfaceColor (pad 8.0 child)))))
-
-let private beosButton label onClick =
-    let hovered = signal false
-    dynamic (fun () ->
-        let t = Theme.currentUiTheme()
-        let bg = if hovered.Value then t.SurfaceLight else t.ControlBg
-        hoverable (fun h -> hovered.Value <- h)
-            (clickable onClick
-                (box t.Highlight (
-                    Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
-                        box t.Shadow (
-                            Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
-                                box bg (
-                                    padXY 10.0 5.0 (textBoldStyled 12.0 t.TextColor label)))))))))
+let private applyTheme theme =
+    Theme.setTheme theme
+    Composit.WindowDecorations.syncFromTheme ()
 
 // =============================================================================
 // Clock App
 // =============================================================================
 
 module Clock =
-    /// Clock state
-    let time = signal (DateTime.Now)
+    let private time = signal DateTime.Now
 
-    /// Update the time (call this from main loop)
     let tick () =
-        time.Value <- DateTime.Now
+        let now = DateTime.Now
+        if now.Ticks / TimeSpan.TicksPerSecond <> time.Peek().Ticks / TimeSpan.TicksPerSecond then
+            time.Value <- now
 
-    /// Clock widget
     let view () =
-        let t = time.Value
-        card (
-            columnSpaced 8.0 [
-                textStyled 12.0 Colors.textDim "CLOCK"
-                divider
-                center (
-                    columnSpaced 4.0 [
-                        textBoldStyled 48.0 Colors.text (t.ToString("HH:mm:ss"))
-                        center (textStyled 16.0 Colors.textDim (t.ToString("dddd, MMMM d")))
-                    ]
-                )
-            ]
-        )
+        let t = Toolkit.theme ()
+        Toolkit.panel
+            (Toolkit.vstack 8.0
+                [ Toolkit.sectionLabel "Clock"
+                  Toolkit.separator ()
+                  columnA MStart CCenter 4.0
+                      [ Toolkit.textf 48.0 t.TextColor true (fun () -> time.Value.ToString("HH:mm:ss"))
+                        Toolkit.textf 16.0 t.TextDimColor false (fun () -> time.Value.ToString("dddd, MMMM d")) ] ])
 
 // =============================================================================
 // System Monitor App
@@ -161,44 +139,31 @@ module SystemMonitor =
         if ts.TotalDays >= 1.0 then sprintf "%dd %02d:%02d:%02d" (int ts.TotalDays) ts.Hours ts.Minutes ts.Seconds
         else sprintf "%02d:%02d:%02d" (int ts.TotalHours) ts.Minutes ts.Seconds
 
-    /// System monitor widget
     let view () =
-        let s = stats.Value
-        let memPercent = if s.MemTotal > 0L then float s.MemUsed / float s.MemTotal else 0.0
-
-        card (
-            columnSpaced 12.0 [
-                textStyled 12.0 Colors.textDim "SYSTEM MONITOR"
-                divider
-
-                // CPU
-                columnSpaced 4.0 [
-                    rowSpaced 8.0 [
-                        textBold "CPU"
-                        expanded (empty)
-                        textStyled 14.0 (if s.CpuUsage > 0.8 then Colors.error elif s.CpuUsage > 0.5 then Colors.warning else Colors.success)
-                            (sprintf "%.0f%%" (s.CpuUsage * 100.0))
-                    ]
-                    progressBar s.CpuUsage (if s.CpuUsage > 0.8 then Colors.error elif s.CpuUsage > 0.5 then Colors.warning else Colors.success)
-                ]
-
-                // Memory
-                columnSpaced 4.0 [
-                    rowSpaced 8.0 [
-                        textBold "Memory"
-                        expanded (empty)
-                        textStyled 14.0 Colors.text (sprintf "%s / %s" (formatBytes s.MemUsed) (formatBytes s.MemTotal))
-                    ]
-                    progressBar memPercent Colors.primary
-                ]
-
-                // Uptime
-                rowSpaced 8.0 [
-                    textStyled 12.0 Colors.textDim "Uptime:"
-                    textStyled 12.0 Colors.text (formatUptime s.Uptime)
-                ]
-            ]
-        )
+        let t = Toolkit.theme ()
+        let cpu () = stats.Value.CpuUsage
+        let usageColor () =
+            let v = cpu ()
+            if v > 0.8 then t.ErrorColor elif v > 0.5 then t.WarningColor else t.SuccessColor
+        let memory () =
+            let s = stats.Value
+            if s.MemTotal > 0L then float s.MemUsed / float s.MemTotal else 0.0
+        Toolkit.panel
+            (Toolkit.vstack 10.0
+                [ Toolkit.sectionLabel "System Monitor"
+                  Toolkit.separator ()
+                  Toolkit.vstack 4.0
+                      [ Toolkit.infoRowWith (Toolkit.labelBold "CPU")
+                            (switchBy usageColor id (fun c ->
+                                Toolkit.textf 14.0 c false (fun () -> sprintf "%.0f%%" (cpu () * 100.0))))
+                        Toolkit.progress 12.0 cpu usageColor ]
+                  Toolkit.vstack 4.0
+                      [ Toolkit.infoRowWith (Toolkit.labelBold "Memory")
+                            (Toolkit.labelf (fun () ->
+                                let s = stats.Value
+                                sprintf "%s / %s" (formatBytes s.MemUsed) (formatBytes s.MemTotal)))
+                        Toolkit.progress 12.0 memory (fun () -> t.PrimaryColor) ]
+                  Toolkit.infoRowf "Uptime" (fun () -> formatUptime stats.Value.Uptime) ])
 
 // =============================================================================
 // App Window - Container for built-in apps
@@ -211,7 +176,10 @@ type AppWindow = {
     mutable Width: int
     mutable Height: int
     mutable Visible: bool
-    Builder: unit -> Widget
+    /// Stable retained root. The compositor lays out, dispatches and paints it.
+    Root: Element
+    /// Releases the reactive bindings when the window is permanently removed.
+    Dispose: unit -> unit
     mutable NeedsRedraw: bool
     /// Per-window decoration theme override (None = use runtime decoration rules)
     mutable DecorationTheme: Theme.Theme option
@@ -233,29 +201,19 @@ module SceneWindow =
         | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped
         | BuiltinWindow w -> w.Visible
 
-/// Create a clock window
-let createClockWindow x y =
-    {
-        Title = "Clock"
-        X = x; Y = y
-        Width = 250; Height = 150
-        Visible = true
-        Builder = fun () -> dynamic Clock.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+let createWindow title x y width height view =
+    createRoot (fun dispose ->
+        { Title = title
+          X = x; Y = y
+          Width = width; Height = height
+          Visible = true
+          Root = dyn Toolkit.theme view
+          Dispose = dispose
+          NeedsRedraw = true
+          DecorationTheme = None })
 
-/// Create a system monitor window
-let createSystemMonitorWindow x y =
-    {
-        Title = "System Monitor"
-        X = x; Y = y
-        Width = 280; Height = 200
-        Visible = true
-        Builder = fun () -> dynamic SystemMonitor.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+let createClockWindow x y = createWindow "Clock" x y 250 150 Clock.view
+let createSystemMonitorWindow x y = createWindow "System Monitor" x y 280 200 SystemMonitor.view
 
 // =============================================================================
 // Desktop Panel / Taskbar
@@ -320,96 +278,83 @@ module DesktopEntries =
             cache <- Some entries
             entries
 
+type WindowInfo =
+    { Id: int
+      Title: string
+      AppId: string
+      Focused: bool }
+
 module DesktopPanel =
-    open Composit.Ui.Menu
-
-    /// Apps available in the launcher
-    let defaultApps = [
-        { Name = "Terminal"; Icon = ""; Command = "foot" }
-        { Name = "Files"; Icon = ""; Command = "thunar" }
-        { Name = "Editor"; Icon = ""; Command = "mousepad" }
-        { Name = "Calculator"; Icon = ""; Command = "gnome-calculator" }
-    ]
-
-    /// Panel state
-    let panelState = createDesktopPanelState()
-
-    /// Reference to the launcher popup window (set after creation)
-    let mutable launcherWindow: AppWindow option = None
-
-    /// Reference to the notification-center popup window (set after creation)
-    let mutable notifWindow: AppWindow option = None
+    let private windows = signal ([]: WindowInfo list)
+    let private clock = signal DateTime.Now
+    let private launcherOpen = signal false
     let private notifOpen = signal false
-
-    /// Reference to the quick-settings (control center) popup window
-    let mutable quickWindow: AppWindow option = None
     let private quickOpen = signal false
-
-    /// Mutable callback for launching apps
-    let mutable onLaunchApp: (string -> unit) = fun _ -> ()
-
-    /// Live search query for the app launcher (type-to-filter).
-    let launcherSearch = signal ""
-
-    /// Mutable callback for window focus
-    let mutable onFocusWindow: (int -> unit) = fun _ -> ()
-
-    /// Mutable callback for window close
-    let mutable onCloseWindow: (int -> unit) = fun _ -> ()
-
-    /// Session actions (wired by the entry point / compositor).
-    let mutable onLock: (unit -> unit) = fun () -> ()
-    let mutable onExit: (unit -> unit) = fun () -> ()
-    let mutable onSuspend: (unit -> unit) = fun () -> ()
-    let mutable onReboot: (unit -> unit) = fun () -> ()
-    let mutable onPowerOff: (unit -> unit) = fun () -> ()
-    let mutable onScreenshot: (unit -> unit) = fun () -> ()
-    /// Workspace pager state, mirrored from the compositor.
-    let workspaceCount = 4
-    let currentWorkspace = signal 0
-    let mutable onSwitchWorkspace: (int -> unit) = fun _ -> ()
-
-    /// Persistent scroll offset for the app menu.
+    let private launcherSearch = signal ""
     let private menuScroll = signal 0.0
 
-    /// Update panel state with current window info
-    let updateWindows (windows: Menu.WindowInfo list) =
-        panelState.Windows.Value <- windows
+    let mutable internal launcherWindow: AppWindow option = None
+    let mutable internal notifWindow: AppWindow option = None
+    let mutable internal quickWindow: AppWindow option = None
 
-    /// Update clock text
+    let mutable onLaunchApp: string -> unit = ignore
+    let mutable onFocusWindow: int -> unit = ignore
+    let mutable onLock: unit -> unit = ignore
+    let mutable onExit: unit -> unit = ignore
+    let mutable onSuspend: unit -> unit = ignore
+    let mutable onReboot: unit -> unit = ignore
+    let mutable onPowerOff: unit -> unit = ignore
+    let mutable onScreenshot: unit -> unit = ignore
+    let workspaceCount = 4
+    let currentWorkspace = signal 0
+    let mutable onSwitchWorkspace: int -> unit = ignore
+    let mutable onPopupChanged: unit -> unit = ignore
+
+    let updateWindows (items: WindowInfo list) = windows.Value <- items
+
     let tickClock () =
-        panelState.ClockText.Value <- DateTime.Now.ToString("HH:mm")
+        let now = DateTime.Now
+        let prev = clock.Peek()
+        if now.Ticks / TimeSpan.TicksPerMinute = prev.Ticks / TimeSpan.TicksPerMinute then false
+        else
+            batch (fun () ->
+                clock.Value <- now
+                Toasts.tickClock ())
+            true
 
-    /// Toggle launcher visibility (called from panel button and close actions)
-    let toggleLauncher () =
-        let opening = not panelState.LauncherState.IsOpen.Value
-        panelState.LauncherState.IsOpen.Value <- opening
-        if opening then launcherSearch.Value <- ""
-        match launcherWindow with
-        | Some lw ->
-            lw.Height <- if opening then 440 else 0
-            lw.NeedsRedraw <- true
-        | None -> ()
+    let private resizePopup height (popup: AppWindow option) =
+        match popup with
+        | Some w when w.Height <> height ->
+            w.Height <- height
+            w.NeedsRedraw <- true
+            onPopupChanged ()
+        | _ -> ()
 
-    /// Close the launcher popup
-    let closeLauncher () =
-        panelState.LauncherState.IsOpen.Value <- false
-        launcherSearch.Value <- ""
-        match launcherWindow with
-        | Some lw -> lw.Height <- 0; lw.NeedsRedraw <- true
-        | None -> ()
+    let private setQuery query =
+        batch (fun () ->
+            launcherSearch.Value <- query
+            menuScroll.Value <- 0.0)
 
-    let isLauncherOpen () = panelState.LauncherState.IsOpen.Value
+    let isLauncherOpen () = launcherOpen.Peek()
 
-    /// .desktop entries matching the current search (case-insensitive substring).
-    let filteredEntries () : DesktopEntries.Entry list =
-        let q = launcherSearch.Value.Trim().ToLowerInvariant()
-        DesktopEntries.load ()
-        |> List.filter (fun e -> q = "" || e.Name.ToLowerInvariant().Contains q)
+    let private setLauncher opening =
+        batch (fun () ->
+            setQuery ""
+            launcherOpen.Value <- opening)
+        resizePopup (if opening then 440 else 0) launcherWindow
 
-    /// US-QWERTY evdev scancode → character, for type-to-search.
-    let private charOf (kc: uint32) : char option =
-        match kc with
+    let toggleLauncher () = setLauncher (not (isLauncherOpen ()))
+    let closeLauncher () = setLauncher false
+
+    let private matches =
+        memo (fun () ->
+            let q = launcherSearch.Value.Trim()
+            let entries = DesktopEntries.load ()
+            if q = "" then entries
+            else entries |> List.filter (fun e -> e.Name.Contains(q, StringComparison.OrdinalIgnoreCase)))
+
+    /// US-QWERTY evdev scancodes for the launcher's type-to-search.
+    let private charOf = function
         | 16u -> Some 'q' | 17u -> Some 'w' | 18u -> Some 'e' | 19u -> Some 'r' | 20u -> Some 't'
         | 21u -> Some 'y' | 22u -> Some 'u' | 23u -> Some 'i' | 24u -> Some 'o' | 25u -> Some 'p'
         | 30u -> Some 'a' | 31u -> Some 's' | 32u -> Some 'd' | 33u -> Some 'f' | 34u -> Some 'g'
@@ -420,711 +365,403 @@ module DesktopPanel =
         | 7u -> Some '6' | 8u -> Some '7' | 9u -> Some '8' | 10u -> Some '9' | 11u -> Some '0'
         | _ -> None
 
-    /// Feed a key to the open launcher's search box (press events). Enter launches
-    /// the top match, Esc closes, Backspace edits. Caller gates on isLauncherOpen.
-    let feedLauncherKey (kc: uint32) : unit =
+    let private launch (entry: DesktopEntries.Entry) =
+        closeLauncher ()
+        onLaunchApp entry.Exec
+
+    let feedLauncherKey (kc: uint32) =
         match kc with
         | 1u -> closeLauncher ()
         | 14u ->
-            let s = launcherSearch.Value
-            if s.Length > 0 then launcherSearch.Value <- s.Substring(0, s.Length - 1)
-        | 28u | 96u ->
-            match filteredEntries () |> List.tryHead with
-            | Some e -> closeLauncher (); onLaunchApp e.Exec
-            | None -> ()
-        | _ ->
-            match charOf kc with
-            | Some c -> launcherSearch.Value <- launcherSearch.Value + string c
-            | None -> ()
-        // The popup only redraws when marked dirty (not in the per-frame list).
-        match launcherWindow with Some lw -> lw.NeedsRedraw <- true | None -> ()
+            let s = launcherSearch.Peek()
+            if s.Length > 0 then setQuery (s.Substring(0, s.Length - 1))
+        | 28u | 96u -> matches.Peek() |> List.tryHead |> Option.iter launch
+        | _ -> charOf kc |> Option.iter (fun c -> setQuery (launcherSearch.Peek() + string c))
 
-    /// Toggle / close the notification center popup.
-    let toggleNotif () =
-        let opening = not notifOpen.Value
+    let private setNotif opening =
         notifOpen.Value <- opening
-        match notifWindow with
-        | Some nw -> nw.Height <- (if opening then 400 else 0); nw.NeedsRedraw <- true
-        | None -> ()
+        resizePopup (if opening then 400 else 0) notifWindow
 
-    let closeNotif () =
-        notifOpen.Value <- false
-        match notifWindow with
-        | Some nw -> nw.Height <- 0; nw.NeedsRedraw <- true
-        | None -> ()
+    let toggleNotif () = setNotif (not (notifOpen.Peek()))
+    let closeNotif () = setNotif false
 
-    /// Toggle / close the quick-settings (control center) popup.
-    let toggleQuick () =
-        let opening = not quickOpen.Value
+    let private setQuick opening =
+        if opening then Volume.refresh ()
         quickOpen.Value <- opening
-        if opening then Volume.refresh ()  // pick up current volume on open
-        match quickWindow with
-        | Some qw -> qw.Height <- (if opening then 360 else 0); qw.NeedsRedraw <- true
-        | None -> ()
+        resizePopup (if opening then 360 else 0) quickWindow
 
-    let closeQuick () =
-        quickOpen.Value <- false
-        match quickWindow with
-        | Some qw -> qw.Height <- 0; qw.NeedsRedraw <- true
-        | None -> ()
+    let toggleQuick () = setQuick (not (quickOpen.Peek()))
+    let closeQuick () = setQuick false
 
-    /// Panel widget builder — themed via the native applet toolkit so it matches
-    /// the window decorations (wm2/Motif/BeOS) instead of the web-flavored bar.
-    /// Workspace pager: one button per virtual desktop, current one highlighted.
-    let private workspacePager () : Widget =
-        dynamic (fun () ->
-            let cur = currentWorkspace.Value
-            rowSpaced 2.0
-                [ for i in 0 .. workspaceCount - 1 ->
-                    Toolkit.taskButton (sprintf "ws%d" i) (string (i + 1)) (i = cur)
-                        (fun () -> onSwitchWorkspace i) ])
+    let private workspacePager () =
+        Toolkit.hstack 2.0
+            [ for i in 0 .. workspaceCount - 1 ->
+                Toolkit.taskButtonf (fun () -> string (i + 1)) (fun () -> currentWorkspace.Value = i)
+                    (fun () -> onSwitchWorkspace i) ]
 
-    /// System tray (StatusNotifierItems): an icon (or short text) per item,
-    /// click → Activate. Fed by the session's StatusNotifierWatcher/Host.
-    let private trayView () : Widget =
-        dynamic (fun () ->
-            Composit.Applets.Tray.revision.Value |> ignore
-            rowSpaced 5.0
-                [ for it in Composit.Applets.Tray.Items ->
+    let private taskButtons () =
+        switchBy (fun () -> windows.Value) (List.map (fun w -> w.Id)) (fun items ->
+            Toolkit.hstack 4.0
+                [ for item in items do
+                    let state () = windows.Value |> List.tryFind (fun w -> w.Id = item.Id)
+                    yield
+                        Toolkit.taskButtonf
+                            (fun () -> match state () with Some w -> w.Title | None -> item.Title)
+                            (fun () -> match state () with Some w -> w.Focused | None -> false)
+                            (fun () -> onFocusWindow item.Id) ])
+
+    let private trayView () =
+        dyn (fun () -> Tray.items.Value) (fun () ->
+            Toolkit.hstack 5.0
+                [ for item in Tray.items.Peek() do
                     let content =
-                        match it.Icon with
-                        | Some fb -> sizedW 18.0 (sizedH 18.0 (image fb))
+                        match item.Icon with
+                        | Some fb ->
+                            let source = rect 0.0 0.0 (float fb.W) (float fb.H)
+                            canvas 18.0 18.0 (fun x y w h -> [ DrawImage(fb, source, rect x y w h, true) ])
                         | None ->
-                            let s = if it.Title <> "" then it.Title else it.Id
+                            let s = if item.Title <> "" then item.Title else item.Id
                             Toolkit.dim (if s.Length > 6 then s.Substring(0, 6) else s)
-                    clickable (fun () -> Composit.Applets.Tray.onActivate it.Service) content ])
+                    yield clickable (fun () -> Tray.onActivate item.Service) content ])
 
     let view () =
-        dynamic (fun () ->
-            Toolkit.panelBar 36.0
-                [ Toolkit.toolButton "apps" (Toolkit.labelBold "Apps") toggleLauncher
-                  workspacePager ()
-                  dynamic (fun () ->
-                      rowSpaced 4.0
-                          [ for w in panelState.Windows.Value ->
-                              Toolkit.taskButton (string w.Id) w.Title w.Focused
-                                  (fun () -> onFocusWindow w.Id) ]) ]
-                [ trayView ()
-                  Toolkit.toolButton "quick"
-                      (dynamic (fun () ->
-                          Volume.revision.Value |> ignore
-                          let net = if SystemState.NetworkState = "" then "" else SystemState.NetworkState + "  "
-                          let bat = match SystemState.Battery with Some(p,_) -> sprintf "  %d%%" p | None -> ""
-                          Toolkit.dim (sprintf "%s♪ %s%s" net (Volume.label ()) bat)))
-                      toggleQuick
-                  Toolkit.toolButton "notif"
-                      (dynamic (fun () ->
-                          Composit.Applets.Toasts.revision.Value |> ignore
-                          let n = Composit.Applets.Toasts.historyCount ()
-                          if Composit.Applets.Toasts.dnd.Value then Toolkit.dim "DND"
-                          elif n > 0 then Toolkit.labelBold (sprintf "• %d" n)
-                          else Toolkit.dim "○"))
-                      toggleNotif
-                  Toolkit.toolButton "clock" (Toolkit.label panelState.ClockText.Value) toggleQuick ])
+        let status () =
+            let net = SystemState.NetworkState.Value
+            let prefix = if net = "" then "" else net + "  "
+            let suffix = match SystemState.Battery.Value with Some (p, _) -> sprintf "  %d%%" p | None -> ""
+            sprintf "%s♪ %s%s" prefix (Volume.label ()) suffix
+        let badge () =
+            if Toasts.dnd.Value then "DND"
+            else
+                Toasts.revision.Value |> ignore
+                let n = Toasts.historyCount ()
+                if n > 0 then sprintf "• %d" n else "○"
+        Toolkit.panelBar 36.0
+            [ Toolkit.toolButton (Toolkit.labelBold "Apps") toggleLauncher
+              workspacePager ()
+              taskButtons () ]
+            [ trayView ()
+              Toolkit.toolButton (Toolkit.dimf status) toggleQuick
+              Toolkit.toolButton (Toolkit.dimf badge) toggleNotif
+              Toolkit.toolButton (Toolkit.labelf (fun () -> clock.Value.ToString("HH:mm"))) toggleQuick ]
 
-    /// The start-menu content: scrollable .desktop app list + a session section,
-    /// themed natively. Shared by the popup and the snapshot harness.
-    let appMenuContent () : Widget =
-        dynamic (fun () ->
-            let q = launcherSearch.Value
-            let entries = filteredEntries ()
-            Toolkit.vstack 2.0
-                [ Toolkit.frame true (Toolkit.theme ()).PanelBg
-                      (pad 6.0 (if q = "" then Toolkit.dim "Type to search…" else Toolkit.label (q + "|")))
-                  Toolkit.sectionLabel (sprintf "Applications (%d)" entries.Length)
-                  sizedH 300.0
-                      (scrollWith false true (signal 0.0) menuScroll
-                          (Toolkit.vstack 1.0
-                              [ for e in entries ->
-                                  Toolkit.textItem e.Name (fun () -> closeLauncher (); onLaunchApp e.Exec) ]))
-                  Toolkit.separator
-                  Toolkit.sectionLabel "Session"
-                  Toolkit.textItem "Lock"           (fun () -> closeLauncher (); onLock ())
-                  Toolkit.textItem "Suspend"        (fun () -> closeLauncher (); onSuspend ())
-                  Toolkit.textItem "Restart"        (fun () -> closeLauncher (); onReboot ())
-                  Toolkit.textItem "Power Off"      (fun () -> closeLauncher (); onPowerOff ())
-                  Toolkit.textItem "Log out"        (fun () -> closeLauncher (); onExit ())
-                  Toolkit.textItem "Exit Composit"  (fun () -> closeLauncher (); onExit ()) ])
+    let appMenuContent () =
+        let t = Toolkit.theme ()
+        let action name run = Toolkit.textItem name (fun () -> closeLauncher (); run ())
+        let list = forEachCol 1.0 CStretch (fun () -> matches.Value) (fun e -> e.Name)
+                       (fun e -> Toolkit.textItem e.Name (fun () -> launch e))
+        Toolkit.vstack 2.0
+            [ Toolkit.frame false t.DocumentBg
+                  (padding 6.0 (Toolkit.fieldf (fun () ->
+                      let q = launcherSearch.Value
+                      if q = "" then "Type to search…" else q + "|")))
+              Toolkit.textf 10.0 t.TextDimColor true (fun () -> sprintf "APPLICATIONS (%d)" matches.Value.Length)
+              expanded 1 (Toolkit.scroll menuScroll list)
+              Toolkit.separator ()
+              Toolkit.sectionLabel "Session"
+              action "Lock" (fun () -> onLock ())
+              action "Suspend" (fun () -> onSuspend ())
+              action "Restart" (fun () -> onReboot ())
+              action "Power Off" (fun () -> onPowerOff ())
+              action "Log out" (fun () -> onExit ())
+              action "Exit Composit" (fun () -> onExit ()) ]
 
-    /// Launcher popup widget builder
     let launcherView () =
-        dynamic (fun () ->
-            if panelState.LauncherState.IsOpen.Value then
-                Toolkit.frame true (Toolkit.theme ()).PanelBg (pad 6.0 (sizedW 240.0 (appMenuContent ())))
-            else empty)
+        show (fun () -> launcherOpen.Value) (fun () ->
+            Toolkit.frame true (Toolkit.theme ()).PanelBg (padding 6.0 (appMenuContent ())))
 
-    /// Notification-center popup widget builder
     let notifView () =
-        dynamic (fun () ->
-            if notifOpen.Value then
-                Toolkit.frame true (Toolkit.theme ()).PanelBg
-                    (pad 6.0 (sizedW 340.0 (Composit.Applets.Toasts.centerView ())))
-            else empty)
+        show (fun () -> notifOpen.Value) (fun () ->
+            Toolkit.frame true (Toolkit.theme ()).PanelBg (padding 6.0 (Toasts.centerView ())))
 
     let private cycleTheme () =
         let cur = (Toolkit.theme ()).Name
-        let themes = Composit.Shell.Theme.allThemes
+        let themes = Theme.allThemes
         let idx = themes |> List.tryFindIndex (fun t -> t.Name = cur) |> Option.defaultValue -1
-        Composit.Shell.Theme.setTheme themes.[(idx + 1) % themes.Length]
+        applyTheme themes.[(idx + 1) % themes.Length]
 
-    /// A month calendar with today highlighted.
-    let private calendarWidget () : Widget =
-        let now = DateTime.Now
-        let first = DateTime(now.Year, now.Month, 1)
-        let lead = int first.DayOfWeek                 // 0=Sun … 6=Sat
-        let days = DateTime.DaysInMonth(now.Year, now.Month)
-        let cell (w: Widget) = sizedW 30.0 (center w)
-        let header = rowSpaced 1.0 [ for d in [ "Su"; "Mo"; "Tu"; "We"; "Th"; "Fr"; "Sa" ] -> cell (Toolkit.caption d) ]
-        let cells =
-            [ for _ in 1 .. lead -> cell empty ]
-            @ [ for d in 1 .. days ->
-                  let s = string d
-                  cell (if d = now.Day then Toolkit.labelBold s else Toolkit.label s) ]
-        let rows = cells |> List.chunkBySize 7 |> List.map (rowSpaced 1.0)
-        Toolkit.vstack 2.0 ([ Toolkit.labelBold (now.ToString("dddd, MMMM d")); header ] @ rows)
+    let private calendarView () =
+        switchBy (fun () -> clock.Value.Date) id (fun now ->
+            let first = DateTime(now.Year, now.Month, 1)
+            let lead = int first.DayOfWeek
+            let days = DateTime.DaysInMonth(now.Year, now.Month)
+            let cell w = Toolkit.width 30.0 (rowA MCenter CCenter 0.0 [ w ])
+            let header = Toolkit.hstack 1.0 [ for d in [ "Su"; "Mo"; "Tu"; "We"; "Th"; "Fr"; "Sa" ] -> cell (Toolkit.caption d) ]
+            let cells =
+                [ for _ in 1 .. lead -> cell (Element())
+                  for d in 1 .. days do
+                      let s = string d
+                      yield cell (if d = now.Day then Toolkit.labelBold s else Toolkit.label s) ]
+            let rows = cells |> List.chunkBySize 7 |> List.map (Toolkit.hstack 1.0)
+            Toolkit.vstack 2.0 ([ Toolkit.labelBold (now.ToString("dddd, MMMM d")); header ] @ rows))
 
-    /// Quick-settings (control center) content — calendar, volume, DND, theme, power.
-    /// Public so the snapshot harness can render it without the popup gate.
-    let quickContent () : Widget =
-        dynamic (fun () ->
-            Volume.revision.Value |> ignore
-            let t = Toolkit.theme ()
-            Toolkit.frame true t.PanelBg
-                (pad 10.0 (sizedW 290.0
-                    (Toolkit.vstack 7.0
-                        [ (let net = if SystemState.NetworkState = "" || SystemState.NetworkState = "unknown" then "Offline" else SystemState.NetworkState
-                           let bat = match SystemState.Battery with Some (p, st) -> sprintf "   ·   %d%% %s" p st | None -> ""
-                           rowSpaced 8.0 [ Toolkit.label "Status"; Toolkit.dim (sprintf "%s%s" net bat) ])
-                          calendarWidget ()
-                          Toolkit.separator
-                          rowSpaced 6.0
-                              [ Toolkit.button "–" Volume.down
-                                sizedW 120.0 (progressBar (float Volume.Percent / 100.0) (if Volume.Muted then t.TextDimColor else t.PrimaryColor))
-                                Toolkit.button "+" Volume.up
-                                Toolkit.button (if Volume.Muted then "Unmute" else "Mute") Volume.toggleMute ]
-                          clickable (fun () -> Composit.Applets.Toasts.toggleDnd ())
-                              (Toolkit.toggleRow "Do Not Disturb" Composit.Applets.Toasts.dnd.Value)
-                          rowSpaced 8.0 [ Toolkit.label "Theme"; Toolkit.button t.Name cycleTheme ]
-                          rowSpaced 8.0 [ Toolkit.label "Screen"; Toolkit.button "Screenshot" (fun () -> closeQuick (); onScreenshot ()) ]
-                          Toolkit.separator
-                          rowSpaced 6.0
-                              [ Toolkit.button "Lock" (fun () -> closeQuick (); onLock ())
-                                Toolkit.button "Suspend" (fun () -> closeQuick (); onSuspend ())
-                                Toolkit.button "Power Off" (fun () -> closeQuick (); onPowerOff ()) ] ]))))
+    let quickContent () =
+        let t = Toolkit.theme ()
+        let status () =
+            let net = SystemState.NetworkState.Value
+            let net = if net = "" || net = "unknown" then "Offline" else net
+            let battery = match SystemState.Battery.Value with Some (p, st) -> sprintf "   ·   %d%% %s" p st | None -> ""
+            net + battery
+        Toolkit.panel
+            (Toolkit.vstack 7.0
+                [ Toolkit.hstack 8.0 [ Toolkit.label "Status"; Toolkit.dimf status ]
+                  calendarView ()
+                  Toolkit.separator ()
+                  Toolkit.hstack 6.0
+                      [ Toolkit.button "–" Volume.down
+                        Toolkit.width 120.0
+                            (Toolkit.progress 12.0 (fun () -> float Volume.percent.Value / 100.0)
+                                (fun () -> if Volume.muted.Value then t.TextDimColor else t.PrimaryColor))
+                        Toolkit.button "+" Volume.up
+                        Toolkit.buttonf (fun () -> if Volume.muted.Value then "Unmute" else "Mute") Volume.toggleMute ]
+                  clickable Toasts.toggleDnd (Toolkit.toggleRowf "Do Not Disturb" (fun () -> Toasts.dnd.Value))
+                  Toolkit.hstack 8.0 [ Toolkit.label "Theme"; Toolkit.button t.Name cycleTheme ]
+                  Toolkit.hstack 8.0 [ Toolkit.label "Screen"; Toolkit.button "Screenshot" (fun () -> closeQuick (); onScreenshot ()) ]
+                  Toolkit.separator ()
+                  Toolkit.hstack 6.0
+                      [ Toolkit.button "Lock" (fun () -> closeQuick (); onLock ())
+                        Toolkit.button "Suspend" (fun () -> closeQuick (); onSuspend ())
+                        Toolkit.button "Power Off" (fun () -> closeQuick (); onPowerOff ()) ] ])
 
-    /// Quick-settings popup builder (gated by quickOpen).
-    let quickView () =
-        dynamic (fun () -> if quickOpen.Value then quickContent () else empty)
+    let quickView () = show (fun () -> quickOpen.Value) quickContent
 
-/// Create a desktop panel window (full width, at top of screen)
-let createDesktopPanel screenWidth =
-    {
-        Title = "Panel"
-        X = 0; Y = 0
-        Width = screenWidth; Height = 36
-        Visible = true
-        Builder = fun () -> dynamic DesktopPanel.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+let createDesktopPanel screenWidth = createWindow "Panel" 0 0 screenWidth 36 DesktopPanel.view
 
-/// Create the launcher popup window (positioned below panel, left-aligned)
 let createLauncherPopup () =
-    let w = {
-        Title = "Launcher"
-        X = 0; Y = 36
-        Width = 252; Height = 0  // starts hidden (height=0)
-        Visible = true
-        Builder = fun () -> dynamic DesktopPanel.launcherView
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+    let w = createWindow "Launcher" 0 36 252 0 DesktopPanel.launcherView
     DesktopPanel.launcherWindow <- Some w
     w
 
-/// Create the notification-center popup (positioned below panel, right-aligned)
 let createNotifPopup screenWidth =
-    let w = {
-        Title = "Notifications"
-        X = max 0 (screenWidth - 360); Y = 36
-        Width = 360; Height = 0  // starts hidden (height=0)
-        Visible = true
-        Builder = fun () -> dynamic DesktopPanel.notifView
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+    let w = createWindow "Notifications" (max 0 (screenWidth - 360)) 36 360 0 DesktopPanel.notifView
     DesktopPanel.notifWindow <- Some w
     w
 
-/// Create the quick-settings (control center) popup, right-aligned below the panel.
 let createQuickPopup screenWidth =
-    let w = {
-        Title = "Quick Settings"
-        X = max 0 (screenWidth - 312); Y = 36
-        Width = 312; Height = 0  // starts hidden
-        Visible = true
-        Builder = fun () -> dynamic DesktopPanel.quickView
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+    let w = createWindow "Quick Settings" (max 0 (screenWidth - 312)) 36 312 0 DesktopPanel.quickView
     DesktopPanel.quickWindow <- Some w
     w
 
-/// System Settings — a native scenegraph applet (Network / Power / System tabs),
-/// themed via the toolkit. Data comes from Composit.Applets.SystemState, which
-/// the Session layer fills from NetworkManager / UPower over D-Bus.
+/// Native settings panes backed by compositor and session status signals.
 module SystemSettings =
     let private activeTab = signal 0
-    /// Select a tab by index (used by the snapshot harness).
-    let setTab (i: int) = activeTab.Value <- i
+    let setTab i = activeTab.Value <- i
 
-    let private friendlyKind (k: string) =
-        match k with
+    let private friendlyKind = function
         | "802-11-wireless" -> "Wi-Fi"
         | "802-3-ethernet" -> "Ethernet"
         | "" -> "—"
         | other -> other
 
-    let private networkPane () : Widget =
+    let private networkPane () =
         Toolkit.vstack 3.0
-            [ yield Toolkit.infoRow "Status" SystemState.NetworkState
-              yield Toolkit.infoRow "Type" (friendlyKind SystemState.PrimaryKind)
-              yield Toolkit.separator
-              yield Toolkit.sectionLabel "Active connections"
-              if List.isEmpty SystemState.Connections then yield Toolkit.dim "  (none)"
-              else for c in SystemState.Connections do yield Toolkit.infoRow c.Name (friendlyKind c.Kind) ]
+            [ Toolkit.infoRowf "Status" (fun () -> SystemState.NetworkState.Value)
+              Toolkit.infoRowf "Type" (fun () -> friendlyKind SystemState.PrimaryKind.Value)
+              Toolkit.separator ()
+              Toolkit.sectionLabel "Active connections"
+              switchBy (fun () -> SystemState.Connections.Value) id (function
+                  | [] -> Toolkit.dim "  (none)"
+                  | connections ->
+                      Toolkit.vstack 3.0
+                          [ for c in connections -> Toolkit.infoRow c.Name (friendlyKind c.Kind) ]) ]
 
-    let private powerPane () : Widget =
+    let private powerPane () =
+        switchBy (fun () -> SystemState.Battery.Value) id (function
+            | Some (pct, status) ->
+                Toolkit.vstack 3.0
+                    [ Toolkit.infoRow "Battery" (sprintf "%d%%" pct)
+                      Toolkit.infoRow "Status" status ]
+            | None -> Toolkit.infoRow "Power" "AC (no battery)")
+
+    let private soundPane () =
+        let t = Toolkit.theme ()
+        Toolkit.vstack 6.0
+            [ Toolkit.infoRowf "Output" (fun () -> if Volume.muted.Value then "Muted" else Volume.label ())
+              Toolkit.progress 12.0 (fun () -> float Volume.percent.Value / 100.0)
+                  (fun () -> if Volume.muted.Value then t.TextDimColor else t.PrimaryColor)
+              Toolkit.hstack 6.0
+                  [ Toolkit.button "–" Volume.down
+                    Toolkit.button "+" Volume.up
+                    Toolkit.buttonf (fun () -> if Volume.muted.Value then "Unmute" else "Mute") Volume.toggleMute ] ]
+
+    let private appearancePane () =
+        let current = (Toolkit.theme ()).Name
+        Toolkit.vstack 1.0
+            [ yield Toolkit.sectionLabel "Theme"
+              for theme in Theme.allThemes do
+                  let active = theme.Name = current
+                  let name = (if active then "• " else "   ") + theme.Name
+                  yield Toolkit.menuItem (fun () -> active) name (fun () -> applyTheme theme) ]
+
+    let private displayPane () =
         Toolkit.vstack 3.0
-            [ match SystemState.Battery with
-              | Some (pct, st) ->
-                  yield Toolkit.infoRow "Battery" (sprintf "%d%%" pct)
-                  yield Toolkit.infoRow "Status" st
-              | None -> yield Toolkit.infoRow "Power" "AC (no battery)" ]
-
-    let private soundPane () : Widget =
-        dynamic (fun () ->
-            Volume.revision.Value |> ignore  // re-render on volume change
-            let t = Toolkit.theme ()
-            Toolkit.vstack 6.0
-                [ Toolkit.infoRow "Output" (if Volume.Muted then "Muted" else sprintf "%d%%" Volume.Percent)
-                  progressBar (float Volume.Percent / 100.0) (if Volume.Muted then t.TextDimColor else t.PrimaryColor)
-                  rowSpaced 6.0
-                      [ Toolkit.button "–" Volume.down
-                        Toolkit.button "+" Volume.up
-                        Toolkit.button (if Volume.Muted then "Unmute" else "Mute") Volume.toggleMute ] ])
-
-    let private appearancePane () : Widget =
-        dynamic (fun () ->
-            let cur = (Toolkit.theme ()).Name
-            Toolkit.vstack 1.0
-                [ yield Toolkit.sectionLabel "Theme"
-                  for th in Composit.Shell.Theme.allThemes ->
-                      let active = th.Name = cur
-                      Toolkit.menuItem ("apth:" + th.Name)
-                          (if active then Toolkit.labelBold ("• " + th.Name) else Toolkit.label ("   " + th.Name))
-                          (fun () -> Composit.Shell.Theme.setTheme th) ])
-
-    let private displayPane () : Widget =
-        let (w, h) = SystemState.Resolution
-        Toolkit.vstack 3.0
-            [ Toolkit.infoRow "Resolution" (sprintf "%d × %d" w h)
-              Toolkit.infoRow "Mode" SystemState.DisplayMode
+            [ Toolkit.infoRowf "Resolution" (fun () -> let w, h = SystemState.Resolution.Value in sprintf "%d × %d" w h)
+              Toolkit.infoRowf "Mode" (fun () -> SystemState.DisplayMode.Value)
               Toolkit.infoRow "Outputs" "1 (virtual)" ]
 
-    let private systemPane () : Widget =
-        dynamic (fun () ->
-            let (rw, rh) = SystemState.Resolution
-            Toolkit.vstack 3.0
-                [ Toolkit.infoRow "Host" SystemState.Hostname
-                  Toolkit.infoRow "Compositor" "Composit 0.1"
-                  Toolkit.infoRow "Engine" ".NET 10 · F# · io_uring"
-                  Toolkit.infoRow "Display" (sprintf "%d×%d · %s" rw rh SystemState.DisplayMode)
-                  Toolkit.infoRow "Windows" (string SystemState.WindowCount)
-                  Toolkit.infoRow "Uptime" (SystemMonitor.formatUptime SystemMonitor.stats.Value.Uptime) ])
+    let private systemPane () =
+        Toolkit.vstack 3.0
+            [ Toolkit.infoRow "Host" SystemState.Hostname
+              Toolkit.infoRow "Compositor" "Composit 0.1"
+              Toolkit.infoRow "Engine" ".NET 10 · F# · io_uring"
+              Toolkit.infoRowf "Display" (fun () ->
+                  let w, h = SystemState.Resolution.Value
+                  sprintf "%d×%d · %s" w h SystemState.DisplayMode.Value)
+              Toolkit.infoRowf "Windows" (fun () -> string SystemState.WindowCount.Value)
+              Toolkit.infoRowf "Uptime" (fun () -> SystemMonitor.formatUptime SystemMonitor.stats.Value.Uptime) ]
 
-    let private tab (i: int) (name: string) (onSelect: unit -> unit) : Widget =
-        Toolkit.taskButton ("settab" + name) name (activeTab.Value = i)
-            (fun () -> activeTab.Value <- i; onSelect ())
+    let private tab i name onSelect =
+        Toolkit.taskButtonf (fun () -> name) (fun () -> activeTab.Value = i)
+            (fun () -> setTab i; onSelect ())
 
-    let view () : Widget =
-        dynamic (fun () ->
-            Toolkit.vstack 8.0
-                [ rowSpaced 3.0
-                      [ tab 0 "Network" ignore
-                        tab 1 "Sound" Volume.refresh
-                        tab 2 "Theme" ignore
-                        tab 3 "Display" ignore
-                        tab 4 "Power" ignore
-                        tab 5 "System" ignore ]
-                  Toolkit.separator
-                  (match activeTab.Value with
-                   | 0 -> networkPane ()
-                   | 1 -> soundPane ()
-                   | 2 -> appearancePane ()
-                   | 3 -> displayPane ()
-                   | 4 -> powerPane ()
-                   | _ -> systemPane ()) ])
+    let view () =
+        Toolkit.vstack 8.0
+            [ Toolkit.hstack 3.0
+                  [ tab 0 "Network" ignore
+                    tab 1 "Sound" Volume.refresh
+                    tab 2 "Theme" ignore
+                    tab 3 "Display" ignore
+                    tab 4 "Power" ignore
+                    tab 5 "System" ignore ]
+              Toolkit.separator ()
+              switchBy (fun () -> activeTab.Value) id (function
+                  | 0 -> networkPane ()
+                  | 1 -> soundPane ()
+                  | 2 -> appearancePane ()
+                  | 3 -> displayPane ()
+                  | 4 -> powerPane ()
+                  | _ -> systemPane ()) ]
 
 let createSystemSettingsWindow x y =
-    { Title = "System Settings"
-      X = x; Y = y
-      Width = 460; Height = 300
-      Visible = true
-      Builder = fun () -> dynamic SystemSettings.view
-      NeedsRedraw = true
-      DecorationTheme = None }
-
-// =============================================================================
-// About Box
-// =============================================================================
+    createWindow "System Settings" x y 460 300 (fun () -> padding 8.0 (SystemSettings.view ()))
 
 module AboutBox =
     let view () =
-        let t = Theme.currentUiTheme()
-        box t.PanelBg (
-            pad 16.0 (
-                columnSpaced 12.0 [
-                    center (textBoldStyled 18.0 t.TextColor "Composit")
-                    center (textStyled 12.0 t.TextDimColor "F# Wayland Compositor")
-                    divider
-                    beosPanel (
-                        columnSpaced 6.0 [
-                            textStyled 12.0 t.TextColor "Version 0.1"
-                            textStyled 12.0 t.TextColor "Built with .NET 10 and F#"
-                            textStyled 12.0 t.TextDimColor "Renderer: Software rasterizer"
-                            textStyled 12.0 t.TextDimColor "Protocols: xdg-shell, layer-shell"
-                        ]
-                    )
-                    divider
-                    center (textStyled 11.0 t.TextDimColor "Copyright 2025 Composit Authors")
-                ]
-            )
-        )
+        let t = Toolkit.theme ()
+        Toolkit.panel
+            (Toolkit.vstack 12.0
+                [ columnA MStart CCenter 4.0
+                      [ Toolkit.textBold 18.0 t.TextColor "Composit"
+                        Toolkit.caption "F# Wayland Compositor" ]
+                  Toolkit.separator ()
+                  Toolkit.group
+                      (Toolkit.vstack 6.0
+                          [ Toolkit.label "Version 0.1"
+                            Toolkit.label "Built with .NET 10 and F#"
+                            Toolkit.caption "Renderer: Software rasterizer"
+                            Toolkit.caption "Protocols: xdg-shell, layer-shell" ])
+                  Toolkit.separator ()
+                  columnA MStart CCenter 0.0 [ Toolkit.caption "Copyright 2025 Composit Authors" ] ])
 
-let createAboutWindow x y =
-    {
-        Title = "About Composit"
-        X = x; Y = y
-        Width = 280; Height = 240
-        Visible = true
-        Builder = fun () -> dynamic AboutBox.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
-
-// =============================================================================
-// Preferences Panel
-// =============================================================================
+let createAboutWindow x y = createWindow "About Composit" x y 280 240 AboutBox.view
 
 module Preferences =
-    open Renderer
+    let private description = function
+        | Theme.Tab -> "Tabbed title bars, 3D bevels"
+        | Theme.FullWidth -> "Dark theme, rounded corners"
+        | Theme.Amber -> "Polished tab, warm gradients"
+        | Theme.Slate -> "Clean Haiku-inspired, accent stripe"
+        | Theme.Neon -> "Dramatic warm glow, radial gradient"
+        | Theme.Motif -> "MWM/CDE bevels, square frames"
+        | Theme.Wm2 -> "Cannam's wm2: vertical tab, monochrome"
 
-    let private selectedTheme = Reactive.signal ((Theme.currentUiTheme()).Name)
+    let private metalOption label variant =
+        Toolkit.taskButtonf (fun () -> label) (fun () -> Theme.currentMotifMetal () = variant)
+            (fun () -> Theme.setMotifMetal variant)
 
-    let private switchTheme (name: string) =
-        let newTheme =
-            match name with
-            | "Modern" -> Theme.modernTheme
-            | "Amber" -> Theme.amberTheme
-            | "Slate" -> Theme.slateTheme
-            | "Neon" -> Theme.neonTheme
-            | "Motif" -> Theme.motifTheme
-            | "wm2" -> Theme.wm2Theme
-            | _ -> Theme.beosTheme
-        Theme.setTheme newTheme
-        Composit.WindowDecorations.syncFromTheme()
-        selectedTheme.Value <- newTheme.Name
-
-    let private themeDescription (name: string) =
-        match name with
-        | "BeOS" -> "Tabbed title bars, 3D bevels"
-        | "Modern" -> "Dark theme, rounded corners"
-        | "Amber" -> "Polished tab, warm gradients"
-        | "Slate" -> "Clean Haiku-inspired, accent stripe"
-        | "Neon" -> "Dramatic warm glow, radial gradient"
-        | "Motif" -> "MWM/CDE bevels, square frames"
-        | "wm2" -> "Cannam's wm2: vertical tab, monochrome"
-        | _ -> ""
-
-    let private selectedMetal = Reactive.signal (Theme.currentMotifMetal())
-
-    let private metalLabel = function
-        | Theme.Pixel -> "Pixel"
-        | Theme.Polish -> "Polish"
-        | Theme.Brushed -> "Brushed"
-        | Theme.Ridged -> "Ridged"
-
-    let private metalDescription = function
-        | Theme.Pixel -> "Original FVWM pixel art"
-        | Theme.Polish -> "subtle per-element dark vignette"
-        | Theme.Brushed -> "cosine-modulated brushed stripes"
-        | Theme.Ridged -> "periodic dark notch lines"
-
-    let private switchMetal (v: Theme.MotifMetalVariant) =
-        Theme.setMotifMetal v
-        selectedMetal.Value <- v
-
-    let private metalOption (v: Theme.MotifMetalVariant) =
-        let hovered = Reactive.signal false
-        dynamic (fun () ->
-            let isSelected = selectedMetal.Value = v
-            let t = Theme.currentUiTheme()
-            let bg =
-                if isSelected then t.PrimaryColor
-                elif hovered.Value then t.SurfaceLight
-                else t.ControlBg
-            let fg = if isSelected then Color.white else t.TextColor
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> switchMetal v)
-                    (box bg
-                        (padXY 8.0 4.0
-                            (textBoldStyled 11.0 fg (metalLabel v))))))
-
-    let private themeOption (name: string) (theme: Theme.Theme) =
-        let hovered = Reactive.signal false
-        dynamic (fun () ->
-            let isSelected = selectedTheme.Value = name
-            let t = Theme.currentUiTheme()
-            let bg =
-                if isSelected then t.PrimaryColor
-                elif hovered.Value then t.SurfaceLight
-                else t.ControlBg
-            let fg = if isSelected then Color.white else t.TextColor
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> switchTheme name)
-                    (box bg
-                        (padXY 12.0 8.0
-                            (rowSpaced 12.0 [
-                                // Theme name
-                                columnSpaced 2.0 [
-                                    textBoldStyled 14.0 fg name
-                                    textStyled 11.0 (if isSelected then Color.rgb 200uy 200uy 200uy else t.TextDimColor)
-                                        (themeDescription name)
-                                ]
-                                // Color swatches
-                                rowSpaced 3.0 [
-                                    colorSwatch theme.DesktopColor
-                                    colorSwatch theme.ActiveTabColor
-                                    colorSwatch theme.PanelBg
-                                    colorSwatch theme.PrimaryColor
-                                ]
-                            ])))))
+    let private themeOption (current: Theme.Theme) (choice: Theme.Theme) =
+        let name = if current.Name = choice.Name then "• " + choice.Name else choice.Name
+        Toolkit.selectedButton (fun () -> current.Name = choice.Name)
+            (padXY 8.0 5.0
+                (Toolkit.hstack 8.0
+                    [ columnA MStart CStart 2.0 [ Toolkit.labelBold name; Toolkit.caption (description choice.TabStyle) ]
+                      Toolkit.hstack 3.0
+                          [ colorSwatch choice.DesktopColor; colorSwatch choice.ActiveTabColor
+                            colorSwatch choice.PanelBg; colorSwatch choice.PrimaryColor ] ]))
+            (fun () -> applyTheme choice)
 
     let view () =
-        let t = Theme.currentUiTheme()
-        box t.PanelBg (
-            pad 12.0 (
-                columnSpaced 10.0 [
-                    textBoldStyled 14.0 t.TextColor "Preferences"
-                    divider
-                    textStyled 12.0 t.TextDimColor "Theme"
-                    columnSpaced 4.0 [
-                        themeOption "BeOS" Theme.beosTheme
-                        themeOption "Modern" Theme.modernTheme
-                        themeOption "Amber" Theme.amberTheme
-                        themeOption "Slate" Theme.slateTheme
-                        themeOption "Neon" Theme.neonTheme
-                        themeOption "Motif" Theme.motifTheme
-                        themeOption "wm2" Theme.wm2Theme
-                    ]
-                    divider
-                    textStyled 12.0 t.TextDimColor "Motif metal (GPU shader)"
-                    rowSpaced 4.0 [
-                        metalOption Theme.Pixel
-                        metalOption Theme.Polish
-                        metalOption Theme.Brushed
-                        metalOption Theme.Ridged
-                    ]
-                    divider
-                    textStyled 12.0 t.TextDimColor "Active Colors"
-                    rowSpaced 6.0 [
-                        columnSpaced 2.0 [
-                            colorSwatch t.DesktopColor
-                            textStyled 9.0 t.TextDimColor "Desktop"
-                        ]
-                        columnSpaced 2.0 [
-                            colorSwatch t.ActiveTabColor
-                            textStyled 9.0 t.TextDimColor "Tab"
-                        ]
-                        columnSpaced 2.0 [
-                            colorSwatch t.PanelBg
-                            textStyled 9.0 t.TextDimColor "Panel"
-                        ]
-                        columnSpaced 2.0 [
-                            colorSwatch t.PrimaryColor
-                            textStyled 9.0 t.TextDimColor "Primary"
-                        ]
-                        columnSpaced 2.0 [
-                            colorSwatch t.ErrorColor
-                            textStyled 9.0 t.TextDimColor "Error"
-                        ]
-                    ]
-                ]
-            )
-        )
+        let t = Toolkit.theme ()
+        let sample name color = columnA MStart CCenter 2.0 [ colorSwatch color; Toolkit.caption name ]
+        Toolkit.panel
+            (Toolkit.vstack 8.0
+                [ Toolkit.heading "Preferences"
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Theme"
+                  Toolkit.vstack 4.0 (List.map (themeOption t) Theme.allThemes)
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Motif metal (GPU shader)"
+                  Toolkit.hstack 4.0
+                      [ metalOption "Pixel" Theme.Pixel
+                        metalOption "Polish" Theme.Polish
+                        metalOption "Brushed" Theme.Brushed
+                        metalOption "Ridged" Theme.Ridged ]
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Active Colors"
+                  Toolkit.hstack 6.0
+                      [ sample "Desktop" t.DesktopColor
+                        sample "Tab" t.ActiveTabColor
+                        sample "Panel" t.PanelBg
+                        sample "Primary" t.PrimaryColor
+                        sample "Error" t.ErrorColor ] ])
 
-let createPreferencesWindow x y =
-    // (Height bumped to fit the Motif metal shader picker row added below the Theme list.)
-    {
-        Title = "Preferences"
-        X = x; Y = y
-        Width = 340; Height = 560
-        Visible = true
-        Builder = fun () -> dynamic Preferences.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
-
-// =============================================================================
-// BeOS Widget Demo
-// =============================================================================
+let createPreferencesWindow x y = createWindow "Preferences" x y 340 560 Preferences.view
 
 module BeOSDemo =
-    open Renderer
+    let private clicks = signal 0
+    let private progress = signal 0.4
+    let private grid = signal true
+    let private aa = signal false
 
-    let private clickCount = Reactive.signal 0
-    let private sliderVal = Reactive.signal 0.4
-    let private checkA = Reactive.signal true
-    let private checkB = Reactive.signal false
-
-    /// BeOS-style checkbox
-    let private beosCheck (label: string) (state: Reactive.Signal<bool>) =
-        let hovered = Reactive.signal false
-        dynamic (fun () ->
-            let t = Theme.currentUiTheme()
-            let isChecked = state.Value
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> state.Value <- not state.Value)
-                    (rowSpaced 6.0 [
-                        // Checkbox square (inset bevel)
-                        box (if hovered.Value then t.MidHighlight else t.Shadow) (
-                            Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
-                                box t.Highlight (
-                                    Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
-                                        sized 12.0 12.0 (
-                                            box t.DocumentBg (
-                                                if isChecked then
-                                                    center (textStyled 10.0 t.TextColor "X")
-                                                else empty
-                                            ))))))
-                        textStyled 12.0 t.TextColor label
-                    ])))
-
-    /// BeOS-style progress bar with bevel inset
-    let private beosProgressBar (progress: float) =
-        let t = Theme.currentUiTheme()
-        let w = 180.0
-        let h = 16.0
-        sizedW w (
-            // Inset frame
-            box t.Shadow (
-                Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
-                    box t.Highlight (
-                        Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
-                            sizedH h (
-                                box t.DocumentBg (
-                                    SizedBox(Some (w * (min 1.0 (max 0.0 progress))), Some h,
-                                        box (Color.rgb 102uy 152uy 203uy) empty)
-                                )))))))
-
-    /// BeOS-style text input (non-functional display)
-    let private beosTextInput (text: string) =
-        let t = Theme.currentUiTheme()
-        box t.Shadow (
-            Padding({ Left = 1.0; Top = 1.0; Right = 0.0; Bottom = 0.0 },
-                box t.Highlight (
-                    Padding({ Left = 0.0; Top = 0.0; Right = 1.0; Bottom = 1.0 },
-                        box t.DocumentBg (
-                            padXY 4.0 3.0 (
-                                textStyled 12.0 t.TextColor text))))))
+    let private check name (state: Signal<bool>) =
+        clickable (fun () -> state.Update not) (Toolkit.toggleRowf name (fun () -> state.Value))
 
     let view () =
-        let t = Theme.currentUiTheme()
-        let clicks = clickCount.Value
-        box t.PanelBg (
-            pad 10.0 (
-                columnSpaced 8.0 [
-                    textBoldStyled 13.0 t.TextColor "Widget Demo"
-                    sizedH 1.0 (box t.Shadow empty)
+        let t = Toolkit.theme ()
+        let tab =
+            match t.TabStyle with
+            | Theme.Tab -> "Tabbed"
+            | Theme.FullWidth -> "Full width"
+            | Theme.Amber -> "Amber"
+            | Theme.Slate -> "Slate"
+            | Theme.Neon -> "Neon"
+            | Theme.Motif -> "Motif"
+            | Theme.Wm2 -> "wm2 (left)"
+        let field w s =
+            Toolkit.width w (Toolkit.frame false t.DocumentBg (padXY 4.0 3.0 (Toolkit.label s)))
+        Toolkit.panel
+            (Toolkit.vstack 8.0
+                [ Toolkit.heading "Widget Demo"
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Buttons"
+                  Toolkit.hstack 6.0
+                      [ Toolkit.button "Click Me" (fun () -> clicks.Update ((+) 1))
+                        Toolkit.button "Reset" (fun () -> clicks.Value <- 0)
+                        Toolkit.frame true t.ControlBg (padXY 12.0 5.0 (Toolkit.dim "Disabled")) ]
+                  Toolkit.dimf (fun () -> sprintf "Clicked: %d times" clicks.Value)
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Checkboxes"
+                  Toolkit.hstack 16.0 [ check "Show grid" grid; check "Antialiasing" aa ]
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Progress"
+                  Toolkit.hstack 0.0 [ Toolkit.width 180.0 (Toolkit.progress 16.0 (fun () -> progress.Value) (fun () -> t.PrimaryColor)) ]
+                  Toolkit.hstack 6.0
+                      [ Toolkit.button "−" (fun () -> progress.Update (fun v -> max 0.0 (v - 0.1)))
+                        Toolkit.labelf (fun () -> sprintf "%.0f%%" (progress.Value * 100.0))
+                        Toolkit.button "+" (fun () -> progress.Update (fun v -> min 1.0 (v + 0.1))) ]
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Text Fields"
+                  Toolkit.hstack 8.0 [ field 120.0 "Hello, Motif!"; field 80.0 "/boot/home" ]
+                  Toolkit.separator ()
+                  Toolkit.sectionLabel "Inset Panel"
+                  Toolkit.group
+                      (Toolkit.vstack 4.0
+                          [ Toolkit.infoRow "Theme:" t.Name
+                            Toolkit.infoRow "Border:" (sprintf "%dpx bevel" t.BorderWidth)
+                            Toolkit.infoRow "Tab:" tab
+                            Toolkit.hstack 4.0
+                                [ Toolkit.label "Colors:"; colorSwatch t.ActiveTabColor
+                                  colorSwatch t.DesktopColor; colorSwatch t.PrimaryColor
+                                  colorSwatch t.ErrorColor; colorSwatch t.SuccessColor ] ]) ])
 
-                    // Raised buttons
-                    textStyled 11.0 t.TextDimColor "Buttons"
-                    rowSpaced 6.0 [
-                        beosButton "Click Me" (fun () -> clickCount.Value <- clicks + 1)
-                        beosButton "Reset" (fun () -> clickCount.Value <- 0)
-                        beosButton "Disabled" (fun () -> ())
-                    ]
-                    textStyled 11.0 t.TextDimColor (sprintf "Clicked: %d times" clicks)
-
-                    sizedH 1.0 (box t.Shadow empty)
-
-                    // Checkboxes
-                    textStyled 11.0 t.TextDimColor "Checkboxes"
-                    rowSpaced 16.0 [
-                        beosCheck "Show grid" checkA
-                        beosCheck "Antialiasing" checkB
-                    ]
-
-                    sizedH 1.0 (box t.Shadow empty)
-
-                    // Progress bar
-                    textStyled 11.0 t.TextDimColor "Progress"
-                    beosProgressBar sliderVal.Value
-                    rowSpaced 6.0 [
-                        beosButton "-" (fun () -> sliderVal.Value <- max 0.0 (sliderVal.Value - 0.1))
-                        textStyled 11.0 t.TextColor (sprintf "%.0f%%" (sliderVal.Value * 100.0))
-                        beosButton "+" (fun () -> sliderVal.Value <- min 1.0 (sliderVal.Value + 0.1))
-                    ]
-
-                    sizedH 1.0 (box t.Shadow empty)
-
-                    // Text inputs
-                    textStyled 11.0 t.TextDimColor "Text Fields"
-                    rowSpaced 8.0 [
-                        sizedW 120.0 (beosTextInput "Hello, Motif!")
-                        sizedW 80.0 (beosTextInput "/boot/home")
-                    ]
-
-                    sizedH 1.0 (box t.Shadow empty)
-
-                    // Inset panel with info
-                    textStyled 11.0 t.TextDimColor "Inset Panel"
-                    beosPanel (
-                        columnSpaced 4.0 [
-                            rowSpaced 8.0 [
-                                textStyled 11.0 t.TextColor "Theme:"
-                                textBoldStyled 11.0 t.PrimaryColor t.Name
-                            ]
-                            rowSpaced 8.0 [
-                                textStyled 11.0 t.TextColor "Border:"
-                                textStyled 11.0 t.TextColor (sprintf "%dpx bevel" t.BorderWidth)
-                            ]
-                            rowSpaced 8.0 [
-                                textStyled 11.0 t.TextColor "Tab:"
-                                textStyled 11.0 t.TextColor (match t.TabStyle with Theme.Tab -> "Tabbed" | Theme.FullWidth -> "Full width" | Theme.Amber -> "Amber" | Theme.Slate -> "Slate" | Theme.Neon -> "Neon" | Theme.Motif -> "Motif" | Theme.Wm2 -> "wm2 (left)")
-                            ]
-                            rowSpaced 4.0 [
-                                textStyled 11.0 t.TextColor "Colors:"
-                                colorSwatch t.ActiveTabColor
-                                colorSwatch t.DesktopColor
-                                colorSwatch t.PrimaryColor
-                                colorSwatch t.ErrorColor
-                                colorSwatch t.SuccessColor
-                            ]
-                        ]
-                    )
-                ]
-            )
-        )
-
-let createBeOSDemoWindow x y =
-    {
-        Title = "Widget Demo"
-        X = x; Y = y
-        Width = 340; Height = 500
-        Visible = true
-        Builder = fun () -> dynamic BeOSDemo.view
-        NeedsRedraw = true
-        DecorationTheme = None
-    }
+let createBeOSDemoWindow x y = createWindow "Widget Demo" x y 340 500 BeOSDemo.view
