@@ -1,9 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Composit.Core: the pure compositor — event loop, render, Wayland protocol,
+  <!-- Rbt.Composit.Core: the pure compositor — event loop, render, Wayland protocol,
        input plumbing, the Desktop/* protocol handlers, streaming. It has NO
        reference to ../freedesktop, so the desktop/session services (portals,
        secrets, notifications, polkit...) cannot leak into the core — they live in
-       the entry exe (Composit.fsproj) and hook in via Composit.Desktop.Ports +
+       the entry exe (Rbt.Composit.fsproj) and hook in via Composit.Desktop.Ports +
        run's injected sessionInit. The one D-Bus dependency is ../dbus for
        src/Logind.fs: seat ownership (which device fds we get, and when we must
        let go of them for a VT switch) is a property of the backend itself, not of

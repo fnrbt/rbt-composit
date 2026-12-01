@@ -11,7 +11,7 @@
 # on a machine without passwordless sudo.
 #
 # Intended to be wrapped in a unit:
-#   systemd-run --user --unit composit-local ~/Dev/composit/scripts/run-local.sh --theme wm2
+#   systemd-run --user --unit composit-local ~/Dev/rbt-composit/scripts/run-local.sh --theme wm2
 set -u
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VT="/dev/$(cat /sys/class/tty/tty0/active)"
@@ -29,4 +29,4 @@ sudo -n python3 "$DIR/scripts/vt-mode.py" "$VT" graphics 2>/dev/null \
 restore() { sudo -n python3 "$DIR/scripts/vt-mode.py" "$VT" text 2>/dev/null; }
 trap restore EXIT
 
-"$DIR/bin/Release/net10.0/Composit" "$@"
+"${COMPOSIT_EXE:-$DIR/bin/Release/net10.0/Rbt.Composit}" "$@"

@@ -1,9 +1,6 @@
-/// Entry point for the Composit desktop session (the runnable exe).
-///
-/// This is the ONLY place the compositor binary touches D-Bus: it injects a
-/// session hook into Composit.Core's `run`. The core (Composit.Program.run)
-/// never references D-Bus — that boundary is now enforced by the assembly
-/// split (Composit.Core.fsproj has no ../dbus / ../freedesktop reference).
+/// Entry point for the Rbt.Composit desktop session (the runnable exe).
+/// It injects the desktop services into Composit.Program.run; only the
+/// executable references freedesktop. Rbt.Composit.Core uses D-Bus for logind.
 module Composit.Main
 
 open Composit.EventLoop

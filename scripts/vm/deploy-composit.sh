@@ -16,23 +16,25 @@ REPO="$(cd "$HERE/../.." && pwd)"
 IP="$(vm_ip)"; [ -n "$IP" ] || die "VM '$VM_NAME' has no IP — is it running? (create-vm.sh)"
 log "VM at $IP"
 
-log "publishing Composit (self-contained linux-x64)…"
-cd "$REPO"
-dotnet publish Composit.fsproj -c Release -r linux-x64 --self-contained \
+log "publishing Rbt.Composit (self-contained linux-x64)…"
+stage=$("$REPO/scripts/build-headless-local.sh" --stage-only)
+trap 'rm -rf -- "$stage"' EXIT
+PUB="$stage/publish"
+dotnet publish "$stage/rbt-composit/Rbt.Composit.fsproj" -c Release -r linux-x64 --self-contained \
+    --artifacts-path "$stage/artifacts" -o "$PUB" \
     -p:ErrorOnDuplicatePublishOutputFiles=false >/tmp/composit-publish.log 2>&1 \
     || { tail -30 /tmp/composit-publish.log; die "publish failed"; }
-PUB="$REPO/bin/Release/net10.0/linux-x64/publish"
-[ -x "$PUB/Composit" ] || die "publish output missing $PUB/Composit"
+[ -x "$PUB/Rbt.Composit" ] || die "publish output missing $PUB/Rbt.Composit"
 
 log "waiting for ssh…"
 IP="$(wait_for_ssh 60)" || die "VM not reachable over ssh"
 
 log "rsync → $VM_USER@$IP:composit/"
-# Keep run-vm.sh (installed by cloud-init); replace everything else.
-rsync -az --delete --exclude 'run-vm.sh' --exclude '*.pdb' \
+# Update the launcher too, including on VMs created before the executable rename.
+rsync -az --delete --exclude '*.pdb' \
     -e "ssh -o StrictHostKeyChecking=no -i $SSH_KEY" \
-    "$PUB/" "$VM_USER@$IP:composit/"
-vm_ssh "chmod +x ~/composit/Composit ~/composit/run-vm.sh"
+    "$PUB/" "$HERE/run-vm.sh" "$VM_USER@$IP:composit/"
+vm_ssh "chmod +x ~/composit/Rbt.Composit ~/composit/run-vm.sh"
 
 log "installing portal descriptors (xdg-desktop-portal routing)…"
 vm_scp "$REPO/config/composit.portal" "$VM_USER@$IP:/tmp/composit.portal"

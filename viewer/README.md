@@ -48,4 +48,4 @@ npm run build    # tsup → dist/{index.js (ESM), index.cjs, index.global.js (II
 ```
 
 Consume from another repo via a file dependency, e.g. in `package.json`:
-`"@composit/desktop-viewer": "file:../composit/viewer"`.
+`"@composit/desktop-viewer": "file:../rbt-composit/viewer"`.

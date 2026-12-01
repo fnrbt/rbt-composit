@@ -1,4 +1,17 @@
-# Composit - F# Wayland Compositor
+# Rbt.Composit - F# Wayland Compositor
+
+## Building with the pinned dependencies
+
+From the checkout, `dll=$(scripts/build-headless-local.sh)` stages the current
+source and the pinned revisions from sibling repositories in `/tmp`, builds
+`Rbt.Composit.fsproj` in Release, and prints the path to `Rbt.Composit.dll`.
+Use `dotnet "$dll" --headless` or `scripts/record-wisp.py --composit "$dll"`.
+For a different build, `stage=$(scripts/build-headless-local.sh --stage-only)`
+prints the workspace path instead. Build from `$stage/rbt-composit` and use
+`--artifacts-path "$stage/artifacts"` to isolate the two projects' intermediates.
+
+For Docker, run `COMPOSIT_BUILD_CONTEXT=$(scripts/build-headless-local.sh --stage-only) docker compose up --build`
+so the build sees the same pinned sibling projects, not the host workspace.
 
 ## Running locally on the laptop panel (DRM seat)
 
@@ -11,13 +24,13 @@ coordinates VT switching. So the one thing that matters is *which session it run
 session of your own on tty3, with its own `XDG_SESSION_ID`):
 
 ```bash
-dotnet build -c Release
+dll=$(scripts/build-headless-local.sh)
 # from a login shell on the VT you want the compositor on (loginctl list-sessions):
 systemctl --user reset-failed composit-local 2>/dev/null
 systemd-run --user --unit composit-local \
   -p StandardOutput=file:/tmp/composit-local.log -p StandardError=file:/tmp/composit-local.log \
-  --working-directory=$HOME/Dev/composit \
-  $HOME/Dev/composit/scripts/run-local.sh --theme wm2 --test-control-port 9100
+  --working-directory=$HOME/Dev/rbt-composit -E COMPOSIT_EXE="${dll%.dll}" \
+  $HOME/Dev/rbt-composit/scripts/run-local.sh --theme wm2 --test-control-port 9100
 systemd-run --user --unit composit-foot -E WAYLAND_DISPLAY=wayland-0 -E XDG_RUNTIME_DIR=/run/user/1000 foot
 ```
 
@@ -57,10 +70,12 @@ The AI server (`ssh ai`, user `will`) has different FFmpeg library versions than
 
 ```bash
 # Build
-dotnet publish -c Release -r linux-x64 --self-contained
+stage=$(scripts/build-headless-local.sh --stage-only)
+dotnet publish "$stage/rbt-composit/Rbt.Composit.fsproj" -c Release -r linux-x64 --self-contained \
+  --artifacts-path "$stage/artifacts" -o "$stage/publish"
 
 # Sync (exclude the native helper - it must be built on target)
-rsync -az --exclude '*.pdb' --exclude 'publish/' --exclude 'libcomposit_ffmpeg.so' bin/Release/net10.0/linux-x64/ ai:~/composit/
+rsync -az --exclude '*.pdb' --exclude 'libcomposit_ffmpeg.so' "$stage/publish/" ai:~/composit/
 
 # Recompile native FFmpeg helper on AI server (links against server's libswscale.so.7)
 ssh ai 'cc -shared -o ~/composit/libcomposit_ffmpeg.so -fPIC ~/composit/src/ffmpeg_helpers.c -lavcodec -lavutil -lswscale'
@@ -82,7 +97,7 @@ ssh ai 'systemctl --user status composit'
 ssh ai 'tail -f /tmp/composit.log'
 ```
 
-The service unit is at `~/.config/systemd/user/composit.service`. Linger is enabled so it starts at boot without login.
+The service unit is at `~/.config/systemd/user/composit.service`. Update its `ExecStart` executable to `Rbt.Composit` in the same install directory (keep the existing arguments) and run `systemctl --user daemon-reload` before restarting. The service name and install path are unchanged.
 
 ### Web client via Wand
 
@@ -112,7 +127,7 @@ convert /tmp/composit-screenshot.png -resize 1280x720 -quality 85 /tmp/composit-
 
 - **Encoder**: H.264, tried in order: NVENC GL-direct (zero-copy from the compositing FBO) → NVENC/CUDA → h264_vaapi (Intel iGPU, via `composit_vaapi_*` helpers in `src/ffmpeg_helpers.c`) → libx264/FFmpeg CPU fallback. `COMPOSIT_ENCODER=nvenc|vaapi|cpu` forces one for testing. All output Annex B.
 - **Display backends**: DRM/KMS with GLES-direct scanout (GBM surface + EGL context shared with the compositing GL backend; first frame mode-sets, then async page flips with completion events on the event loop), falling back to CPU dumb-buffer mode-setting if EGL fails, falling back to headless if no DRM master/connector. `--headless` forces headless.
-- **DRM testing**: `Composit --qemu-drm-test` boots an Alpine VM (virtio-gpu, kms_swrast GLES) and verifies real scanout via QMP screendumps in `qemu-work/screenshots/`. Needs `dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl -p:ErrorOnDuplicatePublishOutputFiles=false` first.
+- **DRM testing**: `Rbt.Composit --qemu-drm-test` boots an Alpine VM (virtio-gpu, kms_swrast GLES) and verifies real scanout via QMP screendumps in `qemu-work/screenshots/`. In the staged checkout, run `dotnet publish Rbt.Composit.fsproj -c Release -r linux-musl-x64 --self-contained --artifacts-path "$stage/artifacts" -o publish-musl -p:ErrorOnDuplicatePublishOutputFiles=false` first.
 - **Streaming**: WebSocket server on port 9001, binary frames with 6-byte header (type, keyframe flag, timestamp) + NAL data
 - **Web client**: Converts Annex B → AVCC format in JS, uses WebCodecs `avc1` decoder with AVCDecoderConfigurationRecord built from SPS/PPS
 - **Wayland socket**: `/run/user/1002/wayland-0`, shared with containers via volume mount

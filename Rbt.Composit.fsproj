@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Composit (entry exe / "Session"): the desktop session layer. References
-       Composit.Core plus our D-Bus + freedesktop libs, owns [<EntryPoint>], and
+  <!-- Rbt.Composit (entry exe / "Session"): the desktop session layer. References
+       Rbt.Composit.Core plus our D-Bus + freedesktop libs, owns [<EntryPoint>], and
        injects the session hook into Core.run. This is the only place D-Bus is
        referenced. Keeps the native build targets + runtime content so they land
        in the runnable output. -->
@@ -8,14 +8,13 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <AssemblyName>Composit</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="src/Session/Session.fs" />
     <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="Composit.Core.fsproj" />
+    <ProjectReference Include="Rbt.Composit.Core.fsproj" />
     <ProjectReference Include="../event_loop/EventLoop.fsproj" />
     <ProjectReference Include="../dbus/Dbus.fsproj" />
     <ProjectReference Include="../freedesktop/Freedesktop.fsproj" />

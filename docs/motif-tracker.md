@@ -25,7 +25,7 @@ Outputs go to `test-results/motif/`:
 The fixture path is:
 
 ```sh
-bin/Debug/net10.0/Composit \
+bin/Debug/net10.0/Rbt.Composit \
   --render-decoration-fixture test-results/motif/fvwm3-actual.ppm \
   --fixture-width 460 \
   --fixture-height 273 \
@@ -86,7 +86,7 @@ These numbers are expected to be bad at this point. They are the baseline for re
 Generated with:
 
 ```sh
-dotnet build -nr:false && node tools/motif-compare.mjs
+dotnet build Rbt.Composit.fsproj -nr:false && node tools/motif-compare.mjs
 ```
 
 | Reference | Mismatched / Masked | Mismatch | Avg Delta | Max Delta |

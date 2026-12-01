@@ -8,6 +8,6 @@
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../Composit.Core.fsproj" />
+    <ProjectReference Include="../Rbt.Composit.Core.fsproj" />
   </ItemGroup>
 </Project>
