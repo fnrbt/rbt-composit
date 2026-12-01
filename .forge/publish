@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Build and publish the Linux compositor archive to the Forge NuGet registry."""
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
+import uuid
+
+PACKAGE = 'Rbt.Composit.LinuxX64'
+root = Path(__file__).resolve().parent.parent
+version = os.environ['FORGE_VERSION']
+source = os.environ['FORGE_PACKAGE_SOURCE']
+key = json.loads(os.environ['FORGE_PACKAGE_API_KEYS'])[PACKAGE]
+sha = os.environ['FORGE_SOURCE_SHA']
+
+with tempfile.TemporaryDirectory(prefix='composit-publish-') as directory:
+    result = subprocess.run(['bash', str(root / 'scripts/pack-release.sh'), version, directory],
+                            cwd=root, check=True, text=True, stdout=subprocess.PIPE)
+    package = Path(result.stdout.strip())
+    with urllib.request.urlopen(urllib.request.Request(source, headers={'Accept': 'application/json'}), timeout=30) as response:
+        index = json.load(response)
+    endpoint = None
+    for resource in index.get('resources', []):
+        types = resource.get('@type', [])
+        if isinstance(types, str):
+            types = [types]
+        if any(str(t).split('/', 1)[0] == 'PackagePublish' for t in types) and resource.get('@id'):
+            endpoint = urllib.parse.urljoin(source, resource['@id'])
+            break
+    if not endpoint:
+        raise SystemExit('NuGet service index has no PackagePublish resource')
+    url = urllib.parse.urlsplit(endpoint)
+    if url.scheme not in ('http', 'https'):
+        raise SystemExit('Unsupported NuGet publish endpoint scheme')
+    boundary = '----ForgePackage' + uuid.uuid4().hex
+    start = (f'--{boundary}\r\nContent-Disposition: form-data; name="package"; filename="{package.name}"\r\n'
+             'Content-Type: application/octet-stream\r\n\r\n').encode()
+    end = f'\r\n--{boundary}--\r\n'.encode()
+    connection = (http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection)(url.netloc, timeout=300)
+    path = urllib.parse.urlunsplit(('', '', url.path or '/', url.query, ''))
+    connection.putrequest('PUT', path)
+    connection.putheader('Content-Type', f'multipart/form-data; boundary={boundary}')
+    connection.putheader('Content-Length', str(len(start) + package.stat().st_size + len(end)))
+    connection.putheader('X-NuGet-ApiKey', key)
+    connection.putheader('X-Forge-Source-Sha', sha)
+    connection.putheader('X-Forge-Version-Mode', 'explicit')
+    connection.endheaders()
+    connection.send(start)
+    with package.open('rb') as contents:
+        while chunk := contents.read(1024 * 1024):
+            connection.send(chunk)
+    connection.send(end)
+    response = connection.getresponse()
+    detail = response.read(4096).decode('utf-8', errors='replace')
+    if response.status == 409:
+        print(f'{package.name} is already published (409); no-op')
+    elif not 200 <= response.status < 300:
+        raise SystemExit(f'Publish failed with HTTP {response.status}: {detail}')
+    else:
+        print(f'Published {package.name}')
+    connection.close()

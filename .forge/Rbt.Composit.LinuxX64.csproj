@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageId>Rbt.Composit.LinuxX64</PackageId>
+    <Authors>Rbt</Authors>
+    <Description>Self-contained Linux x86-64 Composit Wayland desktop compositor archive.</Description>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(ReleaseArchive)" Pack="true" PackagePath="tools/" />
+  </ItemGroup>
+</Project>
