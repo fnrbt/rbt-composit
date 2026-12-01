@@ -25,6 +25,20 @@ Both builds need read access to the Forge NuGet registry for the Rbt renderer pa
 Compose mounts `~/.nuget/NuGet/NuGet.Config` only during the build; set `COMPOSIT_NUGET_CONFIG`
 to use a different build credential. Do not copy credentials into the staged checkout.
 
+## Linux release archive
+
+Build with `bash scripts/build-release.sh v1.0.0 /path/to/output`. The build
+requires the .NET 10 SDK, a C compiler, pkg-config, and FFmpeg development
+packages for libavcodec, libavutil and libswscale. The archive contains a
+self-contained linux-x64 executable, the streaming helper and Noto Sans font.
+Extract it and run `./Rbt.Composit` from a logind-controlled VT, or use
+`./Rbt.Composit --headless --software-render` for a software-rendered server.
+No .NET runtime installation is needed. Linux system libraries are still
+required: libc, libstdc++, libgcc, ICU/globalization dependencies as applicable,
+libdrm, libgbm, EGL/Mesa, libinput and libudev for a DRM seat; streaming also
+requires FFmpeg libraries matching the build and libopus. Hardware encoding,
+Xwayland and desktop integration require their respective system components.
+
 ## Running locally on the laptop panel (DRM seat)
 
 The compositor takes control of its **logind session** (`src/Logind.fs`): logind opens
