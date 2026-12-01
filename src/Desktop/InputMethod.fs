@@ -5,7 +5,7 @@
 ///   text_input enable+focus  -> input_method.activate + done   (in Compositor.textInputEnable)
 ///   input_method commit       -> text_input.commit_string/preedit_string + done   (here)
 /// Registered via CompositorState.InputMethodDispatch. Requests are decoded by the
-/// XML-generated Composit.WlProtocol; text_input events use Compositor's Events encoders.
+/// XML-generated Rbt.Wayland.WlProtocol; text_input events use Compositor's Events encoders.
 ///
 /// MVP: commit_string + preedit relay. Keyboard grab / input popup are accepted but not
 /// yet driven (a real IME like fcitx5 also needs key forwarding through the grab).
@@ -50,36 +50,36 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
     let span = System.ReadOnlySpan<byte>(payload, off, payload.Length - off)
     match client.Objects.TryFind objectId with
     | Some InputMethodManager ->
-        match Composit.WlProtocol.decodeZwpInputMethodManagerV2Request span (int opcode) with
-        | Some (Composit.WlProtocol.ZwpInputMethodManagerV2Request.GetInputMethod(seat, imId)) ->
+        match Rbt.Wayland.WlProtocol.decodeZwpInputMethodManagerV2Request span (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodManagerV2Request.GetInputMethod(seat, imId)) ->
             let im = { WlInputMethod.Id = imId; OwnerClientFd = client.Fd; PendingCommit = None; PendingPreedit = None; GrabId = None }
             client.Objects <- client.Objects.Add(imId, InputMethodObj im)
             match state.ActiveInputMethod with
             | Some _ ->  // one IME per seat already bound: this one is unavailable
-                client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodV2Unavailable (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) imId
+                client.SendOffset <- client.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodV2Unavailable (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) imId
             | None ->
                 state.ActiveInputMethod <- Some im
                 printfn "[input-method] get_input_method -> %d (seat=%d)" imId seat
-        | Some Composit.WlProtocol.ZwpInputMethodManagerV2Request.Destroy -> retireObject client objectId
+        | Some Rbt.Wayland.WlProtocol.ZwpInputMethodManagerV2Request.Destroy -> retireObject client objectId
         | None -> ()
     | Some (InputMethodObj im) ->
-        match Composit.WlProtocol.decodeZwpInputMethodV2Request span (int opcode) with
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.CommitString text) -> im.PendingCommit <- Some text
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.SetPreeditString(text, b, e)) -> im.PendingPreedit <- Some(text, b, e)
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.DeleteSurroundingText _) -> ()  // MVP: not relayed
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.Commit _serial) -> commitToTextInput state im
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.GetInputPopupSurface(id, _surface)) -> client.Objects <- client.Objects.Add(id, InputPopupSurfaceObj)
-        | Some (Composit.WlProtocol.ZwpInputMethodV2Request.GrabKeyboard kbd) ->
+        match Rbt.Wayland.WlProtocol.decodeZwpInputMethodV2Request span (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.CommitString text) -> im.PendingCommit <- Some text
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.SetPreeditString(text, b, e)) -> im.PendingPreedit <- Some(text, b, e)
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.DeleteSurroundingText _) -> ()  // MVP: not relayed
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.Commit _serial) -> commitToTextInput state im
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.GetInputPopupSurface(id, _surface)) -> client.Objects <- client.Objects.Add(id, InputPopupSurfaceObj)
+        | Some (Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.GrabKeyboard kbd) ->
             client.Objects <- client.Objects.Add(kbd, InputMethodKeyboardGrabObj)
             im.GrabId <- Some kbd
             // Send the xkb keymap (+ repeat info) so the IME can interpret keycodes.
             let fd, size = createKeymapFd ()
             if fd >= 0 then
-                client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Keymap (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 1u fd size
+                client.SendOffset <- client.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodKeyboardGrabV2Keymap (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 1u fd size
                 client.FdsToSend.Enqueue(fd)
-                client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2RepeatInfo (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 25 600
+                client.SendOffset <- client.SendOffset + Rbt.Wayland.WlProtocol.encodeZwpInputMethodKeyboardGrabV2RepeatInfo (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 25 600
             printfn "[input-method] grab_keyboard -> %d" kbd
-        | Some Composit.WlProtocol.ZwpInputMethodV2Request.Destroy ->
+        | Some Rbt.Wayland.WlProtocol.ZwpInputMethodV2Request.Destroy ->
             retireObject client objectId
             match state.ActiveInputMethod with
             | Some a when obj.ReferenceEquals(a, im) -> state.ActiveInputMethod <- None
@@ -92,24 +92,24 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
         retireObject client objectId
     | Some InputPopupSurfaceObj when opcode = 0us -> retireObject client objectId
     | Some VirtualKeyboardManager ->
-        match Composit.WlProtocol.decodeZwpVirtualKeyboardManagerV1Request span (int opcode) with
-        | Some (Composit.WlProtocol.ZwpVirtualKeyboardManagerV1Request.CreateVirtualKeyboard(_seat, id)) ->
+        match Rbt.Wayland.WlProtocol.decodeZwpVirtualKeyboardManagerV1Request span (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpVirtualKeyboardManagerV1Request.CreateVirtualKeyboard(_seat, id)) ->
             client.Objects <- client.Objects.Add(id, VirtualKeyboardObj)
         | None -> ()
     | Some VirtualKeyboardObj ->
         // injected key/modifier events are queued for the main loop to deliver to the
         // focused surface (we keep our own keymap, so the client's keymap fd is dropped).
-        match Composit.WlProtocol.decodeZwpVirtualKeyboardV1Request span (int opcode) with
-        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Key(time, key, st)) -> state.PendingVirtualInput.Enqueue(VKey(time, key, st = 1u))
-        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Modifiers(dep, lat, lck, grp)) -> state.PendingVirtualInput.Enqueue(VMods(dep, lat, lck, grp))
-        | Some (Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Keymap(_format, _fd, size)) ->
+        match Rbt.Wayland.WlProtocol.decodeZwpVirtualKeyboardV1Request span (int opcode) with
+        | Some (Rbt.Wayland.WlProtocol.ZwpVirtualKeyboardV1Request.Key(time, key, st)) -> state.PendingVirtualInput.Enqueue(VKey(time, key, st = 1u))
+        | Some (Rbt.Wayland.WlProtocol.ZwpVirtualKeyboardV1Request.Modifiers(dep, lat, lck, grp)) -> state.PendingVirtualInput.Enqueue(VMods(dep, lat, lck, grp))
+        | Some (Rbt.Wayland.WlProtocol.ZwpVirtualKeyboardV1Request.Keymap(_format, _fd, size)) ->
             // keep the client's keymap so the main loop can forward it to the focused
             // surface (lets wtype etc. map their custom keycodes correctly).
             if client.ReceivedFds.Count > 0 then
                 let realFd = client.ReceivedFds.Dequeue()
                 (match state.VirtualKeymap with Some (old, _) -> Native.close old |> ignore | None -> ())
                 state.VirtualKeymap <- Some (realFd, size)
-        | Some Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy -> retireObject client objectId
+        | Some Rbt.Wayland.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy -> retireObject client objectId
         | None -> ()
     | _ -> ()
 

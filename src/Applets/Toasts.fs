@@ -1,13 +1,9 @@
-/// Notifications — transient toasts (top-right overlay) PLUS a persistent
-/// notification center and a do-not-disturb mode. State lives here (no render
-/// deps); Program.fs draws the active toasts into the scene each frame, the
-/// shell hangs `centerView` off a panel popup, and Composit.Session pushes
-/// notifications in via `push` (on the compositor's event-loop thread, same
-/// thread as the render tick — so no locking is needed).
+/// Transient notifications and retained notification-center history.
+/// The compositor's event-loop thread owns notification state and drawing.
 module Composit.Applets.Toasts
 
-open Composit.Ui.Widget
-open Composit.Ui.Reactive
+open Wisp.Layout
+open Wisp.Reactive
 
 type Toast =
     { Id: int
@@ -28,13 +24,17 @@ let private maxHistory = 50
 let width = 320
 
 let private nowMs () = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+let private ageTick = signal (nowMs () / 60000L)
+let tickClock () = ageTick.Value <- nowMs () / 60000L
 
 /// Do-not-disturb: when on, `push` still records to history but shows no toast.
 let dnd = signal false
 /// Bumped whenever the history set changes, so views re-render. Public so the
 /// panel badge can subscribe to the count.
 let revision = signal 0
-let private historyRev = revision
+
+/// Notifies the host of new visible toasts even before an overlay exists.
+let mutable onActiveChanged: unit -> unit = ignore
 
 /// Fired when DND is toggled by the user (so the session can persist it).
 let mutable onDndChanged : bool -> unit = ignore
@@ -50,10 +50,11 @@ let push (appName: string) (summary: string) (body: string) =
     let t = { Id = id; AppName = appName; Summary = summary; Body = body; AtMs = now; ExpiresAtMs = now + ttlMs }
     history.Insert(0, t)
     while history.Count > maxHistory do history.RemoveAt(history.Count - 1)
-    historyRev.Value <- historyRev.Value + 1
+    revision.Value <- revision.Peek() + 1
     if not dnd.Value then
         active.Add t
         while active.Count > maxVisible do active.RemoveAt 0
+        onActiveChanged ()
 
 /// Drop expired toasts; returns true if the set changed.
 let tick () : bool =
@@ -70,10 +71,12 @@ let activeToasts () = List.ofSeq active
 /// Notification-center state.
 let historyCount () = history.Count
 let clearHistory () =
-    history.Clear()
-    historyRev.Value <- historyRev.Value + 1
+    if history.Count > 0 then
+        history.Clear()
+        revision.Value <- revision.Peek() + 1
 
 let private agoText (atMs: int64) =
+    ageTick.Value |> ignore
     let secs = (nowMs () - atMs) / 1000L
     if secs < 60L then "just now"
     elif secs < 3600L then sprintf "%dm ago" (secs / 60L)
@@ -81,42 +84,41 @@ let private agoText (atMs: int64) =
     else sprintf "%dd ago" (secs / 86400L)
 
 /// One toast, in native theme style (raised panel, bold summary + dim body).
-let view (t: Toast) : Widget =
-    let title = if System.String.IsNullOrWhiteSpace t.Summary then t.AppName else t.Summary
-    sizedW (float width)
-        (Toolkit.frame true (Toolkit.theme ()).PanelBg
-            (pad 10.0
-                (Toolkit.vstack 3.0
-                    [ yield Toolkit.labelBold title
-                      if not (System.String.IsNullOrWhiteSpace t.Body) then yield Toolkit.dim t.Body ])))
+let view (t: Toast) =
+    dyn Toolkit.theme (fun () ->
+        let title = if System.String.IsNullOrWhiteSpace t.Summary then t.AppName else t.Summary
+        Toolkit.width (float width)
+            (Toolkit.frame true (Toolkit.theme ()).PanelBg
+                (padding 10.0
+                    (Toolkit.vstack 3.0
+                        [ yield Toolkit.paragraphBold title
+                          if not (System.String.IsNullOrWhiteSpace t.Body) then yield Toolkit.paragraphDim t.Body ]))))
 
 /// One history row in the notification center (app · time, summary, body).
-let private historyRow (t: Toast) : Widget =
+let private historyRow (t: Toast) =
     let title = if System.String.IsNullOrWhiteSpace t.Summary then t.AppName else t.Summary
+    let dim = (Toolkit.theme ()).TextDimColor
     Toolkit.frame true (Toolkit.theme ()).PanelBg
-        (pad 8.0
+        (padding 8.0
             (Toolkit.vstack 2.0
-                [ yield Toolkit.caption (sprintf "%s · %s" t.AppName (agoText t.AtMs))
-                  yield Toolkit.labelBold title
-                  if not (System.String.IsNullOrWhiteSpace t.Body) then yield Toolkit.dim t.Body ]))
+                [ yield Toolkit.textf 11.0 dim false (fun () -> sprintf "%s · %s" t.AppName (agoText t.AtMs))
+                  yield Toolkit.paragraphBold title
+                  if not (System.String.IsNullOrWhiteSpace t.Body) then yield Toolkit.paragraphDim t.Body ]))
 
 let private centerScroll = signal 0.0
 
-/// The notification center: header (DND toggle + clear) over the history list.
-/// Hung off a panel popup window by the shell.
-let centerView () : Widget =
-    dynamic (fun () ->
-        historyRev.Value |> ignore  // re-render when the history changes
-        let items =
-            if history.Count = 0 then [ pad 12.0 (Toolkit.dim "No notifications") ]
-            else [ for t in history -> historyRow t ]
-        Toolkit.vstack 4.0
-            [ rowSpaced 8.0
-                  [ Toolkit.labelBold "Notifications"
-                    Toolkit.toolButton "dnd"
-                        ((if dnd.Value then Toolkit.label else Toolkit.dim) (if dnd.Value then "DND on" else "DND off"))
-                        toggleDnd
-                    Toolkit.toolButton "clr" (Toolkit.dim "Clear") clearHistory ]
-              Toolkit.separator
-              sizedH 320.0
-                  (scrollWith false true (signal 0.0) centerScroll (Toolkit.vstack 4.0 items)) ])
+/// The notification center: persistent keyed rows below the DND and clear actions.
+let centerView () =
+    let hasHistory () = revision.Value |> ignore; history.Count > 0
+    let items () = revision.Value |> ignore; List.ofSeq history
+    let rows =
+        Toolkit.vstack 0.0
+            [ show (fun () -> not (hasHistory ())) (fun () -> padding 12.0 (Toolkit.dim "No notifications"))
+              forEachCol 4.0 CStretch items (fun t -> t.Id) historyRow ]
+    Toolkit.vstack 4.0
+        [ Toolkit.hstack 8.0
+              [ Toolkit.labelBold "Notifications"
+                Toolkit.toolButton (Toolkit.labelf (fun () -> if dnd.Value then "DND on" else "DND off")) toggleDnd
+                Toolkit.toolButton (Toolkit.dim "Clear") (fun () -> centerScroll.Value <- 0.0; clearHistory ()) ]
+          Toolkit.separator ()
+          expanded 1 (Toolkit.scroll centerScroll rows) ]

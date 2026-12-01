@@ -4,8 +4,8 @@ module Composit.Output
 
 open System
 open System.Buffers
-open Composit.WlCore
-open Composit.EventLoop
+open Rbt.EventLoop.WlCore
+open Rbt.EventLoop.EventLoop
 
 /// Output mode (resolution + refresh rate)
 [<Struct>]

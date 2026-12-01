@@ -1,7 +1,7 @@
 open System
 open System.Runtime.InteropServices
 open Composit.Compositor
-open Renderer
+open Rbt.Renderer
 
 let equal expected actual =
     if expected <> actual then failwithf "expected %A, got %A" expected actual

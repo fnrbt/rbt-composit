@@ -1,8 +1,8 @@
 /// Composit.Session — the in-process desktop session layer.
 ///
 /// Runs INSIDE the compositor process, on the compositor's own io_uring event
-/// loop, and wires the freedesktop services (Composit.Freedesktop, over our
-/// Composit.Dbus) into the compositor through Composit.Desktop.Ports. This is
+/// loop, and wires the freedesktop services (Rbt.Freedesktop, over our
+/// Rbt.Dbus) into the compositor through Composit.Desktop.Ports. This is
 /// the "desktop component" that drives the compositor core: portals/session-
 /// lock/idle/notifications all have to live in-process (a separate process
 /// could only talk to the compositor as a Wayland client), so they hang off
@@ -12,10 +12,10 @@
 /// running standalone (the Ports defaults apply).
 module Composit.Session
 
-open Composit.EventLoop
-open Composit.Dbus.Types
-open Composit.Dbus.Connection
-open Composit.Freedesktop
+open Rbt.EventLoop.EventLoop
+open Rbt.Dbus.Types
+open Rbt.Dbus.Connection
+open Rbt.Freedesktop
 
 #nowarn "9"
 
@@ -248,16 +248,17 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
         // (best-effort; before going async so we can use the blocking calls).
         (try
             let nm = NetworkManager.status system
-            Composit.Applets.SystemState.NetworkState <- NetworkManager.stateText nm.State
-            Composit.Applets.SystemState.PrimaryKind <- nm.PrimaryType
-            Composit.Applets.SystemState.Connections <-
-                nm.Active |> List.map (fun a -> ({ Name = a.Id; Kind = a.Type }: Composit.Applets.SystemState.NetConn))
+            Wisp.Reactive.batch (fun () ->
+                Composit.Applets.SystemState.NetworkState.Value <- NetworkManager.stateText nm.State
+                Composit.Applets.SystemState.PrimaryKind.Value <- nm.PrimaryType
+                Composit.Applets.SystemState.Connections.Value <-
+                    nm.Active |> List.map (fun a -> ({ Name = a.Id; Kind = a.Type }: Composit.Applets.SystemState.NetConn)))
             printfn "[session] network: %s (%s), %d active" (NetworkManager.stateText nm.State) nm.PrimaryType nm.Active.Length
          with ex -> printfn "[session] NetworkManager query failed: %s" ex.Message)
         (try
             let bat = UPower.battery system
             if bat.Present then
-                Composit.Applets.SystemState.Battery <- Some(bat.Percent, UPower.stateText bat.State)
+                Composit.Applets.SystemState.Battery.Value <- Some(bat.Percent, UPower.stateText bat.State)
                 printfn "[session] battery: %d%% (%s)" bat.Percent (UPower.stateText bat.State)
          with ex -> printfn "[session] UPower query failed: %s" ex.Message)
         // org.freedesktop.RealtimeKit1 — grant audio threads RT scheduling

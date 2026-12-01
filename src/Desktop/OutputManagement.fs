@@ -3,7 +3,7 @@ module Composit.Desktop.OutputManagement
 
 open Composit.Compositor
 
-module W = Composit.WlProtocol
+module W = Rbt.Wayland.WlProtocol
 
 let private space (client: Client) =
     System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)

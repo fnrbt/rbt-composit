@@ -1,52 +1,57 @@
 /// Render UI apps using renderer library
 module Composit.Shell.Render
 
-open Renderer
+open Rbt.Renderer
 open Composit.Shell.Apps
 
-/// Render an app window to a DrawContext, returning commands
-let renderAppWindowToCmds (window: AppWindow) : Cmd list =
-    let widget = window.Builder()
-    Clear (Theme.currentUiTheme()).SurfaceColor
-    :: Composit.Ui.Render.buildCmds widget (float window.Width) (float window.Height)
-
-/// Shared raster backend for built-in window rendering (avoids per-frame allocation)
 let private sharedRaster = Raster.create()
 
-/// Cached framebuffers keyed by window title
-let private fbCache = System.Collections.Generic.Dictionary<string, Framebuffer>()
+let layoutRoot (root: Wisp.Layout.Element) width height =
+    root.Layout(Wisp.Layout.BoxConstraints.tightWH (float width) (float height))
+    Wisp.Layout.flushLayout ()
 
-/// Render an app window to a Framebuffer, using cache when clean
+let renderRoot (root: Wisp.Layout.Element) width height background =
+    layoutRoot root width height
+    sharedRaster.Init width height
+    sharedRaster.Submit (Clear background :: root.Paint(0.0, 0.0))
+    sharedRaster.Finish()
+
+/// Cache by window identity, not title: titles need not be unique or immutable.
+let private fbCache = System.Collections.Generic.Dictionary<AppWindow, Framebuffer>(HashIdentity.Reference)
+
 let renderAppWindowToFramebuffer (window: AppWindow) : Framebuffer =
-    if not window.NeedsRedraw then
-        match fbCache.TryGetValue(window.Title) with
-        | true, fb -> fb
-        | _ ->
-            // First render — allocate framebuffer
-            let cmds = renderAppWindowToCmds window
-            sharedRaster.Init window.Width window.Height
-            sharedRaster.Submit cmds
-            let fb = sharedRaster.Finish()
-            fbCache.[window.Title] <- fb
-            fb
-    else
-        let cmds = renderAppWindowToCmds window
-        match fbCache.TryGetValue(window.Title) with
-        | true, fb when fb.W = window.Width && fb.H = window.Height ->
-            // Reuse cached framebuffer — zero allocation
+    match fbCache.TryGetValue window with
+    | true, fb when not window.NeedsRedraw && fb.W = window.Width && fb.H = window.Height -> fb
+    | cached, fb ->
+        layoutRoot window.Root window.Width window.Height
+        if cached && fb.W = window.Width && fb.H = window.Height then
             sharedRaster.InitInto fb
-            sharedRaster.Submit cmds
-            sharedRaster.Finish() |> ignore
-            window.NeedsRedraw <- false
-            fb
-        | _ ->
-            // Size changed or first render — allocate new
+        else
             sharedRaster.Init window.Width window.Height
-            sharedRaster.Submit cmds
-            let fb = sharedRaster.Finish()
-            fbCache.[window.Title] <- fb
-            window.NeedsRedraw <- false
-            fb
+        let bg = (Theme.currentUiTheme()).SurfaceColor
+        sharedRaster.Submit (Clear bg :: window.Root.Paint(0.0, 0.0))
+        let result = sharedRaster.Finish()
+        fbCache.[window] <- result
+        window.NeedsRedraw <- false
+        result
+
+
+/// Drop invalidation callbacks and queued layout boundaries before disposing an owner.
+let detachRoot (root: Wisp.Layout.Element) =
+    root.OnInvalidate <- None
+    let rec belongsToRoot (element: Wisp.Layout.Element) =
+        if obj.ReferenceEquals(element, root) then true
+        else
+            match element.Parent with
+            | Some parent -> belongsToRoot parent
+            | None -> false
+    Wisp.Layout.Scheduler.Dirty.RemoveWhere(fun element -> belongsToRoot element) |> ignore
+
+let disposeWindows (windows: AppWindow list) =
+    for window in windows do
+        detachRoot window.Root
+        window.Dispose()
+    fbCache.Clear()
 
 /// State for managing built-in app windows
 type AppWindowManager() =
@@ -54,30 +59,15 @@ type AppWindowManager() =
 
     /// Add a window
     member _.AddWindow(window: AppWindow) =
+        window.Root.OnInvalidate <- Some (fun () -> window.NeedsRedraw <- true)
         windows <- window :: windows
 
     /// Get all windows
     member _.Windows = windows
 
-    /// Tick the time-driven built-in apps. Driven by a 1 Hz event-loop timer (not
-    /// once per composite), and only the windows whose *displayed* text actually
-    /// moved are marked dirty — the panel clock is HH:mm, so it changes once a
-    /// minute, while the clock face (HH:mm:ss) and the system monitor change every
-    /// second. Returns true when something needs repainting.
+    /// Update time-driven data; retained bindings invalidate their owning window.
     member _.Tick() : bool =
         Clock.tick()
         SystemMonitor.tick()
-        let panelBefore = DesktopPanel.panelState.ClockText.Value
-        DesktopPanel.tickClock()
-        let panelChanged = DesktopPanel.panelState.ClockText.Value <> panelBefore
-        let mutable dirty = false
-        for w in windows do
-            let needs =
-                match w.Title with
-                | "Clock" | "System Monitor" -> w.Visible
-                | "Panel" -> w.Visible && panelChanged
-                | _ -> false
-            if needs then
-                w.NeedsRedraw <- true
-                dirty <- true
-        dirty
+        DesktopPanel.tickClock() |> ignore
+        windows |> List.exists (fun w -> w.Visible && w.NeedsRedraw)

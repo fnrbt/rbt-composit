@@ -6,32 +6,51 @@ module Composit.Applets.FileChooser
 
 open System
 open System.IO
-open Composit.Ui.Widget
-open Composit.Ui.Reactive
+open Wisp.Layout
+open Wisp.Reactive
 
 let mutable Visible = false
-let mutable private title = "Open File"
-let mutable private saveMode = false
-let mutable private suggestedName = "untitled"
+let private title = signal "Open File"
+let private saveMode = signal false
+let private suggestedName = signal "untitled"
 let private home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
 let private cwd = signal home
 let private selected = signal ""
 let private scroll = signal 0.0
+type private Entry = { Path: string; Name: string; IsDirectory: bool }
+let private listing = signal ([]: Entry list)
 let mutable private onResult : string list option -> unit = ignore
 
-/// The dialog isn't in the per-frame redraw set, so state changes mark it dirty
-/// through this hook (set by the compositor when it creates the host window).
+// The host owns window visibility; Wisp invalidates the retained dialog content.
 let mutable private markDirty : unit -> unit = ignore
 
-/// Open the dialog. `save` switches the action button to "Save"; `name` is the
-/// suggested filename for save mode. `cont` gets the chosen URIs (None = cancel).
+let private entries path =
+    try
+        [ match Directory.GetParent path with
+          | null -> ()
+          | parent -> yield { Path = parent.FullName; Name = "../"; IsDirectory = true }
+          for dir in Directory.GetDirectories path |> Array.sort do
+              yield { Path = dir; Name = Path.GetFileName dir + "/"; IsDirectory = true }
+          for file in Directory.GetFiles path |> Array.sort do
+              yield { Path = file; Name = Path.GetFileName file; IsDirectory = false } ]
+    with
+    | :? IOException | :? UnauthorizedAccessException -> []
+
+let private navigate path =
+    batch (fun () ->
+        cwd.Value <- path
+        selected.Value <- ""
+        scroll.Value <- 0.0
+        listing.Value <- entries path)
+
+/// Open the dialog with a continuation for the picked file URIs.
 let openDialog (titl: string) (save: bool) (name: string) (cont: string list option -> unit) =
-    title <- titl
-    saveMode <- save
-    suggestedName <- (if String.IsNullOrEmpty name then "untitled" else name)
     onResult <- cont
-    selected.Value <- ""
-    cwd.Value <- home
+    batch (fun () ->
+        title.Value <- titl
+        saveMode.Value <- save
+        suggestedName.Value <- if String.IsNullOrEmpty name then "untitled" else name
+        navigate home)
     Visible <- true
     markDirty ()
 
@@ -47,44 +66,28 @@ let private finish (result: string list option) =
 let private toUri (path: string) = "file://" + Uri.EscapeDataString(path).Replace("%2F", "/")
 
 let private confirm () =
-    if saveMode then finish (Some [ toUri (Path.Combine(cwd.Value, suggestedName)) ])
-    elif selected.Value <> "" then finish (Some [ toUri selected.Value ])
-    else ()
+    if saveMode.Peek() then finish (Some [ toUri (Path.Combine(cwd.Peek(), suggestedName.Peek())) ])
+    elif selected.Peek() <> "" then finish (Some [ toUri (selected.Peek()) ])
 
-let private navigate (path: string) = cwd.Value <- path; selected.Value <- ""; markDirty ()
-
-let private entries () : (string * bool) list =
-    try
-        let dirs = Directory.GetDirectories cwd.Value |> Array.sort |> Array.map (fun d -> d, true)
-        let files = Directory.GetFiles cwd.Value |> Array.sort |> Array.map (fun f -> f, false)
-        Array.append dirs files |> Array.toList
-    with _ -> []
-
-let view () : Widget =
-    dynamic (fun () ->
-        let t = Toolkit.theme ()
-        let parent = try Some(Directory.GetParent(cwd.Value).FullName) with _ -> None
-        let row (path: string, isDir: bool) =
-            let name = Path.GetFileName path + (if isDir then "/" else "")
-            let isSel = (not isDir) && selected.Value = path
-            let label = if isSel then Toolkit.labelBold name else Toolkit.label name
-            clickable (fun () -> if isDir then navigate path else (selected.Value <- path; markDirty ())) label
-        Toolkit.frame true t.PanelBg
-            (pad 10.0 (sizedW 460.0
-                (Toolkit.vstack 6.0
-                    [ Toolkit.heading title
-                      Toolkit.dim cwd.Value
-                      Toolkit.separator
-                      sizedH 280.0
-                          (scrollWith false true (signal 0.0) scroll
-                              (Toolkit.vstack 1.0
-                                  [ match parent with
-                                    | Some p -> yield clickable (fun () -> navigate p) (Toolkit.label "../")
-                                    | None -> ()
-                                    yield! (entries () |> List.map row) ]))
-                      Toolkit.separator
-                      (if saveMode then Toolkit.infoRow "Name" suggestedName
-                       else Toolkit.infoRow "Selected" (if selected.Value = "" then "—" else Path.GetFileName selected.Value))
-                      Toolkit.hstack 8.0
-                          [ Toolkit.button "Cancel" (fun () -> finish None)
-                            Toolkit.buttonAccent (if saveMode then "Save" else "Open") confirm ] ]))))
+let view () =
+    let row entry =
+        Toolkit.menuItem (fun () -> not entry.IsDirectory && selected.Value = entry.Path) entry.Name
+            (fun () -> if entry.IsDirectory then navigate entry.Path else selected.Value <- entry.Path)
+    let list = forEachCol 1.0 CStretch (fun () -> listing.Value) id row
+    let selection =
+        switchBy (fun () -> saveMode.Value) id (fun save ->
+            if save then Toolkit.infoRowf "Name" (fun () -> suggestedName.Value)
+            else Toolkit.infoRowf "Selected" (fun () ->
+                let path = selected.Value
+                if path = "" then "—" else Path.GetFileName path))
+    Toolkit.panel
+        (Toolkit.vstack 6.0
+            [ Toolkit.headingf (fun () -> title.Value)
+              Toolkit.dimf (fun () -> cwd.Value)
+              Toolkit.separator ()
+              expanded 1 (Toolkit.scroll scroll list)
+              Toolkit.separator ()
+              selection
+              Toolkit.hstack 8.0
+                  [ Toolkit.button "Cancel" (fun () -> finish None)
+                    Toolkit.buttonAccentf (fun () -> if saveMode.Value then "Save" else "Open") confirm ] ])

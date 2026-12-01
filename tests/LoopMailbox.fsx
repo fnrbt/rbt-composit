@@ -1,6 +1,6 @@
 open System
 open System.Threading.Tasks
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 open Composit.LoopMailbox
 
 let run () =
