@@ -31,6 +31,10 @@ Build with `bash scripts/build-release.sh v1.0.0 /path/to/output`. The build
 requires the .NET 10 SDK, a C compiler, pkg-config, and FFmpeg development
 packages for libavcodec, libavutil and libswscale. The archive contains a
 self-contained linux-x64 executable, the streaming helper and Noto Sans font.
+For a NuGet-distributable archive, run
+`bash scripts/pack-release.sh v1.0.0 /path/to/output`; the
+`Rbt.Composit.LinuxX64` package contains the tarball under `tools/`. Extract
+the tarball from the package before running it.
 Extract it and run `./Rbt.Composit` from a logind-controlled VT, or use
 `./Rbt.Composit --headless --software-render` for a software-rendered server.
 No .NET runtime installation is needed. Linux system libraries are still

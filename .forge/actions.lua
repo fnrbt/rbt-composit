@@ -1,17 +1,17 @@
 return {
     select = function(ctx)
         if string.match(ctx.ref_name, "^refs/tags/v%d+%.%d+%.%d+[%w%.%-]*$") then
-            return { "release" }
+            return { "publish" }
         end
         return {}
     end,
-    release = function(ctx)
-        local version = assert(string.match(ctx.ref_name, "^refs/tags/(v%d+%.%d+%.%d+[%w%.%-]*)$"))
+    publish = function(_)
         return {
-            output = "release",
-            base = "set -euo pipefail; bash scripts/build-release.sh " .. version .. " /workspace/build-output",
+            output = "package",
+            base = "set -euo pipefail; python3 .forge/publish",
             packages = {
                 read = { { registry = "41021897", ecosystem = "nuget" } },
+                publish = { { registry = "41021897", ecosystem = "nuget", mode = "explicit", prefix = "Rbt.Composit.LinuxX64" } },
             },
         }
     end,
