@@ -104,22 +104,94 @@ module private WsFrame =
 // WebSocket Client
 // ============================================================================
 
+/// Bounded, ordered per-viewer output. The writer never holds its queue lock during I/O.
+type OutboundWriter(stream: Stream, close: unit -> unit, requestKeyframe: unit -> unit,
+                    maxFrames: int, maxBytes: int) as this =
+    let gate = obj()
+    let queue = System.Collections.Generic.Queue<byte[]>()
+    let mutable bytes = 0
+    let mutable count = 0
+    let mutable active = true
+    let mutable writing = false
+    let mutable hasKeyframe = false
+
+    let rec drain () =
+        let next =
+            lock gate (fun () ->
+                if active && queue.Count > 0 then Some (queue.Dequeue())
+                else
+                    writing <- false
+                    None)
+        match next with
+        | None -> ()
+        | Some frame ->
+            try
+                stream.Write(frame, 0, frame.Length)
+                lock gate (fun () ->
+                    bytes <- bytes - frame.Length
+                    count <- count - 1)
+                drain ()
+            with _ -> this.Stop()
+
+    member _.PendingFrames = lock gate (fun () -> count)
+    member _.Active = lock gate (fun () -> active)
+
+    member _.Stop() =
+        let shouldClose =
+            lock gate (fun () ->
+                if not active then false
+                else
+                    active <- false
+                    queue.Clear()
+                    true)
+        if shouldClose then
+            ThreadPool.QueueUserWorkItem(fun _ -> try close() with _ -> ()) |> ignore
+
+    /// Video drops invalidate subsequent delta frames until a new IDR is queued.
+    member _.Enqueue(frame: byte[], video: bool, keyframe: bool) =
+        let mutable request = false
+        let mutable stop = false
+        lock gate (fun () ->
+            if active then
+                if video && not keyframe && not hasKeyframe then ()
+                elif count >= maxFrames || frame.Length > maxBytes - bytes then
+                    if video && frame.Length <= maxBytes then
+                        hasKeyframe <- false
+                        request <- true
+                    else
+                        // Control messages cannot be silently lost; an oversized video
+                        // frame can never fit and cannot recover by requesting another IDR.
+                        stop <- true
+                else
+                    if video && keyframe then hasKeyframe <- true
+                    queue.Enqueue(frame)
+                    count <- count + 1
+                    bytes <- bytes + frame.Length
+                    if not writing then
+                        writing <- true
+                        ThreadPool.QueueUserWorkItem(fun _ -> drain()) |> ignore)
+        if request then requestKeyframe()
+        if stop then this.Stop()
+
+    member _.ResetVideo() =
+        lock gate (fun () -> hasKeyframe <- false)
+
+// ============================================================================
+// WebSocket Client
+// ============================================================================
+
 type private WsClient = {
     Socket: TcpClient
     Stream: Stream
-    mutable Active: bool
+    Writer: OutboundWriter
     mutable AllKeyframes: bool
     mutable BitmapFallback: bool
-    /// A client must receive a keyframe (IDR) before any P-frame, or its decoder can't start
-    /// and spam-requests keyframes. False until the first keyframe is sent to it.
-    mutable HasKeyframe: bool
     mutable KeyframeRequestWindowStart: int64
     mutable KeyframeRequestCount: int
     /// Set once this client negotiates WebRTC (sent an SDP offer over the WS).
     /// The WS then carries only signaling/input for it — video goes over RTP, so
     /// SendFrame skips it to avoid double-sending the H.264 elementary stream.
     mutable WebRtc: bool
-    Lock: obj
 }
 
 // ============================================================================
@@ -132,10 +204,12 @@ type WsServer(port: int, webContent: string) =
         l.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true)
         l
     let clients = System.Collections.Concurrent.ConcurrentBag<WsClient>()
+    let connections = System.Collections.Concurrent.ConcurrentDictionary<TcpClient, byte>()
     let inputQueue = System.Collections.Concurrent.ConcurrentQueue<InputMessage>()
     let mutable running = false
     let mutable acceptThread: Thread option = None
-    let mutable keyframeNeeded = false
+    let mutable keyframeNeeded = 0
+    let requestKeyframe () = Interlocked.Exchange(&keyframeNeeded, 1) |> ignore
     let mutable cursorResendNeeded = false
     /// WebRTC signaling hook: given an inbound text message (JSON SDP offer),
     /// returns an optional reply (JSON answer). Wired by Program.fs to the
@@ -260,19 +334,17 @@ type WsServer(port: int, webContent: string) =
                     stream.Write(responseBytes, 0, responseBytes.Length)
                     stream.Flush()
 
-                    // Set write timeout to prevent blocking the compositor if client stalls
-                    tcp.SendTimeout <- 100  // 100ms max write time
+                    tcp.SendTimeout <- 1000
+                    let writer = OutboundWriter(stream, (fun () -> tcp.Close()), requestKeyframe, 8, 64 * 1024 * 1024)
                     let client = {
                         Socket = tcp
                         Stream = stream
-                        Active = true
+                        Writer = writer
                         AllKeyframes = false
                         BitmapFallback = false
-                        HasKeyframe = false
                         KeyframeRequestWindowStart = 0L
                         KeyframeRequestCount = 0
                         WebRtc = false
-                        Lock = obj()
                     }
                     // NB: not added to the broadcast list yet — handleWsClient does that
                     // only after the first frame authenticates (so no video leaks pre-auth).
@@ -408,11 +480,11 @@ type WsServer(port: int, webContent: string) =
             try client.Socket.Close() with _ -> ()
         else
         clients.Add(client)
-        keyframeNeeded <- true
+        requestKeyframe()
         cursorResendNeeded <- true  // re-send the current cursor to the new client
         printfn "[ws] Client authenticated + connected from %A" client.Socket.Client.RemoteEndPoint
         try
-            while client.Active && running do
+            while client.Writer.Active && running do
                 match WsFrame.readFrame client.Stream with
                 | Some (opcode, payload) ->
                     match opcode with
@@ -426,14 +498,17 @@ type WsServer(port: int, webContent: string) =
                             if client.KeyframeRequestCount >= 3 && not client.AllKeyframes then
                                 client.AllKeyframes <- true
                                 printfn "[ws] Compatibility all-keyframes=true (repeated keyframe requests)"
-                            keyframeNeeded <- true
+                            requestKeyframe()
                             printfn "[ws] Keyframe requested by client"
                         elif payload.[0] = 0x07uy && payload.Length >= 2 then
                             client.AllKeyframes <- payload.[1] <> 0uy
-                            keyframeNeeded <- true
+                            requestKeyframe()
                             printfn "[ws] Compatibility all-keyframes=%b" client.AllKeyframes
                         elif payload.[0] = 0x08uy && payload.Length >= 2 then
                             client.BitmapFallback <- payload.[1] <> 0uy
+                            if not client.BitmapFallback then
+                                client.Writer.ResetVideo()
+                                requestKeyframe()
                             printfn "[ws] Bitmap fallback=%b" client.BitmapFallback
                         else
                             match parseInputMessage payload payload.Length with
@@ -448,23 +523,21 @@ type WsServer(port: int, webContent: string) =
                             client.WebRtc <- true
                             let bytes = Encoding.UTF8.GetBytes(reply)
                             let frame = WsFrame.buildFrame WsFrame.OpText bytes 0 bytes.Length
-                            lock client.Lock (fun () ->
-                                try client.Stream.Write(frame, 0, frame.Length) with _ -> ())
+                            client.Writer.Enqueue(frame, false, false)
                         | None -> ()
                     | WsFrame.OpClose ->
-                        client.Active <- false
+                        client.Writer.Stop()
                     | WsFrame.OpPing ->
                         let pong = WsFrame.buildFrame WsFrame.OpPong payload 0 payload.Length
-                        lock client.Lock (fun () ->
-                            try client.Stream.Write(pong, 0, pong.Length) with _ -> ())
+                        client.Writer.Enqueue(pong, false, false)
                     | _ -> ()
                 | None ->
-                    client.Active <- false
+                    client.Writer.Stop()
         with _ ->
-            client.Active <- false
+            client.Writer.Stop()
 
         printfn "[ws] Client disconnected"
-        try client.Socket.Close() with _ -> ()
+        client.Writer.Stop()
 
     /// Accept loop
     let acceptLoop () =
@@ -472,7 +545,14 @@ type WsServer(port: int, webContent: string) =
             try
                 if listener.Pending() then
                     let tcp = listener.AcceptTcpClient()
-                    ThreadPool.QueueUserWorkItem(fun _ -> handleConnection tcp) |> ignore
+                    connections.TryAdd(tcp, 0uy) |> ignore
+                    ThreadPool.QueueUserWorkItem(fun _ ->
+                        try
+                            if running then handleConnection tcp
+                            else tcp.Close()
+                        finally
+                            let mutable ignored = 0uy
+                            connections.TryRemove(tcp, &ignored) |> ignore) |> ignore
                 else
                     Thread.Sleep(10)
             with ex ->
@@ -500,7 +580,7 @@ type WsServer(port: int, webContent: string) =
 
     /// Any active (non-WebRTC) WS client currently connected — used to decide
     /// whether the encoder needs to run at all.
-    member _.HasClients = clients |> Seq.exists (fun c -> c.Active && not c.WebRtc)
+    member _.HasClients = clients |> Seq.exists (fun c -> c.Writer.Active && not c.WebRtc)
 
     /// Feed input bytes from a WebRTC DataChannel (same wire format as WS input
     /// frames) into the input queue.
@@ -522,15 +602,8 @@ type WsServer(port: int, webContent: string) =
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msgLen
 
             for client in clients do
-                // Skip P-frames for a client that hasn't received its first keyframe yet.
-                if isKeyframe then client.HasKeyframe <- true
-                if client.Active && not client.WebRtc && not client.BitmapFallback && client.HasKeyframe then
-                    lock client.Lock (fun () ->
-                        try
-                            client.Stream.Write(frame, 0, frame.Length)
-                        with ex ->
-                            printfn "[ws] Write failed (%d bytes): %s" frame.Length ex.Message
-                            client.Active <- false)
+                if client.Writer.Active && not client.WebRtc && not client.BitmapFallback then
+                    client.Writer.Enqueue(frame, true, isKeyframe)
 
     /// Send a raw RGBA framebuffer to clients that requested bitmap fallback.
     /// Wire format: [0x02, width:u16le, height:u16le, timestamp:u32le, rgba...].
@@ -559,13 +632,8 @@ type WsServer(port: int, webContent: string) =
 
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
-                if client.Active && client.BitmapFallback then
-                    lock client.Lock (fun () ->
-                        try
-                            client.Stream.Write(frame, 0, frame.Length)
-                        with ex ->
-                            printfn "[ws] Bitmap write failed (%d bytes): %s" frame.Length ex.Message
-                            client.Active <- false)
+                if client.Writer.Active && client.BitmapFallback then
+                    client.Writer.Enqueue(frame, false, false)
 
     /// Send a cursor shape update to all connected WebSocket clients.
     /// Wire format: [0x01, shape] where shape is wp_cursor_shape enum value (0=hidden, 255=default)
@@ -575,10 +643,8 @@ type WsServer(port: int, webContent: string) =
             let msg = [| 0x01uy; shape |]
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
-                if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                if client.Writer.Active then
+                    client.Writer.Enqueue(frame, false, false)
 
     /// Send a custom cursor image (the app's cursor surface) to all clients.
     /// Wire format: [0x04, w:u16le, h:u16le, hotX:u16le, hotY:u16le, ...RGBA]. w=0 means none.
@@ -594,10 +660,8 @@ type WsServer(port: int, webContent: string) =
             if rgba.Length > 0 then Buffer.BlockCopy(rgba, 0, msg, 9, rgba.Length)
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
-                if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                if client.Writer.Active then
+                    client.Writer.Enqueue(frame, false, false)
 
     /// True (once) after a client connects, so the compositor re-sends the current cursor.
     member _.ConsumeCursorResend() =
@@ -617,10 +681,8 @@ type WsServer(port: int, webContent: string) =
             BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(3, 2), uint16 (max 0 y))
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
-                if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                if client.Writer.Active then
+                    client.Writer.Enqueue(frame, false, false)
 
     /// Send clipboard text to web clients (desktop→browser).
     /// Wire format: [0x09, len:u32le, utf8 text].
@@ -634,10 +696,8 @@ type WsServer(port: int, webContent: string) =
             if tb.Length > 0 then Buffer.BlockCopy(tb, 0, msg, 5, tb.Length)
             let frame = WsFrame.buildFrame WsFrame.OpBinary msg 0 msg.Length
             for client in clients do
-                if client.Active then
-                    lock client.Lock (fun () ->
-                        try client.Stream.Write(frame, 0, frame.Length)
-                        with _ -> client.Active <- false)
+                if client.Writer.Active then
+                    client.Writer.Enqueue(frame, false, false)
 
     /// Poll for input messages from WebSocket clients
     member _.PollInput() : InputMessage list =
@@ -651,28 +711,25 @@ type WsServer(port: int, webContent: string) =
     member _.ClientCount =
         let mutable count = 0
         for c in clients do
-            if c.Active then count <- count + 1
+            if c.Writer.Active then count <- count + 1
         count
 
     /// Check and consume keyframe request (new client connected and needs a keyframe)
     member _.ConsumeKeyframeRequest() =
-        if keyframeNeeded then
-            keyframeNeeded <- false
-            true
-        else false
+        Interlocked.Exchange(&keyframeNeeded, 0) <> 0
 
     /// Some browser decoders fail on delta frames. This exposes a compatibility mode
     /// requested by those clients so the compositor can force IDR frames until they leave.
     member _.NeedsAllKeyframes =
         let mutable needed = false
         for c in clients do
-            if c.Active && c.AllKeyframes then needed <- true
+            if c.Writer.Active && c.AllKeyframes then needed <- true
         needed
 
     member _.NeedsBitmapFallback =
         let mutable needed = false
         for c in clients do
-            if c.Active && c.BitmapFallback then needed <- true
+            if c.Writer.Active && c.BitmapFallback then needed <- true
         needed
 
     interface IDisposable with
@@ -680,9 +737,8 @@ type WsServer(port: int, webContent: string) =
             running <- false
             try listener.Stop() with _ -> ()
             for c in clients do
-                c.Active <- false
-                try c.Socket.Close() with _ -> ()
-            match acceptThread with
-            | Some t when t.IsAlive -> t.Join(1000) |> ignore
-            | _ -> ()
+                c.Writer.Stop()
+            for connection in connections.Keys do
+                ThreadPool.QueueUserWorkItem(fun _ -> try connection.Close() with _ -> ()) |> ignore
+            // The accept loop is background work; shutdown must not wait for it.
             printfn "[ws] Server stopped"

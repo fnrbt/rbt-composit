@@ -3,7 +3,6 @@
 module Composit.Program
 
 open System
-open System.Buffers.Binary
 open System.Runtime.InteropServices
 open System.Runtime.CompilerServices
 open FSharp.NativeInterop
@@ -37,9 +36,6 @@ module Native =
     extern int read(int fd, nativeint buf, unativeint count)
 
     [<DllImport("libc")>]
-    extern int write(int fd, nativeint buf, unativeint count)
-
-    [<DllImport("libc")>]
     extern nativeint memcpy(nativeint dest, nativeint src, unativeint n)
 
     [<DllImport("libc")>]
@@ -70,31 +66,6 @@ module Native =
             System.BitConverter.ToInt32(buf, 0)
         else 0
 
-    // CMSG helpers for receiving file descriptors
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type Iovec =
-        val mutable iov_base: nativeint
-        val mutable iov_len: unativeint
-
-    [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type Msghdr =
-        val mutable msg_name: nativeint
-        val mutable msg_namelen: uint32
-        val mutable msg_iov: nativeint
-        val mutable msg_iovlen: unativeint
-        val mutable msg_control: nativeint
-        val mutable msg_controllen: unativeint
-        val mutable msg_flags: int
-
-    [<DllImport("libc", EntryPoint = "recvmsg")>]
-    extern int recvmsg(int fd, Msghdr& msg, int flags)
-
-    [<DllImport("libc", EntryPoint = "sendmsg")>]
-    extern int sendmsg(int fd, Msghdr& msg, int flags)
-
-    // Non-blocking flag
-    let MSG_DONTWAIT = 0x40
-
 // ============================================================================
 // Compositor Server
 // ============================================================================
@@ -103,7 +74,7 @@ module Native =
 type GrabMode =
     | NoGrab
     | MoveGrab of toplevel: XdgToplevel * startX: float * startY: float * origX: int * origY: int
-    | ResizeGrab of toplevel: XdgToplevel * startX: float * startY: float * origW: int * origH: int * edges: uint32
+    | ResizeGrab of toplevel: XdgToplevel * startX: float * startY: float * origX: int * origY: int * origW: int * origH: int * edges: uint32
     | AppWindowMoveGrab of window: Composit.Shell.Apps.AppWindow * startX: float * startY: float * origX: int * origY: int
     | AppWindowResizeGrab of window: Composit.Shell.Apps.AppWindow * startX: float * startY: float * origW: int * origH: int * edges: uint32
     | Wm2ButtonGrab of window: Composit.Shell.Apps.SceneWindow * startMs: int64 * deleteArmed: bool
@@ -119,9 +90,11 @@ type Server = {
     mutable Clients: (Client * int * EventLoop.EventSource option) list  // Client, fd, event source
     mutable Running: bool
     mutable FrameCount: uint64
+    LockPresentation: Composit.PresentationBarrier.PresentationBarrier<WlSessionLock>
     /// Event-driven rendering: the main loop only composites when this is set
     /// (see `requestFrame`). Starts true so the first frame is always drawn.
     mutable NeedsFrame: bool
+    mutable FullRepaint: bool
     mutable UseDrm: bool
     mutable LibinputCtx: LibinputContext option
     /// Pointer position (accumulated from relative motion)
@@ -199,75 +172,29 @@ and EncoderBackend =
 /// screen (input, focus/stacking, workspace and theme switches, menus, the lock
 /// curtain, builtin-window repaints) funnels through here, so an idle desktop
 /// costs nothing.
-let inline requestFrame (server: Server) = server.NeedsFrame <- true
+let inline requestFrame (server: Server) =
+    server.NeedsFrame <- true
+    server.FullRepaint <- true
 
-/// Read message from client with possible file descriptors
-let readClientMessage (fd: int) : (byte[] * int * int[]) option =
-    // Buffer for message data
-    let buf = Array.zeroCreate<byte> 4096
-    let controlBuf = Array.zeroCreate<byte> 64
+let private collectDamage (server: Server) =
+    let st = server.CompositorState
+    if st.FrameRequested then
+        server.NeedsFrame <- true
+        server.FullRepaint <- server.FullRepaint || st.FullRepaintRequested
+        st.FrameRequested <- false
+        st.FullRepaintRequested <- false
 
-    use bufPin = fixed buf
-    use controlPin = fixed controlBuf
+let flushClient (client: Client) = WaylandTransport.flushClient client
 
-    let mutable iov = Native.Iovec()
-    iov.iov_base <- NativePtr.toNativeInt bufPin
-    iov.iov_len <- unativeint buf.Length
-
-    use iovPin = fixed &iov
-
-    let mutable msg = Native.Msghdr()
-    msg.msg_iov <- NativePtr.toNativeInt iovPin
-    msg.msg_iovlen <- 1un
-    msg.msg_control <- NativePtr.toNativeInt controlPin
-    msg.msg_controllen <- unativeint controlBuf.Length
-
-    let n = Native.recvmsg(fd, &msg, Native.MSG_DONTWAIT)
-    if n <= 0 then
-        // n = 0 means disconnected, n < 0 means error (including EAGAIN/EWOULDBLOCK for no data)
-        // Return None only for disconnect (n = 0)
-        if n = 0 then None else Some (buf, 0, [||])  // Empty read for EAGAIN
-    else
-        // Check for file descriptor in control message
-        // Multiple fds may be packed in the control buffer
-        let recvFds =
-            if msg.msg_controllen > 0un then
-                // CMSG header: len (8 bytes), level (4), type (4), then data
-                // For SCM_RIGHTS, data is one or more fds (4 bytes each)
-                let cmsgLen = int (NativePtr.read (NativePtr.ofNativeInt<unativeint> msg.msg_control))
-                if cmsgLen >= 20 then  // Header (16) + at least one fd (4)
-                    let dataLen = cmsgLen - 16  // Number of bytes of fd data
-                    let numFds = dataLen / 4
-                    [|
-                        for i in 0 .. numFds - 1 do
-                            let fdPtr = msg.msg_control + nativeint (16 + i * 4)
-                            NativePtr.read (NativePtr.ofNativeInt<int> fdPtr)
-                    |]
-                else [||]
-            else [||]
-
-        Some (buf, n, recvFds)
-
-/// Send data to client
-let sendToClient (fd: int) (data: byte[]) (len: int) =
-    use pin = fixed data
-    Native.write(fd, NativePtr.toNativeInt pin, unativeint len) |> ignore
-
-/// Flush accumulated events in client.SendBuffer and reset offset
-let flushClient (client: Client) =
-    if client.SendOffset > 0 then
-        sendToClient client.Fd client.SendBuffer client.SendOffset
-        client.SendOffset <- 0
-
-/// Ensure pointer focus is on the given surface, sending leave/enter events if needed.
-/// Call before sendPointerButton when a click targets a surface that may not have pointer focus
-/// (e.g., when a dialog appeared under the cursor without mouse movement).
-let ensurePointerFocus (state: CompositorState) (surface: WlSurface) (relX: int) (relY: int) =
-    let needsChange =
-        match state.PointerFocusedSurface with
-        | Some prev -> prev.Id <> surface.Id
-        | None -> true
-    if needsChange then
+/// Change pointer focus for local and remote input; wire ids are connection-local.
+let private setPointerFocus (state: CompositorState) (surface: WlSurface option) (relX: int) (relY: int) =
+    let owner = surface |> Option.bind (findClientForSurface state.Clients)
+    let changed =
+        match state.PointerFocusedSurface, surface with
+        | Some old, Some next -> not (obj.ReferenceEquals(old, next))
+        | None, None -> false
+        | _ -> true
+    if changed then
         match state.PointerFocusedSurface with
         | Some oldSurface ->
             match findClientForSurface state.Clients oldSurface with
@@ -277,49 +204,18 @@ let ensurePointerFocus (state: CompositorState) (surface: WlSurface) (relX: int)
                 flushClient oldClient
             | None -> ()
         | None -> ()
-        match findClientForSurface state.Clients surface with
-        | Some newClient ->
-            sendPointerEnter newClient state surface relX relY
-            sendPointerFrame newClient
-            flushClient newClient
-        | None -> ()
-        state.PointerFocusedSurface <- Some surface
+        state.PointerFocusedSurface <- surface
+        match owner, surface with
+        | Some client, Some next ->
+            sendPointerEnter client state next relX relY
+            sendPointerFrame client
+            flushClient client
+        | _ -> ()
+    owner
 
-/// Send data to client with a file descriptor via SCM_RIGHTS
-let sendToClientWithFd (clientFd: int) (data: byte[]) (len: int) (sendFd: int) =
-    use dataPin = fixed data
-
-    let mutable iov = Native.Iovec()
-    iov.iov_base <- NativePtr.toNativeInt dataPin
-    iov.iov_len <- unativeint len
-
-    use iovPin = fixed &iov
-
-    // Control message buffer: cmsghdr (16 bytes on 64-bit) + fd (4 bytes)
-    // cmsghdr: cmsg_len (8 bytes), cmsg_level (4), cmsg_type (4)
-    let controlBuf = Array.zeroCreate<byte> 24
-    use controlPin = fixed controlBuf
-
-    // Write cmsg_len = 20 (header size 16 + data size 4)
-    BinaryPrimitives.WriteUInt64LittleEndian(Span(controlBuf, 0, 8), 20UL)
-    // Write cmsg_level = SOL_SOCKET = 1
-    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 8, 4), 1)
-    // Write cmsg_type = SCM_RIGHTS = 1
-    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 12, 4), 1)
-    // Write the fd
-    BinaryPrimitives.WriteInt32LittleEndian(Span(controlBuf, 16, 4), sendFd)
-
-    let mutable msg = Native.Msghdr()
-    msg.msg_iov <- NativePtr.toNativeInt iovPin
-    msg.msg_iovlen <- 1un
-    msg.msg_control <- NativePtr.toNativeInt controlPin
-    msg.msg_controllen <- 24un
-
-    Native.sendmsg(clientFd, &msg, 0) |> ignore
-    // Close our copy of the transferred fd: the receiver got a dup via SCM_RIGHTS.
-    // If we keep it open, a pipe's write-end never fully closes, so the reading
-    // end never sees EOF (e.g. clipboard/DnD data transfers hang or never flush).
-    Native.close(sendFd) |> ignore
+/// Establish pointer focus before a button event, even if the pointer hasn't moved.
+let ensurePointerFocus (state: CompositorState) (surface: WlSurface) (relX: int) (relY: int) =
+    setPointerFocus state (Some surface) relX relY |> ignore
 
 /// Save framebuffer as PPM (easily converted to PNG)
 let saveFramebufferAsPpm (path: string) (fb: byte[]) (width: int) (height: int) =
@@ -568,9 +464,6 @@ let drawLayerSurfaces (fbPixels: Span<uint32>) (width: int) (height: int) (serve
 // Skia Scene Graph Rendering
 // =============================================================================
 
-/// Cached managed-array framebuffer per buffer to avoid native memory leak from UnmanagedMemoryManager
-let private managedFbCache = System.Collections.Generic.Dictionary<uint32, Framebuffer>()
-
 /// True while building the scene command list for the GPU backend (vs the software
 /// raster backend). When true, SHM client surfaces emit BlitTexture (a persistent GL
 /// texture uploaded once on commit) instead of Blit (CPU pixels re-uploaded each
@@ -586,21 +479,31 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
             // GPU path: draw the persistent texture uploaded once on commit (no copy).
             ctx.Emit(BlitTexture(buffer.GlTex2D, vec2 (float x) (float y), buffer.Width, buffer.Height, 1.0))
         | Some (ShmData(memory, stride)) when memory.Length >= stride * (buffer.Height - 1) + buffer.Width * 4 ->
-            let fb =
-                match managedFbCache.TryGetValue(buffer.Id) with
-                | true, fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
+            let fb, isNew =
+                match buffer.CachedFramebuffer with
+                | Some fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb, false
                 | _ ->
                     let fb = Framebuffer.create buffer.Width buffer.Height Color.black
-                    managedFbCache.[buffer.Id] <- fb
-                    fb
+                    buffer.CachedFramebuffer <- Some fb
+                    fb, true
             let rowBytes = buffer.Width * 4
             let srcSpan = memory.Span
             let dstSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
-            if stride = rowBytes then
-                srcSpan.Slice(0, rowBytes * buffer.Height).CopyTo(dstSpan)
-            else
-                for row in 0 .. buffer.Height - 1 do
-                    srcSpan.Slice(row * stride, rowBytes).CopyTo(dstSpan.Slice(row * rowBytes, rowBytes))
+            match if isNew then None else Composit.Compositor.BufferDamage.getCpuDamage buffer with
+            | None ->
+                if stride = rowBytes then
+                    srcSpan.Slice(0, rowBytes * buffer.Height).CopyTo(dstSpan)
+                else
+                    for row in 0 .. buffer.Height - 1 do
+                        srcSpan.Slice(row * stride, rowBytes).CopyTo(dstSpan.Slice(row * rowBytes, rowBytes))
+            | Some rects ->
+                for rect in rects do
+                    match Composit.Compositor.BufferDamage.clip buffer.Width buffer.Height rect with
+                    | Some (x, y, w, h) ->
+                        for row in y .. y + h - 1 do
+                            srcSpan.Slice(row * stride + x * 4, w * 4).CopyTo(dstSpan.Slice(row * rowBytes + x * 4, w * 4))
+                    | None -> ()
+            Composit.Compositor.BufferDamage.clearCpu buffer
             ctx.Emit(Blit(fb, vec2 (float x) (float y), 1.0))
         | Some (DmaBufGpu(_, Some texInfo)) ->
             // Zero-copy GPU client buffer: the dmabuf was imported to an EGLImage /
@@ -610,11 +513,11 @@ let drawSurfaceToContext (ctx: DrawContext) (buffer: WlBuffer) (x: float32) (y: 
             ctx.Emit(BlitExternalTexture(texInfo.GlTextureId, vec2 (float x) (float y), buffer.Width, buffer.Height, 1.0))
         | _ when buffer.RawData <> 0n ->
             let fb =
-                match managedFbCache.TryGetValue(buffer.Id) with
-                | true, fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
+                match buffer.CachedFramebuffer with
+                | Some fb when fb.W = buffer.Width && fb.H = buffer.Height -> fb
                 | _ ->
                     let fb = Framebuffer.create buffer.Width buffer.Height Color.black
-                    managedFbCache.[buffer.Id] <- fb
+                    buffer.CachedFramebuffer <- Some fb
                     fb
             let rowBytes = buffer.Width * 4
             let stride = if buffer.Stride > 0 then buffer.Stride else rowBytes
@@ -2851,11 +2754,6 @@ let private layerSurfaceNodes server width height layer =
         else
             None)
 
-let private popupNodes server =
-    server.CompositorState.Popups
-    |> List.rev
-    |> List.choose (fun popup ->
-        if popup.XdgSurface.Surface.Mapped then Some (ScenePopup popup) else None)
 
 // ── Virtual desktops / workspaces ──────────────────────────────────────────
 let workspaceCount = 4
@@ -2869,6 +2767,30 @@ let workspaceOf (server: Server) (sw: SceneWindow) : int =
 /// Visible AND on the workspace currently shown.
 let isOnCurrentWorkspace (server: Server) (sw: SceneWindow) : bool =
     SceneWindow.isVisible sw && workspaceOf server sw = server.CurrentWorkspace
+    && (match sw with
+        | WaylandWindow tl -> not (CompositorState.isMinimized server.CompositorState tl)
+        | BuiltinWindow _ -> true)
+
+let private hiddenSceneWindows (server: Server) =
+    (server.CompositorState.MinimizedToplevels |> List.map WaylandWindow) @ server.HiddenWindows
+
+let rec private isPopupVisible (server: Server) (popup: XdgPopup) =
+    let state = server.CompositorState
+    popup.XdgSurface.Surface.Mapped
+    && (match popup.Parent with
+        | None -> true
+        | Some parent when parent.Surface.Mapped ->
+            match state.Toplevels |> List.tryFind (fun tl -> obj.ReferenceEquals(tl.XdgSurface, parent)) with
+            | Some tl -> isOnCurrentWorkspace server (WaylandWindow tl)
+            | None ->
+                state.Popups
+                |> List.exists (fun p -> obj.ReferenceEquals(p.XdgSurface, parent) && isPopupVisible server p)
+        | Some _ -> false)
+
+let private popupNodes server =
+    server.CompositorState.Popups
+    |> List.rev
+    |> List.choose (fun popup -> if isPopupVisible server popup then Some (ScenePopup popup) else None)
 
 /// Reactive mirror + action hook so the panel pager can show/switch workspaces.
 let mutable onWorkspaceChanged : int -> unit = ignore
@@ -2880,6 +2802,8 @@ let mutable onWorkspaceChanged : int -> unit = ignore
 /// windows it takes out of the scene, and those would otherwise spin the loop
 /// forever because nothing ever clears the flag.
 let builtinNeedsRepaint (server: Server) =
+    if server.CompositorState.SessionLock.IsSome || Composit.Applets.LockScreen.Locked then false
+    else
     let dirty (w: AppWindow) = w.NeedsRedraw
     let popupDirty (win: AppWindow option) =
         match win with
@@ -2901,7 +2825,7 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
     // shares this same graph), so off-workspace windows are fully inert.
     let windowNodes =
         server.SceneStack
-        |> List.filter (fun sw -> workspaceOf server sw = server.CurrentWorkspace)
+        |> List.filter (isOnCurrentWorkspace server)
         |> List.choose (sceneWindowNode focusedId)
 
     let panelNodes =
@@ -2975,15 +2899,16 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
         WindowsFrontToBack = windowNodes
     }
 
-let private renderSubsurfaces (ctx: DrawContext) (server: Server) (parent: WlSurface) surfaceX surfaceY offsetX offsetY =
-    for subsurface in server.CompositorState.Subsurfaces do
-        if subsurface.Parent.Id = parent.Id then
-            match subsurface.Surface.Current.Buffer with
-            | Some buffer ->
-                let subX = surfaceX + subsurface.X
-                let subY = surfaceY + subsurface.Y
-                drawSurfaceToContext ctx buffer (float32 (subX - offsetX)) (float32 (subY - offsetY))
-            | None -> ()
+let rec private renderSurfaceTree (ctx: DrawContext) (surface: WlSurface) surfaceX surfaceY =
+    if surface.Mapped then
+        for entry in surface.CurrentStack do
+            match entry with
+            | None ->
+                match surface.Current.Buffer with
+                | Some buffer -> drawSurfaceToContext ctx buffer (float32 surfaceX) (float32 surfaceY)
+                | None -> ()
+            | Some child ->
+                renderSurfaceTree ctx child.Surface (surfaceX + child.X) (surfaceY + child.Y)
 
 let private renderSceneWindowNode (ctx: DrawContext) (server: Server) (node: SceneWindowSceneNode) =
     match node.Window with
@@ -2991,23 +2916,16 @@ let private renderSceneWindowNode (ctx: DrawContext) (server: Server) (node: Sce
         let surface = toplevel.XdgSurface.Surface
         match node.Decoration, node.Theme with
         | Some geom, Some winTheme ->
-            match surface.Current.Buffer with
-            | Some buffer ->
-                let outerX, outerY = geom.OuterX, geom.OuterY
-                let localGeom = translateDecorationGeometry outerX outerY geom
-                let localCtx = DrawContext()
-                drawDecorationsToContext localCtx localGeom node.Title node.IsActive (Some winTheme)
-                drawWm2ButtonGrabOverlay localCtx localGeom server node.Window
-                drawSurfaceToContext localCtx buffer (float32 (node.SurfaceX - outerX)) (float32 (node.SurfaceY - outerY))
-                renderSubsurfaces localCtx server surface node.SurfaceX node.SurfaceY outerX outerY
-                drawWm2ResizeHandle localCtx localGeom node.IsActive winTheme
-                emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
-            | None -> ()
+            let outerX, outerY = geom.OuterX, geom.OuterY
+            let localGeom = translateDecorationGeometry outerX outerY geom
+            let localCtx = DrawContext()
+            drawDecorationsToContext localCtx localGeom node.Title node.IsActive (Some winTheme)
+            drawWm2ButtonGrabOverlay localCtx localGeom server node.Window
+            renderSurfaceTree localCtx surface (node.SurfaceX - outerX) (node.SurfaceY - outerY)
+            drawWm2ResizeHandle localCtx localGeom node.IsActive winTheme
+            emitSceneSubtree ctx outerX outerY (localCtx.ToCmds())
         | _ ->
-            match surface.Current.Buffer with
-            | Some buffer -> drawSurfaceToContext ctx buffer (float32 node.SurfaceX) (float32 node.SurfaceY)
-            | None -> ()
-            renderSubsurfaces ctx server surface node.SurfaceX node.SurfaceY 0 0
+            renderSurfaceTree ctx surface node.SurfaceX node.SurfaceY
 
     | BuiltinWindow window ->
         match node.Decoration, node.Theme with
@@ -3026,14 +2944,10 @@ let private renderSceneWindowNode (ctx: DrawContext) (server: Server) (node: Sce
 let private renderSceneGraphNode (ctx: DrawContext) (server: Server) node =
     match node with
     | SceneLayerSurface layer ->
-        match layer.Surface.Surface.Current.Buffer with
-        | Some buffer -> drawSurfaceToContext ctx buffer (float32 layer.X) (float32 layer.Y)
-        | None -> ()
+        renderSurfaceTree ctx layer.Surface.Surface layer.X layer.Y
     | SceneWindowNode window -> renderSceneWindowNode ctx server window
     | ScenePopup popup ->
-        match popup.XdgSurface.Surface.Current.Buffer with
-        | Some buffer -> drawSurfaceToContext ctx buffer (float32 popup.X) (float32 popup.Y)
-        | None -> ()
+        renderSurfaceTree ctx popup.XdgSurface.Surface popup.X popup.Y
     | ScenePanel panel ->
         let appFb = renderAppWindowToFramebuffer panel
         ctx.Emit(Blit(appFb, vec2 (float panel.X) (float panel.Y), 1.0))
@@ -3241,6 +3155,14 @@ let mutable private fbNeedsReadback = false
 /// One-shot guard for COMPOSIT_DUMP_GPU (debug GPU-framebuffer dump).
 let mutable private gpuDumped = false
 
+let private liveBuffers (server: Server) = seq {
+    for client in server.CompositorState.Clients do
+        for KeyValue(_, resource) in client.Objects do
+            match resource with Buffer buffer -> yield buffer | _ -> ()
+    for surface in server.CompositorState.Surfaces do
+        yield! Composit.Compositor.surfaceBuffers surface
+}
+
 /// Render to headless framebuffer using renderer.
 /// When skipReadback=true (GPU encode path), renders to FBO but skips glReadPixels.
 /// Import any not-yet-imported client dmabuf buffers into GL textures (EGLImage →
@@ -3254,7 +3176,10 @@ let private importDmabufTextures (server: Server) =
         let mutable createImage = Unchecked.defaultof<Composit.Egl.EglCreateImageKHRDelegate>
         let mutable imageTarget = Unchecked.defaultof<Composit.Egl.GlEGLImageTargetTexture2DOESDelegate>
         let mutable haveDelegates = false
-        for KeyValue(_, buffer) in server.CompositorState.Buffers do
+        let buffers = liveBuffers server
+        let seen = System.Collections.Generic.HashSet<WlBuffer>(HashIdentity.Reference)
+        for buffer in buffers do
+          if seen.Add buffer then
             match buffer.Data with
             | Some (DmaBufGpu(planes, None)) when buffer.Width > 0 && buffer.Height > 0 ->
                 if not haveDelegates then
@@ -3281,7 +3206,8 @@ let private uploadShmToTexture (buffer: WlBuffer) (memory: System.Memory<byte>) 
     let w = buffer.Width
     let h = buffer.Height
     let rowBytes = w * 4
-    if buffer.GlTex2D = 0u then
+    let isNew = buffer.GlTex2D = 0u
+    if isNew then
         let tex = Array.zeroCreate<uint32> 1
         Composit.Egl.Gles.glGenTextures(1, tex)
         buffer.GlTex2D <- tex.[0]
@@ -3290,28 +3216,61 @@ let private uploadShmToTexture (buffer: WlBuffer) (memory: System.Memory<byte>) 
     Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_MAG_FILTER, Composit.Egl.GL_LINEAR)
     Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_WRAP_S, Composit.Egl.GL_CLAMP_TO_EDGE)
     Composit.Egl.Gles.glTexParameteri(Composit.Egl.GL_TEXTURE_2D, Composit.Egl.GL_TEXTURE_WRAP_T, Composit.Egl.GL_CLAMP_TO_EDGE)
-    if stride = rowBytes then
+    let damage = if isNew then None else Composit.Compositor.BufferDamage.getDamage buffer
+    match damage with
+    | None ->
+        if stride = rowBytes then
+            use mh = memory.Pin()
+            Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
+                                           Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE,
+                                           NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> mh.Pointer))
+        else
+            let packed = Array.zeroCreate<byte> (rowBytes * h)
+            let src = memory.Span
+            for row in 0 .. h - 1 do src.Slice(row * stride, rowBytes).CopyTo(System.Span<byte>(packed, row * rowBytes, rowBytes))
+            use ph = fixed packed
+            Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
+                                           Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE, NativePtr.toNativeInt ph)
+    | Some rects ->
         use mh = memory.Pin()
-        Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
-                                       Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE,
-                                       NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> mh.Pointer))
-    else
-        let packed = Array.zeroCreate<byte> (rowBytes * h)
-        let src = memory.Span
-        for row in 0 .. h - 1 do src.Slice(row * stride, rowBytes).CopyTo(System.Span<byte>(packed, row * rowBytes, rowBytes))
-        use ph = fixed packed
-        Composit.Egl.Gles.glTexImage2D(Composit.Egl.GL_TEXTURE_2D, 0, int Composit.Egl.GL_RGBA, w, h, 0,
-                                       Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE, NativePtr.toNativeInt ph)
+        let basePtr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> mh.Pointer)
+        for rect in rects do
+            match Composit.Compositor.BufferDamage.clip w h rect with
+            | Some (x, y, rw, rh) ->
+                if x = 0 && rw * 4 = stride then
+                    Composit.Egl.Gles.glTexSubImage2D(Composit.Egl.GL_TEXTURE_2D, 0, x, y, rw, rh,
+                                                       Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE,
+                                                       basePtr + nativeint (y * stride))
+                else
+                    for row in y .. y + rh - 1 do
+                        Composit.Egl.Gles.glTexSubImage2D(Composit.Egl.GL_TEXTURE_2D, 0, x, row, rw, 1,
+                                                           Composit.Egl.GL_BGRA, Composit.Egl.GL_UNSIGNED_BYTE,
+                                                           basePtr + nativeint (row * stride + x * 4))
+            | None -> ()
+    Composit.Compositor.BufferDamage.clear buffer
     buffer.GlTexDirty <- false
+
+/// Called only with the owning GL context current.
+let private drainDeadTextures () =
+    let dead = Composit.Compositor.BufferCleanup.deadGlTextures
+    for texture in dead do Composit.Egl.Gles.glDeleteTextures(1, [| texture |])
+    dead.Clear()
+    let images = Composit.Compositor.BufferCleanup.deadDmaBufTextures
+    if images.Count > 0 then
+        let address = Composit.Egl.procAddress "eglDestroyImageKHR"
+        let destroy =
+            if address = 0n then None
+            else Some (System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Composit.Egl.EglDestroyImageKHRDelegate>(address))
+        for image in images do
+            Composit.Egl.Gles.glDeleteTextures(1, [| image.GlTextureId |])
+            destroy |> Option.iter (fun f -> f.Invoke(image.EglDisplay, image.EglImage) |> ignore)
+        images.Clear()
 
 /// GPU-path pre-pass (context current): delete textures from destroyed buffers, then
 /// (re)upload SHM client buffers that changed since last frame. Reused across frames —
 /// unchanged surfaces cost zero copies (vs the per-frame re-upload of the Blit path).
 let private uploadClientTextures (server: Server) =
-    let dead = Composit.Compositor.BufferCleanup.deadGlTextures
-    if dead.Count > 0 then
-        for t in dead do Composit.Egl.Gles.glDeleteTextures(1, [| t |])
-        dead.Clear()
+    drainDeadTextures ()
     for surface in server.CompositorState.Surfaces do
         match surface.Current.Buffer with
         | Some buffer ->
@@ -3375,13 +3334,31 @@ let renderToHeadless (server: Server) (skipReadback: bool) =
             renderingForGpu <- false
             let ctx = DrawContext()
             renderScene ctx server width height
-            let backend = getRasterBackend()
+            let commands = ctx.ToCmds()
             use fbHandle = fixed fb
             let fbPtr = NativePtr.toNativeInt fbHandle
             let targetFb = Framebuffer.fromNative fbPtr width height
-            backend.InitInto targetFb
-            backend.Submit (ctx.ToCmds())
-            backend.Finish() |> ignore
+            let changes = server.CompositorState.SceneDamage
+            let incremental =
+                if server.FullRepaint || server.CompositorState.FullRepaintRequested then false
+                else
+                    match changes with
+                    | (surface, _) :: _ when changes |> List.forall (fun (other, _) -> obj.ReferenceEquals(surface, other)) ->
+                        match surface.Current.Buffer with
+                        | Some buffer ->
+                            match buffer.CachedFramebuffer with
+                            | Some source ->
+                                let rects = changes |> List.collect snd
+                                Composit.Backend.SceneDamage.tryUpdate targetFb commands source rects
+                            | None -> false
+                        | None -> false
+                    | _ -> false
+            if not incremental then
+                let backend = getRasterBackend()
+                backend.InitInto targetFb
+                backend.Submit commands
+                backend.Finish() |> ignore
+        server.CompositorState.SceneDamage <- []
     | None ->
         if server.FrameCount = 1UL then
             printfn "[renderer] WARNING: No headless framebuffer available"
@@ -3403,115 +3380,50 @@ let readbackIfNeeded (server: Server) =
             srcSpan.CopyTo(dstSpan)
         | _ -> ()
 
-/// Composite surfaces to nativeint framebuffer using renderer
-let compositeSurfacesRenderer (server: Server) (fb: nativeint) (_fbStride: int) (fbWidth: int) (fbHeight: int) =
-    match gpuBackend with
-    | Some gpu ->
-        // GPU path: make the EGL context current, import any new client dmabufs into
-        // GL textures, THEN build the scene (so drawSurfaceToContext can emit their
-        // BlitExternalTexture), then submit.
-        gpu.Backend.Init fbWidth fbHeight
-        importDmabufTextures server
-        uploadClientTextures server
-        renderingForGpu <- true
-        let ctx = DrawContext()
-        renderScene ctx server fbWidth fbHeight
-        renderingForGpu <- false
-        gpu.Backend.Submit (ctx.ToCmds())
-        gpu.Backend.Finish() |> ignore
-        let resultFb = gpu.Readback()
-        let srcSpan = resultFb.Px.Span
-        let dstFb = Framebuffer.fromNative fb fbWidth fbHeight
-        let dstSpan = dstFb.Px.Span
-        srcSpan.CopyTo(dstSpan)
-    | None ->
-        // Software path
-        renderingForGpu <- false
-        let ctx = DrawContext()
-        renderScene ctx server fbWidth fbHeight
-        let backend = getRasterBackend()
-        let targetFb = Framebuffer.fromNative fb fbWidth fbHeight
-        backend.InitInto targetFb
-        backend.Submit (ctx.ToCmds())
-        backend.Finish() |> ignore
-
-/// Render the current scene to a CPU framebuffer via the software raster backend
-/// (independent of the GPU compositing / NVENC encode path) and write it as a PNG.
-/// This is the headless e2e screenshot path: no video encoder is involved, so it
-/// works in any mode including GL-direct NVENC where the headless framebuffer is
-/// otherwise never read back.
-/// Screenshots requested from other threads (test-control runs its handlers on
-/// the thread pool, where there is no GL context). The main loop serves them
-/// right after a composite, from the real GPU readback, so zero-copy dmabuf
-/// client windows (GTK4, GL apps) are in the picture - a software re-render
-/// cannot draw those (BlitExternalTexture is GPU-only).
-let private screenshotRequests =
-    System.Collections.Concurrent.ConcurrentQueue<string * System.Threading.Tasks.TaskCompletionSource<Result<unit, string>>>()
-
-let serveScreenshotRequests (server: Server) =
-    let mutable item = Unchecked.defaultof<_>
-    while screenshotRequests.TryDequeue(&item) do
-        let path, tcs = item
-        try
-            match server.HeadlessFramebuffer, gpuBackend with
-            | Some gpuFb, Some _ ->
-                readbackIfNeeded server
-                saveFramebufferAsPng path gpuFb server.ScreenWidth server.ScreenHeight
-            | Some fb, None ->
-                saveFramebufferAsPng path fb server.ScreenWidth server.ScreenHeight
-            | None, _ -> failwith "no framebuffer"
-            tcs.TrySetResult(Ok ()) |> ignore
-        with ex -> tcs.TrySetResult(Error ex.Message) |> ignore
-
-let screenshotToPngSoftware (server: Server) (path: string) =
-    let width = server.ScreenWidth
-    let height = server.ScreenHeight
-    let fb = Array.zeroCreate<byte> (width * height * 4)
-    renderingForGpu <- false  // software backend: SHM surfaces must emit Blit, not BlitTexture
-    let ctx = DrawContext()
-    renderScene ctx server width height
-    let cmds = ctx.ToCmds()
-    let backend = getRasterBackend()
-    use fbHandle = fixed fb
-    let targetFb = Framebuffer.fromNative (NativePtr.toNativeInt fbHandle) width height
-    backend.InitInto targetFb
-    backend.Submit cmds
-    backend.Finish() |> ignore
-    saveFramebufferAsPng path fb width height
-
-/// Save a PNG of the screen. Safe from any thread: queues a request the main
-/// loop serves after its next composite (GPU readback); falls back to a software
-/// re-render only if the loop does not answer (e.g. during shutdown).
-let screenshotToPng (server: Server) (path: string) =
-    let tcs = System.Threading.Tasks.TaskCompletionSource<Result<unit, string>>()
-    screenshotRequests.Enqueue((path, tcs))
-    server.NeedsFrame <- true
-    if tcs.Task.Wait(3000) then
-        match tcs.Task.Result with
-        | Ok () -> ()
-        | Error e -> failwith e
-    else
-        printfn "[screenshot] main loop did not answer in 3s; software re-render"
-        screenshotToPngSoftware server path
-
-/// Send xdg_toplevel configure with Activated state added or removed
-let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool) =
-    let surface = toplevel.XdgSurface.Surface
-    match findClientForSurface server.CompositorState.Clients surface with
-    | Some client ->
-        if activated then
-            toplevel.States <- toplevel.States.Add(XdgToplevelState.Activated)
-        else
-            toplevel.States <- toplevel.States.Remove(XdgToplevelState.Activated)
-        let serial = CompositorState.nextSerial server.CompositorState
-        toplevel.XdgSurface.ConfigureSerial <- serial
-        let statesArray = toplevel.States |> Set.toArray
-        let mutable off = 0
-        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id 0 0 statesArray
-        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-        client.SendOffset <- off
-        flushClient client
+/// Render into the authoritative packed CPU image, then copy visible rows to scanout.
+let compositeSurfacesRenderer (server: Server) (fb: nativeint) (fbStride: int) (fbWidth: int) (fbHeight: int) =
+    renderToHeadless server false
+    match server.HeadlessFramebuffer with
+    | Some pixels -> DrmBackend.copyPackedToDumb pixels fb fbStride fbWidth fbHeight
     | None -> ()
+
+/// Capture the most recent composite on the owner thread (including GL-only surfaces).
+let screenshotToPng (server: Server) (path: string) =
+    readbackIfNeeded server
+    match server.HeadlessFramebuffer with
+    | Some fb -> saveFramebufferAsPng path fb server.ScreenWidth server.ScreenHeight
+    | None -> invalidOp "No compositor framebuffer"
+
+let private sendXdgToplevelConfigure (server: Server) (toplevel: XdgToplevel) (width: int) (height: int) =
+    if toplevel.Id <> 0u then
+        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
+        | Some client ->
+            Handlers.sendToplevelConfigure client server.CompositorState toplevel width height
+            flushClient client
+        | None -> ()
+
+/// Update scene activation and notify the toplevel's window system.
+let sendActivatedState (server: Server) (toplevel: XdgToplevel) (activated: bool) =
+    toplevel.States <-
+        if activated then toplevel.States.Add(XdgToplevelState.Activated)
+        else toplevel.States.Remove(XdgToplevelState.Activated)
+    match server.XwaylandToplevels.TryGetValue toplevel.Uid with
+    | true, window ->
+        if activated then Composit.XwaylandWm.focus window
+        else Composit.XwaylandWm.unfocus window
+    | _ -> sendXdgToplevelConfigure server toplevel 0 0
+
+let private requestToplevelClose (server: Server) (toplevel: XdgToplevel) =
+    match server.XwaylandToplevels.TryGetValue toplevel.Uid with
+    | true, window -> Composit.XwaylandWm.closeWindow window; true
+    | _ when toplevel.Id = 0u -> false
+    | _ ->
+        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
+        | Some client ->
+            sendToplevelClose client toplevel
+            flushClient client
+            true
+        | None -> false
 
 // ============================================================================
 // Unified Scene Graph Helpers
@@ -3637,6 +3549,7 @@ let hitTestScene (server: Server) (x: float) (y: float) : SceneHitResult =
 /// Handles keyboard leave/enter, activated/deactivated state for Wayland windows,
 /// and clears CompositorState.FocusedSurface when a BuiltinWindow has focus.
 let setFocus (server: Server) (newFocus: SceneWindow option) =
+    if server.CompositorState.SessionLock.IsSome || Composit.Applets.LockScreen.Locked then () else
     let oldFocus = server.FocusedWindow
     let sameWindow =
         match oldFocus, newFocus with
@@ -3649,17 +3562,20 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
     // The newly-focused client uses its own (compositor) keymap by default.
     server.FocusKeymapIsVirtual <- false
 
-    // Leave old Wayland window
-    match oldFocus with
-    | Some (WaylandWindow oldTl) ->
-        let oldSurface = oldTl.XdgSurface.Surface
-        match findClientForSurface server.CompositorState.Clients oldSurface with
-        | Some oldClient ->
-            sendKeyboardLeave oldClient server.CompositorState oldSurface
-            flushClient oldClient
-        | None -> ()
-        sendActivatedState server oldTl false
-    | _ -> ()
+    // Leave old Wayland window.
+    let oldOwner =
+        match oldFocus with
+        | Some (WaylandWindow oldTl) ->
+            let oldSurface = oldTl.XdgSurface.Surface
+            let owner = findClientForSurface server.CompositorState.Clients oldSurface
+            match owner with
+            | Some oldClient ->
+                sendKeyboardLeave oldClient server.CompositorState oldSurface
+                flushClient oldClient
+            | None -> ()
+            sendActivatedState server oldTl false
+            owner
+        | _ -> None
 
     // Enter new Wayland window
     match newFocus with
@@ -3668,12 +3584,13 @@ let setFocus (server: Server) (newFocus: SceneWindow option) =
         server.CompositorState.FocusedSurface <- Some newSurface
         match findClientForSurface server.CompositorState.Clients newSurface with
         | Some newClient ->
+            if not (oldOwner |> Option.exists (fun previous -> obj.ReferenceEquals(previous, newClient))) then
+                DataExchange.sendSelectionOffer newClient server.CompositorState
+                flushClient newClient
             sendKeyboardEnter newClient server.CompositorState newSurface
             flushClient newClient
             // Send current modifier state after enter (required by many clients)
             sendKeyboardModifiers newClient server.CompositorState server.ModifiersDepressed 0u 0u 0u
-            flushClient newClient
-            DataExchange.sendSelectionOffer newClient server.CompositorState
             flushClient newClient
             DataExchange.sendPrimarySelectionOffer newClient server.CompositorState
             flushClient newClient
@@ -3700,25 +3617,43 @@ let raiseSceneWindow (server: Server) (sw: SceneWindow) =
             tl :: (server.CompositorState.Toplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, tl))))
     | BuiltinWindow _ -> ()
 
-/// Send a configure asking a toplevel to adopt (w,h) and place it at (x,y).
-/// `maximize` adds the Maximized state (clients drop their drop-shadow/SSD margins).
-let private configureToplevelGeometry (server: Server) (toplevel: XdgToplevel) (x: int) (y: int) (w: int) (h: int) (maximize: bool) =
+let private moveToplevel (server: Server) (toplevel: XdgToplevel) (x: int) (y: int) =
     toplevel.X <- x
     toplevel.Y <- y
-    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-    | Some client ->
-        let serial = CompositorState.nextSerial server.CompositorState
-        toplevel.XdgSurface.ConfigureSerial <- serial
-        toplevel.States <-
-            if maximize then toplevel.States.Add(XdgToplevelState.Maximized)
-            else toplevel.States.Remove(XdgToplevelState.Maximized)
-        let statesArray = toplevel.States |> Set.toArray
-        let mutable off = 0
-        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id w h statesArray
-        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-        client.SendOffset <- off
-        if client.SendOffset > 0 then flushClient client
-    | None -> ()
+    match server.XwaylandToplevels.TryGetValue toplevel.Uid with
+    | true, window -> Composit.XwaylandWm.move window x y
+    | _ -> ()
+
+let private applyToplevelGeometry (server: Server) (toplevel: XdgToplevel) (x: int) (y: int) (w: int) (h: int) =
+    toplevel.X <- x
+    toplevel.Y <- y
+    match server.XwaylandToplevels.TryGetValue toplevel.Uid with
+    | true, window -> Composit.XwaylandWm.configure window x y w h
+    | _ -> sendXdgToplevelConfigure server toplevel w h
+
+/// Ask a toplevel to adopt (w,h) and place it at (x,y).
+let private configureToplevelGeometry (server: Server) (toplevel: XdgToplevel) (x: int) (y: int) (w: int) (h: int) (maximize: bool) =
+    toplevel.States <-
+        if maximize then toplevel.States.Add(XdgToplevelState.Maximized)
+        else toplevel.States.Remove(XdgToplevelState.Maximized)
+    applyToplevelGeometry server toplevel x y w h
+
+let private startResizeGrab (server: Server) (toplevel: XdgToplevel) (edges: uint32) =
+    server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.X, toplevel.Y, toplevel.Width, toplevel.Height, edges)
+
+let private resizeToplevelFromGrab (server: Server) (toplevel: XdgToplevel) startX startY x y width height (edges: uint32) =
+    let dx = int (server.PointerX - startX)
+    let dy = int (server.PointerY - startY)
+    let left, right = edges &&& 4u <> 0u, edges &&& 8u <> 0u
+    let top, bottom = edges &&& 1u <> 0u, edges &&& 2u <> 0u
+    let limit minSize maxSize size =
+        let size = max (max 1 minSize) size
+        if maxSize > 0 then min maxSize size else size
+    let w = limit toplevel.MinWidth toplevel.MaxWidth (if left then width - dx elif right then width + dx else width)
+    let h = limit toplevel.MinHeight toplevel.MaxHeight (if top then height - dy elif bottom then height + dy else height)
+    toplevel.Width <- w
+    toplevel.Height <- h
+    applyToplevelGeometry server toplevel (if left then x + width - w else x) (if top then y + height - h else y) w h
 
 /// Tile/snap a specific Wayland toplevel within the work area (below the panel).
 /// dir: "left" | "right" | "top" | "bottom" | "max" | "restore".
@@ -3769,15 +3704,27 @@ let captureScreenshot (server: Server) =
         printfn "[screenshot] failed: %s" ex.Message
         Composit.Applets.Toasts.push "Screenshot" "Failed" ex.Message
 
+/// Change workspace without temporarily giving keyboard focus to an unrelated window.
+let private selectWorkspace (server: Server) ws =
+    if ws <> server.CurrentWorkspace then
+        requestFrame server
+        server.CurrentWorkspace <- ws
+        server.CompositorState.PointerGrab <- None
+        setPointerFocus server.CompositorState None 0 0 |> ignore
+        onWorkspaceChanged ws
+
 /// Switch the shown workspace and refocus the topmost window now visible.
 let switchWorkspace (server: Server) (ws: int) =
     if ws >= 0 && ws < workspaceCount && ws <> server.CurrentWorkspace then
-        requestFrame server
-        server.CurrentWorkspace <- ws
+        selectWorkspace server ws
         let top = server.SceneStack |> List.tryFind (isOnCurrentWorkspace server)
         setFocus server top
         match top with Some sw -> raiseSceneWindow server sw | None -> ()
-        onWorkspaceChanged ws
+
+let private activateSceneWindow (server: Server) window =
+    selectWorkspace server (workspaceOf server window)
+    setFocus server (Some window)
+    raiseSceneWindow server window
 
 /// Send the focused window to another workspace and follow it there.
 let moveFocusedToWorkspace (server: Server) (ws: int) =
@@ -3796,15 +3743,16 @@ let syncSceneStack (server: Server) =
     // make a second client's window look "already present" and never render it.
     let existingTlIds =
         server.SceneStack |> List.choose (function WaylandWindow tl -> Some tl.Uid | _ -> None) |> Set.ofList
-    let hiddenTlIds =
-        server.HiddenWindows |> List.choose (function WaylandWindow tl -> Some tl.Uid | _ -> None) |> Set.ofList
+    let state = server.CompositorState
+    if state.MinimizedToplevels |> List.exists (fun tl -> not tl.XdgSurface.Surface.Mapped) then
+        state.MinimizedToplevels <- state.MinimizedToplevels |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped)
+    let hiddenTlIds = state.MinimizedToplevels |> List.map (fun tl -> tl.Uid) |> Set.ofList
     let mutable newlyMapped : SceneWindow option = None
     for tl in server.CompositorState.Toplevels do
         if tl.XdgSurface.Surface.Mapped && not (existingTlIds.Contains tl.Uid) && not (hiddenTlIds.Contains tl.Uid) then
             // Auto-place new windows if still at default position (0,0)
             if tl.X = 0 && tl.Y = 0 then
-                tl.X <- server.NextPlacementX
-                tl.Y <- server.NextPlacementY
+                moveToplevel server tl server.NextPlacementX server.NextPlacementY
                 server.NextPlacementX <- server.NextPlacementX + 30
                 server.NextPlacementY <- server.NextPlacementY + 30
                 // Wrap around if we get too far
@@ -3825,20 +3773,29 @@ let syncSceneStack (server: Server) =
     | Some sw -> setFocus server (Some sw); raiseSceneWindow server sw
     | None -> ()
 
-    // Remove unmapped/gone toplevels from SceneStack (key on Uid)
+    // Remove unmapped, gone, or minimized toplevels from the visible scene.
     let activeTlIds =
         server.CompositorState.Toplevels
-        |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped)
+        |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped && not (hiddenTlIds.Contains tl.Uid))
         |> List.map (fun tl -> tl.Uid) |> Set.ofList
     server.SceneStack <-
         server.SceneStack |> List.filter (function
             | WaylandWindow tl -> activeTlIds.Contains tl.Uid
             | BuiltinWindow w -> w.Visible)
 
-    server.HiddenWindows <-
-        server.HiddenWindows |> List.filter (function
-            | WaylandWindow tl -> server.CompositorState.Toplevels |> List.exists (fun existing -> existing.Uid = tl.Uid)
-            | BuiltinWindow _ -> true)
+    if state.SessionLock.IsNone then
+        match state.PointerFocusedSurface with
+        | Some surface ->
+            let visible =
+                surface.Mapped
+                && ((server.SceneStack |> List.exists (function
+                         | WaylandWindow tl -> obj.ReferenceEquals(tl.XdgSurface.Surface, surface) && isOnCurrentWorkspace server (WaylandWindow tl)
+                         | BuiltinWindow _ -> false))
+                    || (state.Popups |> List.exists (fun popup -> obj.ReferenceEquals(popup.XdgSurface.Surface, surface) && isPopupVisible server popup)))
+            if not visible then
+                state.PointerGrab <- None
+                setPointerFocus state None 0 0 |> ignore
+        | None -> ()
 
     // If focused window was removed, pick next visible window or None
     match server.FocusedWindow with
@@ -3865,12 +3822,11 @@ let consumePendingActivation (server: Server) =
     | None -> ()
     | Some surf ->
         server.CompositorState.PendingActivation <- None
-        let sw =
-            server.SceneStack |> List.tryPick (function
-                | WaylandWindow tl when obj.ReferenceEquals(tl.XdgSurface.Surface, surf) -> Some (WaylandWindow tl)
-                | _ -> None)
-        match sw with
-        | Some w -> setFocus server (Some w); raiseSceneWindow server w
+        match server.CompositorState.Toplevels |> List.tryFind (fun tl ->
+            surf.Mapped && obj.ReferenceEquals(tl.XdgSurface.Surface, surf)) with
+        | Some tl ->
+            CompositorState.restore server.CompositorState tl
+            activateSceneWindow server (WaylandWindow tl)
         | None -> ()
 
 /// If an IME has grabbed the keyboard and a text input is active, deliver the key to the
@@ -3900,18 +3856,53 @@ let sendKeymapToFocused (server: Server) (fd: int) (size: uint32) =
         | Some client ->
             match findKeyboardForClient client with
             | Some kb ->
-                flushClient client  // flush any pending events first (plain, no fd)
-                let len = Seat.KeyboardEvents.keymap client.SendBuffer 0 kb.Id 1u size
-                sendToClientWithFd client.Fd client.SendBuffer len fd  // SCM_RIGHTS; closes our fd copy
-                client.SendOffset <- 0
+                ensureEventCapacity client 16
+                client.SendOffset <- Seat.KeyboardEvents.keymap client.SendBuffer client.SendOffset kb.Id 1u size
+                client.FdsToSend.Enqueue(fd)
+                flushClient client
             | None -> Native.close fd |> ignore
         | None -> Native.close fd |> ignore
     | None -> Native.close fd |> ignore
 
+let mutable private lockKeyboardSurface: WlSurface option = None
+
 let deliverKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool) (modsChanged: bool) =
     let st = server.CompositorState
-    if st.SessionLock.IsSome then ()  // session locked: withhold keys from apps (ext-session-lock)
+    if st.SessionLock.IsSome then
+        match st.SessionLock |> Option.bind (fun lock -> lock.LockSurface |> Option.map (fun surface -> lock, surface)) with
+        | Some (lock, surface) when surface.Current.Buffer.IsSome ->
+            match st.Clients |> List.tryFind (fun c -> c.Fd = lock.OwnerClientFd) with
+            | Some client ->
+                if not (lockKeyboardSurface |> Option.exists (fun s -> obj.ReferenceEquals(s, surface))) then
+                    match st.FocusedSurface with
+                    | Some old ->
+                        match findClientForSurface st.Clients old with
+                        | Some c -> sendKeyboardLeave c st old; flushClient c
+                        | None -> ()
+                    | None -> ()
+                    sendKeyboardEnter client st surface
+                    flushClient client
+                    lockKeyboardSurface <- Some surface
+                sendKeyboardKey client st time keycode pressed
+                flushClient client
+                if modsChanged then
+                    sendKeyboardModifiers client st server.ModifiersDepressed 0u 0u 0u
+                    flushClient client
+            | None -> ()
+        | _ -> ()
     else
+    if lockKeyboardSurface.IsSome then
+        lockKeyboardSurface <- None
+        match st.FocusedSurface with
+        | Some surface ->
+            match findClientForSurface st.Clients surface with
+            | Some client ->
+                DataExchange.sendSelectionOffer client st
+                flushClient client
+                sendKeyboardEnter client st surface
+                flushClient client
+            | None -> ()
+        | None -> ()
     // A real key arrived: if the focused surface was switched to a virtual keyboard's
     // keymap, restore the compositor keymap first so this key maps correctly.
     if server.FocusKeymapIsVirtual then
@@ -3976,6 +3967,9 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
     let bit = match keycode with 42u | 54u -> 1u | 29u | 97u -> 4u | 56u | 100u -> 8u | 125u | 126u -> 64u | _ -> 0u
     if bit <> 0u then
         server.ModifiersDepressed <- (if pressed then server.ModifiersDepressed ||| bit else server.ModifiersDepressed &&& ~~~bit)
+    if st.SessionLock.IsSome then
+        deliverKey server time keycode pressed (modsBefore <> server.ModifiersDepressed)
+    else
     // compositor keybind: Super+Q closes the focused window
     let mutable consumed = false
     // keyboard-shortcuts-inhibit: when the focused surface holds an active
@@ -3987,15 +3981,9 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
         | Some surface -> st.ShortcutsInhibitors |> List.exists (fun i -> i.Active && i.Surface.Id = surface.Id)
         | None -> false
     if pressed && server.SuperPressed && not kbInhibited && keycode = 16u then
-        match st.FocusedSurface with
-        | Some surface ->
-            match st.Toplevels |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = surface.Id) with
-            | Some tl ->
-                match findClientForSurface st.Clients surface with
-                | Some c -> sendToplevelClose c tl; (if c.SendOffset > 0 then flushClient c); consumed <- true
-                | None -> ()
-            | None -> ()
-        | None -> ()
+        match server.FocusedWindow with
+        | Some (WaylandWindow toplevel) -> consumed <- requestToplevelClose server toplevel
+        | _ -> ()
     // Super+Arrows: tile the focused window (left/right half, maximize, restore).
     if not consumed && pressed && server.SuperPressed && not kbInhibited then
         let dir =
@@ -4105,6 +4093,9 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
 /// directly, bypassing the IME grab so an IME's pass-through keys reach the app).
 let drainVirtualInput (server: Server) =
     let st = server.CompositorState
+    if st.SessionLock.IsSome || Composit.Applets.LockScreen.Locked then
+        st.PendingVirtualInput.Clear()
+    else
     if st.PendingVirtualInput.Count > 0 then
         // Forward the virtual keyboard's keymap to the focused surface (once) so its
         // injected keycodes map correctly; deliverKey restores ours on the next real key.
@@ -4220,17 +4211,14 @@ let private wm2WarpToWindow (server: Server) (sw: SceneWindow) =
 let private wm2ActivateAndWarp (server: Server) (sw: SceneWindow) =
     match sw with
     | BuiltinWindow w -> w.Visible <- true; w.NeedsRedraw <- true
-    | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped <- true
-    if not (server.SceneStack |> List.exists (sceneWindowSame sw)) then
-        server.SceneStack <- sw :: server.SceneStack
-    setFocus server (Some sw)
-    raiseSceneWindow server sw
+    | WaylandWindow tl -> CompositorState.restore server.CompositorState tl
+    activateSceneWindow server sw
     wm2WarpToWindow server sw
 
 let private wm2Circulate (server: Server) (activeFirst: bool) =
     let visible =
         server.SceneStack
-        |> List.filter SceneWindow.isVisible
+        |> List.filter (isOnCurrentWorkspace server)
         |> List.rev
     match visible with
     | [] -> ()
@@ -4249,26 +4237,24 @@ let private wm2Circulate (server: Server) (activeFirst: bool) =
                 | None -> visible.Head
         wm2ActivateAndWarp server target
 
-let private addHiddenWindow (server: Server) (sw: SceneWindow) =
-    if not (server.HiddenWindows |> List.exists (sceneWindowSame sw)) then
-        server.HiddenWindows <- server.HiddenWindows @ [ sw ]
 
 let private hideSceneWindow (server: Server) (sw: SceneWindow) =
     requestFrame server
-    addHiddenWindow server sw
     match sw with
-    | WaylandWindow tl -> tl.XdgSurface.Surface.Mapped <- false
-    | BuiltinWindow w -> w.Visible <- false; w.NeedsRedraw <- true
+    | WaylandWindow tl -> CompositorState.minimize server.CompositorState tl
+    | BuiltinWindow w ->
+        if not (server.HiddenWindows |> List.exists (sceneWindowSame sw)) then
+            server.HiddenWindows <- server.HiddenWindows @ [ sw ]
+        w.Visible <- false
+        w.NeedsRedraw <- true
     server.SceneStack <- server.SceneStack |> List.filter (fun existing -> not (sceneWindowSame existing sw))
     match server.FocusedWindow with
     | Some focused when sceneWindowSame focused sw ->
-        setFocus server None
-        server.SceneStack |> List.tryFind SceneWindow.isVisible |> setFocus server
+        server.SceneStack |> List.tryFind (isOnCurrentWorkspace server) |> setFocus server
     | _ -> ()
 
 let private restoreHiddenWindow (server: Server) id =
-    requestFrame server
-    match server.HiddenWindows |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
+    match hiddenSceneWindows server |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
     | None -> ()
     | Some sw ->
         server.HiddenWindows <- server.HiddenWindows |> List.filter (fun existing -> SceneWindow.id existing <> id)
@@ -4282,7 +4268,7 @@ let private launchAppCommand (cmd: string) =
 
 let private wm2OpenRootMenu (server: Server) x y =
     let hiddenItems =
-        server.HiddenWindows
+        hiddenSceneWindows server
         |> List.map (fun sw -> { Label = SceneWindow.title sw; Action = Wm2MenuRestoreWindow (SceneWindow.id sw); AlignRight = false })
     let allowExit = x > server.ScreenWidth - 4 && y > server.ScreenHeight - 4
     let items =
@@ -4393,13 +4379,7 @@ let private updateWm2ButtonGrab (server: Server) =
 let private requestCloseSceneWindow (server: Server) (sw: SceneWindow) =
     server.HiddenWindows <- server.HiddenWindows |> List.filter (fun existing -> not (sceneWindowSame existing sw))
     match sw with
-    | WaylandWindow toplevel ->
-        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-        | Some client ->
-            sendToplevelClose client toplevel
-            if client.SendOffset > 0 then
-                flushClient client
-        | None -> ()
+    | WaylandWindow toplevel -> requestToplevelClose server toplevel |> ignore
     | BuiltinWindow _ ->
         hideSceneWindow server sw
 
@@ -4467,14 +4447,8 @@ let presentBusyTimed (server: Server) (nowMs: int64) =
         | None -> false)
 
 /// Main render loop iteration
-let renderFrame (server: Server) =
-    server.FrameCount <- server.FrameCount + 1UL
-
-    // NOTE: the wall-clock housekeeping that used to live here (clock/system-monitor
-    // ticks, toast expiry, auto-lock, idle-notify, clipboard capture pumping) now
-    // runs off event-loop timers registered in `main`, so it keeps ticking at a
-    // fixed rate whether or not we composite - and an idle desktop composites
-    // nothing at all.
+/// Apply desktop transitions after dispatch, independently of scanout availability.
+let private reconcileDesktop (server: Server) =
     updateWm2ButtonGrab server
 
     // Sync scene stack with Wayland toplevel lifecycle
@@ -4488,8 +4462,24 @@ let renderFrame (server: Server) =
     ForeignToplevel.reconcile server.CompositorState |> List.iter flushClient
     // Deliver any virtual-keyboard input to the focused surface
     drainVirtualInput server
-    // Send ext-session-lock `locked` once the lock surface is up
-    SessionLock.reconcile server.CompositorState |> List.iter flushClient
+
+let private completePresentation (server: Server) (crtc: uint32) =
+    let barrier = server.LockPresentation
+    barrier.Complete(crtc)
+    match server.CompositorState.SessionLock with
+    | Some locked when not locked.LockedSent ->
+        let outputs =
+            match server.DrmBackend with
+            | Some drm -> drm.Outputs |> Seq.map (fun output -> output.Crtc.Id)
+            | None -> Seq.singleton 0u
+        if barrier.AllVisible(outputs, locked) then
+            SessionLock.reconcile server.CompositorState (Some locked) |> List.iter flushClient
+    | _ -> ()
+
+let renderFrame (server: Server) =
+    let contents = server.CompositorState.SessionLock |> Option.filter (fun l ->
+        l.LockSurface |> Option.exists (fun s -> s.Current.Buffer.IsSome))
+    server.FrameCount <- server.FrameCount + 1UL
 
     match server.DrmBackend with
     | Some drm when drm.Paused ->
@@ -4513,10 +4503,12 @@ let renderFrame (server: Server) =
                     // and CPU encoders pull pixels later via readbackIfNeeded.
                     renderToHeadless server true
                     // Blit FBO -> GBM window surface and eglSwapBuffers
-                    gpu.Present() |> ignore
-                    // Lock the new front buffer and mode-set/page-flip it
-                    if not (DrmBackend.presentGlFrame drm output) && server.FrameCount % 600UL = 1UL then
-                        printfn "[drm] presentGlFrame failed (frame %d)" server.FrameCount
+                    if gpu.Present() && DrmBackend.presentGlFrame drm output then
+                        server.LockPresentation.Submit(output.Crtc.Id, contents)
+                        if not output.WaitingForFlip || output.FlipFallbackUntilMs <> 0L then
+                            completePresentation server output.Crtc.Id
+                    elif server.FrameCount % 600UL = 1UL then
+                        printfn "[drm] scanout failed (frame %d)" server.FrameCount
 
                     let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                     for (client, _, _) in server.Clients do
@@ -4539,6 +4531,9 @@ let renderFrame (server: Server) =
 
                     // Set CRTC to display the dumb buffer
                     let ret = DrmBackend.DrmBackendImpl.setModeSync drm.DrmFd output.Crtc.Id output.DumbFb output.Connector.Id output.Mode
+                    if ret = 0 then
+                        server.LockPresentation.Submit(output.Crtc.Id, contents)
+                        completePresentation server output.Crtc.Id
                     if server.FrameCount = 1UL then
                         printfn "[drm-debug] setModeSync (dumb) returned: %d" ret
 
@@ -4556,6 +4551,8 @@ let renderFrame (server: Server) =
             | Some (GpuNvenc p) -> p.GlResource.IsSome
             | _ -> false
         renderToHeadless server skipReadback
+        server.LockPresentation.Submit(0u, contents)
+        completePresentation server 0u
 
         // Send frame callbacks
         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
@@ -4565,85 +4562,49 @@ let renderFrame (server: Server) =
             flushClient client
 
 
-/// Process messages from a client (callback version for event loop)
-let processClientData (server: Server) (client: Client) =
-    match readClientMessage client.Fd with
+/// Hit test visible shell popups first; they are above desktop windows.
+let private hitPopup (server: Server) px py =
+    server.CompositorState.Popups
+    |> List.tryPick (fun popup ->
+        if isPopupVisible server popup then
+            let w, h =
+                match popup.XdgSurface.Surface.Current.Buffer with
+                | Some buf -> buf.Width, buf.Height
+                | None -> popup.Positioner.Width, popup.Positioner.Height
+            if px >= popup.X && px < popup.X + w && py >= popup.Y && py < popup.Y + h then
+                Some (popup, px - popup.X, py - popup.Y)
+            else None
+        else None)
+
+let private pointerTarget (server: Server) =
+    match hitPopup server (int server.PointerX) (int server.PointerY) with
+    | Some (popup, rx, ry) -> Some (popup.XdgSurface.Surface, rx, ry)
     | None ->
-        false
-    | Some (buf, len, _) when len = 0 ->
-        // No data available (EAGAIN) - this shouldn't happen with event loop, but handle it
-        true
-    | Some (buf, len, fds) ->
-        // Add received fds to client's queue
-        for fd in fds do
-            client.ReceivedFds.Enqueue(fd)
+        match hitTestScene server server.PointerX server.PointerY with
+        | SceneToplevelClientHit(toplevel, rx, ry) -> Some (toplevel.XdgSurface.Surface, rx, ry)
+        | _ -> None
 
-        // Parse messages
-        let mutable off = 0
-        while off + 8 <= len do
-            let objectId = BitConverter.ToUInt32(buf, off)
-            let sizeOp = BitConverter.ToUInt32(buf, off + 4)
-            let size = int (sizeOp >>> 16)
-            let opcode = uint16 (sizeOp &&& 0xFFFFu)
+let private focusPointerTarget server =
+    match pointerTarget server with
+    | Some (surface, x, y) -> setPointerFocus server.CompositorState (Some surface) x y, x, y
+    | None -> setPointerFocus server.CompositorState None 0 0, 0, 0
 
-            if off + size <= len then
-                // Reset send buffer
-                client.SendOffset <- 0
+let private dismissVisiblePopups (server: Server) =
+    for popup in server.CompositorState.Popups do
+        if isPopupVisible server popup then
+            match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface with
+            | Some client ->
+                client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
+                flushClient client
+            | None -> ()
 
-                // Dispatch message (fd is now obtained from client.ReceivedFds queue inside dispatch)
-                dispatchMessage client server.CompositorState objectId opcode buf (off + 8) None
+let private pointerHasLock (state: CompositorState) =
+    match state.ActiveLockedPointer, state.PointerFocusedSurface with
+    | Some locked, Some focused -> obj.ReferenceEquals(locked.Surface, focused)
+    | _ -> false
 
-                // Send response if any
-                if client.SendOffset > 0 then
-                    if client.FdsToSend.Count > 0 then
-                        let sendFd = client.FdsToSend.Dequeue()
-                        sendToClientWithFd client.Fd client.SendBuffer client.SendOffset sendFd
-                    else
-                        sendToClient client.Fd client.SendBuffer client.SendOffset
-                    client.SendOffset <- 0
-
-                // A handler may have written events to *other* clients (clipboard
-                // and dnd forward wl_data_source events / fds to the source
-                // client, which is not the one being dispatched). Flush them now,
-                // before the per-frame sendFrameCallbacks resets their buffers.
-                for other in server.CompositorState.Clients do
-                    if not (obj.ReferenceEquals(other, client)) && other.SendOffset > 0 then
-                        if other.FdsToSend.Count > 0 then
-                            let sendFd = other.FdsToSend.Dequeue()
-                            sendToClientWithFd other.Fd other.SendBuffer other.SendOffset sendFd
-                        else
-                            sendToClient other.Fd other.SendBuffer other.SendOffset
-                        other.SendOffset <- 0
-
-            off <- off + size
-        true
-
-/// Resolve the (client, surface, relX, relY) under the current pointer position,
-/// used to route drag-and-drop enter/motion. Mirrors the normal pointer
-/// hit-testing (popups first, then the scene stack).
 let private dragTargetUnderPointer (server: Server) : (Client * WlSurface * int * int) option =
-    let px = int server.PointerX
-    let py = int server.PointerY
-    let popupHit =
-        server.CompositorState.Popups
-        |> List.tryPick (fun popup ->
-            let s = popup.XdgSurface.Surface
-            if s.Mapped then
-                let w, h =
-                    match s.Current.Buffer with
-                    | Some buf -> buf.Width, buf.Height
-                    | None -> popup.Positioner.Width, popup.Positioner.Height
-                if px >= popup.X && px < popup.X + w && py >= popup.Y && py < popup.Y + h then
-                    Some (s, px - popup.X, py - popup.Y)
-                else None
-            else None)
-    let surfaceHit =
-        match popupHit with
-        | Some hit -> Some hit
-        | None ->
-            match hitTestScene server server.PointerX server.PointerY with
-            | SceneToplevelClientHit(toplevel, rx, ry) -> Some (toplevel.XdgSurface.Surface, rx, ry)
-            | _ -> None
+    let surfaceHit = pointerTarget server
     match surfaceHit with
     | Some (surface, rx, ry) ->
         match findClientForSurface server.CompositorState.Clients surface with
@@ -4658,12 +4619,41 @@ let private flushClients (clients: Client list) =
 /// Handle libinput events
 let rec handleInputEvent (server: Server) (evt: InputEvent) =
     markInput server
-    if server.CompositorState.SessionLock.IsSome then ()  // locked: withhold input from apps
+    if server.CompositorState.SessionLock.IsSome then
+        let st = server.CompositorState
+        match evt with
+        | KeyboardKey e -> dispatchKey server e.TimeMs e.Keycode (e.State = KeyState.Pressed)
+        | _ ->
+            match st.SessionLock |> Option.bind (fun lock -> lock.LockSurface |> Option.map (fun surface -> lock, surface)) with
+            | Some (lock, surface) when surface.Current.Buffer.IsSome ->
+                match st.Clients |> List.tryFind (fun c -> c.Fd = lock.OwnerClientFd) with
+                | Some client ->
+                    match evt with
+                    | PointerMotion e ->
+                        server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + e.Dx))
+                        server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + e.Dy))
+                    | PointerMotionAbsolute e ->
+                        server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) e.X)
+                        server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) e.Y)
+                    | _ -> ()
+                    ensurePointerFocus st surface (int server.PointerX) (int server.PointerY)
+                    match evt with
+                    | PointerMotion e -> sendPointerMotion client e.TimeMs (int server.PointerX) (int server.PointerY)
+                    | PointerMotionAbsolute e -> sendPointerMotion client e.TimeMs (int server.PointerX) (int server.PointerY)
+                    | PointerButton e -> sendPointerButton client st e.TimeMs e.Button (e.State = ButtonState.Pressed)
+                    | PointerScroll e ->
+                        e.Vertical |> Option.iter (fun v -> sendPointerAxis client e.TimeMs 0u (int (v * 2560.0)))
+                        e.Horizontal |> Option.iter (fun v -> sendPointerAxis client e.TimeMs 1u (int (v * 2560.0)))
+                    | _ -> ()
+                    sendPointerFrame client
+                    flushClient client
+                | None -> ()
+            | _ -> ()
     else
     match evt with
     // Builtin lock curtain: swallow pointer/touch so clicks can't reach the
     // desktop underneath. Keyboard still flows to dispatchKey (PIN / unlock).
-    | (PointerMotion _ | PointerButton _ | PointerScroll _ | TouchDown _ | TouchUp _ | TouchMotion _ | TouchFrame)
+    | (PointerMotion _ | PointerMotionAbsolute _ | PointerButton _ | PointerScroll _ | TouchDown _ | TouchUp _ | TouchMotion _ | TouchFrame | TouchCancel)
         when Composit.Applets.LockScreen.Locked -> ()
     | DeviceAdded(name, hasKb, hasPtr) ->
         printfn "[input] Device added: %s (keyboard=%b, pointer=%b)" name hasKb hasPtr
@@ -4686,7 +4676,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
     | PointerMotion evt when DataExchange.isDragGrabbing server.CompositorState ->
         // During a drag the source holds an implicit pointer grab: move the
         // pointer and route enter/leave/motion to the data device, not surfaces.
-        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        let isLocked = pointerHasLock server.CompositorState
         if not isLocked then
             server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
             server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
@@ -4698,7 +4688,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
         // lock motion to the grabbed surface. Do NOT send enter/leave — a client
         // that receives leave treats it as a button release, which cancels the
         // drag-threshold tracking that makes it call start_drag.
-        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        let isLocked = pointerHasLock server.CompositorState
         if not isLocked then
             server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
             server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
@@ -4706,21 +4696,23 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
         | Some (surface, ox, oy) ->
             match findClientForSurface server.CompositorState.Clients surface with
             | Some client ->
-                sendPointerMotion client evt.TimeMs (int server.PointerX - ox) (int server.PointerY - oy)
-                sendPointerFrame client
+                sendRelativePointerMotion client evt.TimeMs evt.Dx evt.Dy
+                if not isLocked then
+                    sendPointerMotion client evt.TimeMs (int server.PointerX - ox) (int server.PointerY - oy)
+                    sendPointerFrame client
                 flushClient client
             | None -> ()
         | None -> ()
 
     | PointerMotion evt when server.Wm2Menu.IsSome ->
-        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        let isLocked = pointerHasLock server.CompositorState
         if not isLocked then
             server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (server.PointerX + evt.Dx))
             server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (server.PointerY + evt.Dy))
 
     | PointerMotion evt ->
         // Check for pointer lock
-        let isLocked = server.CompositorState.ActiveLockedPointer.IsSome
+        let isLocked = pointerHasLock server.CompositorState
 
         // Update pointer position (with clamping) unless locked
         if not isLocked then
@@ -4730,58 +4722,9 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
         // Handle active grab (move/resize)
         match server.Grab with
         | MoveGrab(toplevel, startX, startY, origX, origY) ->
-            // Update toplevel position based on pointer delta
-            toplevel.X <- origX + int (server.PointerX - startX)
-            toplevel.Y <- origY + int (server.PointerY - startY)
-        | ResizeGrab(toplevel, startX, startY, origW, origH, edges) ->
-            // Calculate new size based on pointer delta and edges
-            // Edges: 1=top, 2=bottom, 4=left, 8=right (can be combined)
-            let dx = int (server.PointerX - startX)
-            let dy = int (server.PointerY - startY)
-
-            let mutable newW = origW
-            let mutable newH = origH
-            let mutable newX = toplevel.X
-            let mutable newY = toplevel.Y
-
-            // Right edge
-            if edges &&& 8u <> 0u then
-                newW <- max 1 (origW + dx)
-            // Left edge
-            if edges &&& 4u <> 0u then
-                newW <- max 1 (origW - dx)
-                newX <- toplevel.X + dx
-            // Bottom edge
-            if edges &&& 2u <> 0u then
-                newH <- max 1 (origH + dy)
-            // Top edge
-            if edges &&& 1u <> 0u then
-                newH <- max 1 (origH - dy)
-                newY <- toplevel.Y + dy
-
-            // Apply min/max constraints
-            if toplevel.MinWidth > 0 then newW <- max toplevel.MinWidth newW
-            if toplevel.MinHeight > 0 then newH <- max toplevel.MinHeight newH
-            if toplevel.MaxWidth > 0 then newW <- min toplevel.MaxWidth newW
-            if toplevel.MaxHeight > 0 then newH <- min toplevel.MaxHeight newH
-
-            toplevel.Width <- newW
-            toplevel.Height <- newH
-            if edges &&& 4u <> 0u then toplevel.X <- newX
-            if edges &&& 1u <> 0u then toplevel.Y <- newY
-
-            // Send configure to notify client of new size
-            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-            | Some client ->
-                let serial = CompositorState.nextSerial server.CompositorState
-                toplevel.XdgSurface.ConfigureSerial <- serial
-                let statesArray = toplevel.States |> Set.toArray
-                let mutable off = 0
-                off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id newW newH statesArray
-                off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-                client.SendOffset <- off
-                flushClient client
-            | None -> ()
+            moveToplevel server toplevel (origX + int (server.PointerX - startX)) (origY + int (server.PointerY - startY))
+        | ResizeGrab(toplevel, startX, startY, x, y, w, h, edges) ->
+            resizeToplevelFromGrab server toplevel startX startY x y w h edges
         | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
             appWin.X <- origX + int (server.PointerX - startX)
             appWin.Y <- origY + int (server.PointerY - startY)
@@ -4795,27 +4738,14 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
             updateWm2ButtonGrab server
         | NoGrab -> ()
 
-        // Send relative pointer motion to all registered relative pointers
-        let timestampUs = uint64 evt.TimeMs * 1000UL
-        let timestampHi = uint32 (timestampUs >>> 32)
-        let timestampLo = uint32 timestampUs
-        let dxFixed = int (evt.Dx * 256.0)
-        let dyFixed = int (evt.Dy * 256.0)
-
-        for relPtr in server.CompositorState.RelativePointers do
-            // Find the client that owns this relative pointer
-            for client in server.CompositorState.Clients do
-                if client.Objects.ContainsKey(relPtr.Id) then
-                    let off = Events.relativePointerRelativeMotion client.SendBuffer 0 relPtr.Id timestampHi timestampLo dxFixed dyFixed dxFixed dyFixed
-                    client.SendOffset <- off
-                    flushClient client
-
-        // If locked, don't send regular motion events
-        if isLocked then ()
+        // A locked pointer keeps focus while delivering only relative motion.
+        if isLocked then
+            match server.CompositorState.PointerFocusedSurface |> Option.bind (findClientForSurface server.CompositorState.Clients) with
+            | Some client ->
+                sendRelativePointerMotion client evt.TimeMs evt.Dx evt.Dy
+                flushClient client
+            | None -> ()
         else
-            let px = int server.PointerX
-            let py = int server.PointerY
-
             // Focus-follows-mouse — wm2 specifically depends on this for its
             // hover-fill effect, but we enable it whenever the default UI
             // theme is wm2 (other themes don't expect FFM semantics).
@@ -4832,75 +4762,13 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
                     | _ -> false
                 if not sameAsFocus then setFocus server hovered
 
-            // Hit test popups first (they render on top)
-            let popupHit =
-                server.CompositorState.Popups
-                |> List.tryPick (fun popup ->
-                    let s = popup.XdgSurface.Surface
-                    if s.Mapped then
-                        let w, h =
-                            match s.Current.Buffer with
-                            | Some buf -> buf.Width, buf.Height
-                            | None -> popup.Positioner.Width, popup.Positioner.Height
-                        if px >= popup.X && px < popup.X + w &&
-                           py >= popup.Y && py < popup.Y + h then
-                            Some (popup, px - popup.X, py - popup.Y)
-                        else None
-                    else None)
-
-            let surfaceUnderCursor, relX, relY =
-                match popupHit with
-                | Some (popup, rx, ry) -> Some popup.XdgSurface.Surface, rx, ry
-                | None ->
-                    // Hit test unified scene stack
-                    let hitResult = hitTestScene server server.PointerX server.PointerY
-                    match hitResult with
-                    | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
-                    | _ -> None, 0, 0
-
-            // Handle pointer enter/leave events
-            let previousSurface = server.CompositorState.PointerFocusedSurface
-            let surfaceChanged =
-                match previousSurface, surfaceUnderCursor with
-                | None, None -> false
-                | Some prev, Some curr -> prev.Id <> curr.Id
-                | _ -> true
-
-            if surfaceChanged then
-                // Send leave event to old surface
-                match previousSurface with
-                | Some oldSurface ->
-                    match findClientForSurface server.CompositorState.Clients oldSurface with
-                    | Some oldClient ->
-                        sendPointerLeave oldClient server.CompositorState oldSurface
-                        sendPointerFrame oldClient
-                        flushClient oldClient
-                    | None -> ()
-                | None -> ()
-
-                // Send enter event to new surface
-                match surfaceUnderCursor with
-                | Some newSurface ->
-                    match findClientForSurface server.CompositorState.Clients newSurface with
-                    | Some newClient ->
-                        sendPointerEnter newClient server.CompositorState newSurface relX relY
-                        sendPointerFrame newClient
-                        flushClient newClient
-                    | None -> ()
-                | None -> ()
-
-                // Update pointer focus
-                server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
-
-            // Send motion event to current surface
-            match surfaceUnderCursor with
-            | Some surface ->
-                match findClientForSurface server.CompositorState.Clients surface with
-                | Some client ->
-                    sendPointerMotion client evt.TimeMs relX relY
-                    sendPointerFrame client
-                    flushClient client
-                | None -> ()
+            let owner, relX, relY = focusPointerTarget server
+            match owner with
+            | Some client ->
+                sendRelativePointerMotion client evt.TimeMs evt.Dx evt.Dy
+                sendPointerMotion client evt.TimeMs relX relY
+                sendPointerFrame client
+                flushClient client
             | None -> ()
 
     | PointerButton evt when DataExchange.isDragGrabbing server.CompositorState
@@ -4919,6 +4787,24 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
 
     | PointerButton evt when evt.Button = 0x111u && isWm2Theme() ->
         wm2HandleRightButton server (evt.State = ButtonState.Pressed) |> ignore
+
+    | PointerButton evt when server.CompositorState.PointerGrab.IsSome
+                             && (match server.Grab with NoGrab -> true | _ -> false) ->
+        let state = server.CompositorState
+        let pressed = evt.State = ButtonState.Pressed
+        match state.PointerGrab with
+        | Some (surface, _, _) ->
+            match findClientForSurface state.Clients surface with
+            | Some client ->
+                sendPointerButton client state evt.TimeMs evt.Button pressed
+                sendPointerFrame client
+                flushClient client
+            | None -> ()
+        | None -> ()
+        state.PointerButtonCount <- state.PointerButtonCount + (if pressed then 1 else -1)
+        if state.PointerButtonCount = 0 then
+            state.PointerGrab <- None
+            if not (pointerHasLock state) then focusPointerTarget server |> ignore
 
     | PointerButton evt ->
         let pressed = (evt.State = ButtonState.Pressed)
@@ -4943,7 +4829,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
                 if server.PointerX <= m then snapToplevel server toplevel "left"
                 elif server.PointerX >= float server.ScreenWidth - m then snapToplevel server toplevel "right"
                 elif server.PointerY <= float 36 + m then snapToplevel server toplevel "max"
-            | ResizeGrab(toplevel, _, _, _, _, _) ->
+            | ResizeGrab(toplevel, _, _, _, _, _, _, _) ->
                 printfn "[grab] Ended resize grab for toplevel %d" toplevel.Id
                 server.Grab <- NoGrab
             | AppWindowMoveGrab _ ->
@@ -4957,26 +4843,9 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
         let px = int server.PointerX
         let py = int server.PointerY
 
-        // Hit test popups first (they render on top)
-        let popupHit =
-            server.CompositorState.Popups
-            |> List.tryFind (fun popup ->
-                let s = popup.XdgSurface.Surface
-                if s.Mapped then
-                    let w, h =
-                        match s.Current.Buffer with
-                        | Some buf -> buf.Width, buf.Height
-                        | None -> popup.Positioner.Width, popup.Positioner.Height
-                    px >= popup.X && px < popup.X + w &&
-                    py >= popup.Y && py < popup.Y + h
-                else false)
-
-        match popupHit with
-        | Some popup ->
-            // Click inside popup — deliver button event to popup surface
+        match hitPopup server px py with
+        | Some (popup, relX, relY) ->
             let surface = popup.XdgSurface.Surface
-            let relX = px - popup.X
-            let relY = py - popup.Y
             if pressed && server.CompositorState.PointerGrab.IsNone then
                 server.CompositorState.PointerGrab <- Some (surface, px - relX, py - relY)
             ensurePointerFocus server.CompositorState surface relX relY
@@ -4988,14 +4857,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
             | None -> ()
         | None ->
 
-        // Click outside all popups — dismiss them
-        if pressed && not server.CompositorState.Popups.IsEmpty then
-            for popup in server.CompositorState.Popups do
-                match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface with
-                | Some client ->
-                    client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
-                    flushClient client
-                | None -> ()
+        if pressed then dismissVisiblePopups server
 
         // The panel and its popups (launcher / notification center) sit above the
         // scene stack and aren't in the scene hit-test; handle them first.
@@ -5045,12 +4907,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
                     match sw with
                     | WaylandWindow toplevel ->
                         printfn "[decoration] Close button clicked for '%s'" toplevel.Title
-                        match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                        | Some client ->
-                            sendToplevelClose client toplevel
-                            if client.SendOffset > 0 then
-                                flushClient client
-                        | None -> ()
+                        requestToplevelClose server toplevel |> ignore
                     | BuiltinWindow _ -> ()
 
                 | WindowDecorations.MaximizeButton ->
@@ -5093,7 +4950,7 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
                     | WaylandWindow toplevel ->
                         if evt.Button = 0x110u then
                             let edges = resizeEdgeFlags edge
-                            server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
+                            startResizeGrab server toplevel edges
                             printfn "[grab] Started resize grab for '%s' via border (edges=%d)" toplevel.Title edges
                     | BuiltinWindow appWin ->
                         if evt.Button = 0x110u then
@@ -5231,38 +5088,64 @@ let private recreateEncoder (server: Server) (w: int) (h: int) =
 /// Resize the virtual output to (w, h): render target, GL backend, encoder, and
 /// re-emit the advertised wl_output mode so clients relayout. Drives "dynamic
 /// resolution" (client picks its viewport size).
-let resizeOutput (server: Server) (newW: int) (newH: int) =
-    let w = max 320 (min 7680 (newW &&& ~~~1))   // clamp + even dims (encoders prefer it)
-    let h = max 240 (min 4320 (newH &&& ~~~1))
-    if w <> server.ScreenWidth || h <> server.ScreenHeight then
+let resizeOutput (server: Server) (newW: int) (newH: int) (beforeOutputEvents: unit -> unit) =
+    let w, h = Composit.Compositor.normalizeOutputSize newW newH
+    if server.DrmBackend.IsNone && (w <> server.ScreenWidth || h <> server.ScreenHeight) then
         printfn "[resize] output %dx%d -> %dx%d" server.ScreenWidth server.ScreenHeight w h
+        match gpuBackend with
+        | Some gpu ->
+            gpu.Backend.Init server.ScreenWidth server.ScreenHeight
+            match server.Encoder with
+            | Some (GlNvenc p) -> Composit.NvencEncoder.destroyGlNvencPipeline p
+            | _ -> ()
+            let destroyAddress = Composit.Egl.procAddress "eglDestroyImageKHR"
+            let destroyImage =
+                if destroyAddress = 0n then None
+                else Some (System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Composit.Egl.EglDestroyImageKHRDelegate>(destroyAddress))
+            let seen = System.Collections.Generic.HashSet<WlBuffer>(HashIdentity.Reference)
+            for buffer in liveBuffers server do
+                if seen.Add buffer then
+                    if buffer.GlTex2D <> 0u then
+                        Composit.Egl.Gles.glDeleteTextures(1, [| buffer.GlTex2D |])
+                        buffer.GlTex2D <- 0u
+                        buffer.GlTexDirty <- true
+                    match buffer.Data with
+                    | Some (DmaBufGpu(planes, Some tex)) ->
+                        Composit.Egl.Gles.glDeleteTextures(1, [| tex.GlTextureId |])
+                        destroyImage |> Option.iter (fun destroy -> destroy.Invoke(tex.EglDisplay, tex.EglImage) |> ignore)
+                        buffer.Data <- Some (DmaBufGpu(planes, None))
+                    | _ -> ()
+            drainDeadTextures ()
+            server.CompositorState.GpuContext <- None
+            gpuBackend <- None
+            tryInitGpuBackend w h |> ignore
+            setupGpuContext server
+        | None -> ()
         server.ScreenWidth <- w
         server.ScreenHeight <- h
-        server.CompositorState.ScreenWidth <- w
-        server.CompositorState.ScreenHeight <- h
         server.HeadlessFramebuffer <- Some(Array.zeroCreate<byte> (w * h * 4))
-        (match gpuBackend with
-         | Some _ -> gpuBackend <- None; tryInitGpuBackend w h |> ignore   // recreate the GL pbuffer
-         | None -> ())
+        fbNeedsReadback <- false
+        Composit.Libinput.screenW <- w
+        Composit.Libinput.screenH <- h
         recreateEncoder server w h
-        // Re-emit wl_output.mode to every client's wl_output so apps relayout.
-        for (client, _, _) in server.Clients do
-            let outputs =
-                client.Objects |> Map.toSeq
-                |> Seq.choose (fun (id, o) -> match o with OutputObj _ -> Some id | _ -> None) |> Seq.toList
-            if not outputs.IsEmpty then
-                let mutable off = client.SendOffset
-                for oid in outputs do
-                    off <- Seat.OutputEvents.mode client.SendBuffer off oid 3u w h 60000
-                    off <- Seat.OutputEvents.donev client.SendBuffer off oid
-                client.SendOffset <- off
-                flushClient client
-        // Panel spans the new width.
+        beforeOutputEvents ()
+        Composit.Compositor.resizeOutputGeometry server.CompositorState w h
+        for (client, _, _) in server.Clients do flushClient client
         match server.PanelWindow with Some p -> p.Width <- w; p.NeedsRedraw <- true | None -> ()
+        requestFrame server
 
 let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
     if messages.IsEmpty then ()
-    elif server.CompositorState.SessionLock.IsSome then markInput server  // locked: withhold remote input
+    elif server.CompositorState.SessionLock.IsSome then
+        for msg in messages do
+            let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
+            match msg with
+            | Composit.Streaming.KeyDown key -> dispatchKey server time key true
+            | Composit.Streaming.KeyUp key -> dispatchKey server time key false
+            | Composit.Streaming.MouseMove(x, y) -> handleInputEvent server (PointerMotionAbsolute { TimeMs = time; X = float x; Y = float y })
+            | Composit.Streaming.MouseButton(button, pressed) -> handleInputEvent server (PointerButton { TimeMs = time; Button = uint32 (0x10F + button); State = if pressed then ButtonState.Pressed else ButtonState.Released })
+            | Composit.Streaming.Scroll(dx, dy) -> handleInputEvent server (PointerScroll { TimeMs = time; Vertical = Some (float dy * 1.5); Horizontal = Some (float dx * 1.5); VerticalDiscrete = None; HorizontalDiscrete = None })
+            | _ -> ()
     else
         markInput server
         for msg in messages do
@@ -5275,9 +5158,10 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
             | Composit.Streaming.SetClipboard text ->
                 // browser→desktop: make browser-copied text the Wayland selection
                 DataExchange.setExternalClipboard server.CompositorState text
+                flushClients server.CompositorState.Clients
             | Composit.Streaming.SetResolution(w, h) ->
                 // dynamic resolution: the client's viewport drives the output size
-                resizeOutput server w h
+                resizeOutput server w h ignore
             | Composit.Streaming.FileBegin(id, name, size) -> Composit.FileDrop.fileBegin id name size
             | Composit.Streaming.FileChunk(id, bytes) -> Composit.FileDrop.fileChunk id bytes
             | Composit.Streaming.FileEnd id -> Composit.FileDrop.fileEnd id
@@ -5301,40 +5185,12 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 // Set absolute pointer position
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
-                let px = int server.PointerX
-                let py = int server.PointerY
-
                 // Handle active grab (move/resize)
                 match server.Grab with
                 | MoveGrab(toplevel, startX, startY, origX, origY) ->
-                    toplevel.X <- origX + int (server.PointerX - startX)
-                    toplevel.Y <- origY + int (server.PointerY - startY)
-                | ResizeGrab(toplevel, startX, startY, origW, origH, edges) ->
-                    let dx = int (server.PointerX - startX)
-                    let dy = int (server.PointerY - startY)
-                    let mutable newW = origW
-                    let mutable newH = origH
-                    if edges &&& 8u <> 0u then newW <- max 1 (origW + dx)
-                    if edges &&& 4u <> 0u then newW <- max 1 (origW - dx)
-                    if edges &&& 2u <> 0u then newH <- max 1 (origH + dy)
-                    if edges &&& 1u <> 0u then newH <- max 1 (origH - dy)
-                    if toplevel.MinWidth > 0 then newW <- max toplevel.MinWidth newW
-                    if toplevel.MinHeight > 0 then newH <- max toplevel.MinHeight newH
-                    if toplevel.MaxWidth > 0 then newW <- min toplevel.MaxWidth newW
-                    if toplevel.MaxHeight > 0 then newH <- min toplevel.MaxHeight newH
-                    toplevel.Width <- newW
-                    toplevel.Height <- newH
-                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                    | Some client ->
-                        let serial = CompositorState.nextSerial server.CompositorState
-                        toplevel.XdgSurface.ConfigureSerial <- serial
-                        let statesArray = toplevel.States |> Set.toArray
-                        let mutable off = 0
-                        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id newW newH statesArray
-                        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-                        client.SendOffset <- off
-                        flushClient client
-                    | None -> ()
+                    moveToplevel server toplevel (origX + int (server.PointerX - startX)) (origY + int (server.PointerY - startY))
+                | ResizeGrab(toplevel, startX, startY, x, y, w, h, edges) ->
+                    resizeToplevelFromGrab server toplevel startX startY x y w h edges
                 | AppWindowMoveGrab(appWin, startX, startY, origX, origY) ->
                     appWin.X <- origX + int (server.PointerX - startX)
                     appWin.Y <- origY + int (server.PointerY - startY)
@@ -5348,31 +5204,6 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     updateWm2ButtonGrab server
                 | NoGrab -> ()
 
-                // Hit test popups first (they render on top)
-                let popupHit =
-                    server.CompositorState.Popups
-                    |> List.tryPick (fun popup ->
-                        let s = popup.XdgSurface.Surface
-                        if s.Mapped then
-                            let w, h =
-                                match s.Current.Buffer with
-                                | Some buf -> buf.Width, buf.Height
-                                | None -> popup.Positioner.Width, popup.Positioner.Height
-                            if px >= popup.X && px < popup.X + w &&
-                               py >= popup.Y && py < popup.Y + h then
-                                Some (popup, px - popup.X, py - popup.Y)
-                            else None
-                        else None)
-
-                let surfaceUnderCursor, relX, relY =
-                    match popupHit with
-                    | Some (popup, rx, ry) ->
-                        Some popup.XdgSurface.Surface, rx, ry
-                    | None ->
-                        let sceneHit = hitTestScene server server.PointerX server.PointerY
-                        match sceneHit with
-                        | SceneToplevelClientHit(toplevel, rx, ry) -> Some toplevel.XdgSurface.Surface, rx, ry
-                        | _ -> None, 0, 0
 
                 // Focus-follows-mouse for wm2 (web-client motion path)
                 let ffmActive =
@@ -5388,48 +5219,12 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                         | _ -> false
                     if not sameAsFocus then setFocus server hovered
 
-                // Handle pointer enter/leave events
-                let previousSurface = server.CompositorState.PointerFocusedSurface
-                let surfaceChanged =
-                    match previousSurface, surfaceUnderCursor with
-                    | None, None -> false
-                    | Some prev, Some curr -> prev.Id <> curr.Id
-                    | _ -> true
-
-                if surfaceChanged then
-                    // Send leave to old surface
-                    match previousSurface with
-                    | Some oldSurface ->
-                        match findClientForSurface server.CompositorState.Clients oldSurface with
-                        | Some oldClient ->
-                            sendPointerLeave oldClient server.CompositorState oldSurface
-                            sendPointerFrame oldClient
-                            flushClient oldClient
-                        | None -> ()
-                    | None -> ()
-
-                    // Send enter to new surface
-                    match surfaceUnderCursor with
-                    | Some newSurface ->
-                        match findClientForSurface server.CompositorState.Clients newSurface with
-                        | Some newClient ->
-                            sendPointerEnter newClient server.CompositorState newSurface relX relY
-                            sendPointerFrame newClient
-                            flushClient newClient
-                        | None -> ()
-                    | None -> ()
-
-                    server.CompositorState.PointerFocusedSurface <- surfaceUnderCursor
-
-                // Send motion event
-                match surfaceUnderCursor with
-                | Some surface ->
-                    match findClientForSurface server.CompositorState.Clients surface with
-                    | Some client ->
-                        sendPointerMotion client time relX relY
-                        sendPointerFrame client
-                        flushClient client
-                    | None -> ()
+                let owner, relX, relY = focusPointerTarget server
+                match owner with
+                | Some client ->
+                    sendPointerMotion client time relX relY
+                    sendPointerFrame client
+                    flushClient client
                 | None -> ()
 
             | Composit.Streaming.MouseButton(button, pressed) when wm2HandleButtonGrabButton server (uint32 (0x10F + button)) pressed ->
@@ -5455,25 +5250,9 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                 let px = int server.PointerX
                 let py = int server.PointerY
 
-                // Hit test popups first
-                let popupHit =
-                    server.CompositorState.Popups
-                    |> List.tryFind (fun popup ->
-                        let s = popup.XdgSurface.Surface
-                        if s.Mapped then
-                            let w, h =
-                                match s.Current.Buffer with
-                                | Some buf -> buf.Width, buf.Height
-                                | None -> popup.Positioner.Width, popup.Positioner.Height
-                            px >= popup.X && px < popup.X + w &&
-                            py >= popup.Y && py < popup.Y + h
-                        else false)
-
-                match popupHit with
-                | Some popup ->
+                match hitPopup server px py with
+                | Some (popup, relX, relY) ->
                     let surface = popup.XdgSurface.Surface
-                    let relX = px - popup.X
-                    let relY = py - popup.Y
                     ensurePointerFocus server.CompositorState surface relX relY
                     match findClientForSurface server.CompositorState.Clients surface with
                     | Some client ->
@@ -5483,14 +5262,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     | None -> ()
                 | None ->
 
-                // Dismiss popups on click outside
-                if pressed && not server.CompositorState.Popups.IsEmpty then
-                    for popup in server.CompositorState.Popups do
-                        match findClientForSurface server.CompositorState.Clients popup.XdgSurface.Surface with
-                        | Some client ->
-                            client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
-                            flushClient client
-                        | None -> ()
+                if pressed then dismissVisiblePopups server
 
                 // The panel and its popups (launcher / notification center) sit
                 // above the scene stack; handle them before window hit-testing.
@@ -5532,13 +5304,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                             match decorationHit with
                             | WindowDecorations.CloseButton ->
                                 match sw with
-                                | WaylandWindow toplevel ->
-                                    match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                                    | Some client ->
-                                        sendToplevelClose client toplevel
-                                        if client.SendOffset > 0 then
-                                            flushClient client
-                                    | None -> ()
+                                | WaylandWindow toplevel -> requestToplevelClose server toplevel |> ignore
                                 | BuiltinWindow _ -> ()
                             | WindowDecorations.MinimizeButton ->
                                 if isWm2Theme() && evdevButton = 0x110u then
@@ -5557,7 +5323,7 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                                 | WaylandWindow toplevel ->
                                     if evdevButton = 0x110u then
                                         let edges = resizeEdgeFlags edge
-                                        server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
+                                        startResizeGrab server toplevel edges
                                 | BuiltinWindow appWin ->
                                     if evdevButton = 0x110u then
                                         let edges = resizeEdgeFlags edge
@@ -5608,8 +5374,11 @@ let removeClient (server: Server) (fd: int) =
     // Find the client and clean up
     match server.Clients |> List.tryFind (fun (_, f, _) -> f = fd) with
     | Some (client, _, eventSource) ->
-        // Remove event source from event loop
-        match eventSource with Some es -> server.Loop.RemoveSource(es) | None -> ()
+        WaylandTransport.stop client
+        eventSource |> Option.iter server.Loop.RemoveSource
+        client.WritableSource |> Option.iter server.Loop.RemoveSource
+        client.WritableSource <- None
+        client.RegisterWritable <- None
 
         // Collect actual object references owned by this client (use reference equality
         // since protocol object IDs are client-scoped and can collide across clients)
@@ -5630,6 +5399,11 @@ let removeClient (server: Server) (fd: int) =
 
         let state = server.CompositorState
 
+        // A departed locker leaves the curtain opaque, without a dangling surface.
+        match state.SessionLock with
+        | Some locked when locked.OwnerClientFd = fd -> locked.LockSurface <- None
+        | _ -> ()
+        state.PresentationFeedbacks <- state.PresentationFeedbacks |> List.filter (fun (s, _) -> not (isClientSurface s))
         // Remove toplevels owned by this client
         state.Toplevels <- state.Toplevels |> List.filter (fun tl ->
             not (clientToplevels |> Array.exists (fun ct -> obj.ReferenceEquals(tl, ct))))
@@ -5644,9 +5418,11 @@ let removeClient (server: Server) (fd: int) =
         state.LayerSurfaces <- state.LayerSurfaces |> List.filter (fun ls ->
             not (clientLayerSurfaces |> Array.exists (fun cl -> obj.ReferenceEquals(ls, cl))))
 
-        // Unmap and remove surfaces owned by this client
-        for s in state.Surfaces do
-            if isClientSurface s then s.Mapped <- false
+        // Release surface-held references before retiring wire resources.
+        for s in clientSurfaces do
+            s.Mapped <- false
+            releaseSurfaceBuffers s
+        state.Subsurfaces <- state.Subsurfaces |> List.filter (fun sub -> not (isClientSurface sub.Surface || isClientSurface sub.Parent))
         state.Surfaces <- state.Surfaces |> List.filter (fun s -> not (isClientSurface s))
 
         // Clear focused surface if it belonged to this client
@@ -5669,38 +5445,67 @@ let removeClient (server: Server) (fd: int) =
                 DataExchange.cancelDrag state |> List.iter (fun c -> if c.Fd <> fd then flushClient c)
         | None -> ()
 
-        // Clean up shared memory pools (unmap + close fd)
-        for (poolId, obj) in Map.toSeq client.Objects do
-            match obj with
-            | ShmPool pool ->
-                Shm.unmapPool pool.RawData pool.Size
-                (pool.Manager :> System.IDisposable).Dispose()
-                Native.close(pool.Fd) |> ignore
-                state.ShmPools <- state.ShmPools.Remove(poolId)
+        // Frames may hold a buffer even after its wire object was destroyed.
+        for frame in state.PendingScreencopyFrames do
+            if frame.ClientFd = fd then
+                frame.Buffer |> Option.iter releaseBuffer
+                frame.Buffer <- None
+        state.PendingScreencopyFrames <- state.PendingScreencopyFrames |> List.filter (fun frame -> frame.ClientFd <> fd)
+        for (_, resource) in Map.toSeq client.Objects do
+            match resource with
+            | ShmPool pool -> destroyPool pool
+            | Buffer buffer -> destroyBuffer buffer
+            | LinuxBufferParams parameters -> destroyDmaBufParams parameters
             | _ -> ()
 
         // Remove from CompositorState.Clients
         state.Clients <- state.Clients |> List.filter (fun c -> c.Fd <> fd)
+        if client.IsXwayland then
+            server.XwaylandClient <- None
+            Composit.XwaylandWm.stop ()
+            state.XwaylandPendingSerials.Clear()
+            state.XwaylandSurfaceSerials.Clear()
+            Composit.Xwayland.stop ()
+        if DataExchange.selectionOwnerDisconnected state fd then flushClients state.Clients
+        WaylandTransport.release client
+        server.Clients <- server.Clients |> List.filter (fun (_, f, _) -> f <> fd)
+        Native.close(fd) |> ignore
+        requestFrame server
+        printfn "[server] Client %d disconnected" fd
     | None -> ()
-
-    server.Clients <- server.Clients |> List.filter (fun (_, f, _) -> f <> fd)
-    Native.close(fd) |> ignore
-    printfn "[server] Client %d disconnected" fd
 
 /// Handle new client connection
 let handleNewClient (server: Server) (clientFd: int) =
     printfn "[server] New client connected: fd=%d" clientFd
     let client = createClient clientFd
 
-    // Add client fd to event loop for monitoring
-    let eventSource = server.Loop.AddFd(clientFd, EventLoop.PollFlags.In, fun (fd, flags, _) ->
-        if flags.HasFlag(EventLoop.PollFlags.Hup) || flags.HasFlag(EventLoop.PollFlags.Err) then
-            printfn "[server] Client %d error/hangup" fd
-            removeClient server fd
-        else if flags.HasFlag(EventLoop.PollFlags.In) then
-            if not (processClientData server client) then
+    let loop = server.Loop
+    let terminal flags =
+        flags = PollFlags.None || (flags &&& (PollFlags.Hup ||| PollFlags.Err)) <> PollFlags.None
+
+    // The event loop rearms a source with its original mask. Install a separate
+    // POLLOUT watch only under backpressure and remove it when the queue drains.
+    client.RegisterWritable <- Some (fun () ->
+        loop.AddFd(clientFd, PollFlags.Out, fun (fd, flags, _) ->
+            if not (terminal flags) && (flags &&& PollFlags.Out) <> PollFlags.None then
+                WaylandTransport.drainWrites client
+            if terminal flags || client.TransportFailed then
                 removeClient server fd
-    )
+            elif client.PendingWrites.Count = 0 then
+                client.WritableSource |> Option.iter loop.RemoveSource
+                client.WritableSource <- None))
+
+    let eventSource =
+        loop.AddFd(clientFd, PollFlags.In, fun (fd, flags, _) ->
+            if terminal flags || client.TransportFailed then
+                removeClient server fd
+            elif (flags &&& PollFlags.In) <> PollFlags.None then
+                if not client.CloseAfterFlush && not (WaylandTransport.processClientData server.CompositorState client) then
+                    removeClient server fd
+                elif client.CloseAfterFlush then
+                    // Do not spin on incoming data while a final response drains.
+                    for (_, f, source) in server.Clients do
+                        if f = fd then source |> Option.iter loop.RemoveSource)
 
     server.Clients <- (client, clientFd, Some eventSource) :: server.Clients
     server.CompositorState.Clients <- client :: server.CompositorState.Clients
@@ -5709,6 +5514,7 @@ let handleNewClient (server: Server) (clientFd: int) =
     match Composit.Xwayland.Proc with
     | Some p when (try Native.peerPid clientFd = p.Id with _ -> false) ->
         server.XwaylandClient <- Some client
+        client.IsXwayland <- true
         printfn "[server] client fd=%d is Xwayland (pid %d)" clientFd p.Id
     | _ -> ()
 
@@ -5833,6 +5639,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // Create event loop
         printfn "[init] Creating io_uring event loop..."
         use loop = new IoUringEventLoop(256u)
+        use owner = new Composit.LoopMailbox.LoopMailbox(loop)
 
         // Create Wayland display
         printfn "[init] Creating Wayland display..."
@@ -5960,23 +5767,25 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     printfn "[init] Libinput failed (may need root/input group)"
                     None
 
-        // Get screen dimensions
-        let screenW, screenH =
+        let screenW, screenH, screenRefresh =
             match drmBackend with
             | Some drm when drm.Outputs.Length > 0 ->
-                drm.Outputs.[0].Mode.HDisplay, drm.Outputs.[0].Mode.VDisplay
-            | _ -> 1920, 1080
-        // --resolution WxH overrides the initial output size (headless/streaming).
-        let screenW, screenH =
-            match argValue argv "--resolution" with
-            | Some r ->
-                match r.ToLowerInvariant().Split('x') with
-                | [| ws; hs |] ->
-                    match System.Int32.TryParse ws, System.Int32.TryParse hs with
-                    | (true, w), (true, h) when w >= 320 && h >= 240 -> w, h
-                    | _ -> screenW, screenH
-                | _ -> screenW, screenH
-            | None -> screenW, screenH
+                let mode = drm.Outputs.[0].Mode
+                // The native libdrm mode reports vrefresh in Hz; Wayland uses mHz.
+                mode.HDisplay, mode.VDisplay, mode.VRefresh * 1000
+            | _ ->
+                let w, h =
+                    // A virtual output can start at the requested resolution.
+                    match argValue argv "--resolution" with
+                    | Some r ->
+                        match r.ToLowerInvariant().Split('x') with
+                        | [| ws; hs |] ->
+                            match Int32.TryParse ws, Int32.TryParse hs with
+                            | (true, w), (true, h) when w >= 320 && h >= 240 -> Composit.Compositor.normalizeOutputSize w h
+                            | _ -> 1920, 1080
+                        | _ -> 1920, 1080
+                    | None -> 1920, 1080
+                w, h, 60000
 
         // Let libinput map absolute (tablet/touch/VM) pointer events to pixels.
         Composit.Libinput.screenW <- screenW
@@ -6001,6 +5810,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         let compState = CompositorState.create()
         compState.ScreenWidth <- screenW
         compState.ScreenHeight <- screenH
+        compState.OutputRefresh <- screenRefresh
         // Register desktop data-exchange (clipboard / selection / DnD) request handling.
         DataExchange.register compState
         Activation.register compState
@@ -6017,7 +5827,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             Clients = []
             Running = true
             FrameCount = 0UL
+            LockPresentation = Composit.PresentationBarrier.PresentationBarrier<WlSessionLock>()
             NeedsFrame = true
+            FullRepaint = true
             UseDrm = drmBackend.IsSome
             LibinputCtx = libinputCtx
             PointerX = float screenW / 2.0
@@ -6053,6 +5865,10 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             StreamServer = None
             WebRtcSender = None
         }
+        compState.CanResizeOutput <- server.DrmBackend.IsNone
+        compState.ApplyOutputSize <- (fun (w, h) beforeOutputEvents ->
+            resizeOutput server w h beforeOutputEvents
+            server.ScreenWidth = w && server.ScreenHeight = h)
 
         // logind device handover. From here a VT switch is a pause/resume cycle
         // instead of a shutdown: logind revokes the card and the evdev nodes, waits
@@ -6077,7 +5893,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 resumeGen <- resumeGen + 1
                 let gen = resumeGen
                 loop.AddTimer(delayMs, fun () ->
-                    if gen = resumeGen then
+                    if gen = resumeGen && session.Active then
                         match server.LibinputCtx with
                         | Some ctx when inputSuspended ->
                             inputSuspended <- false
@@ -6091,6 +5907,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                         requestFrame server
                     false) |> ignore
             let suspendInput () =
+                resumeGen <- resumeGen + 1
                 match server.LibinputCtx with
                 | Some ctx when not inputSuspended ->
                     inputSuspended <- true
@@ -6102,7 +5919,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             session.OnPause <- (fun major minor kind ->
                 if isCard major minor then
                     match server.DrmBackend with
-                    | Some drm -> DrmBackend.pause drm
+                    | Some drm -> server.LockPresentation.Reset(); DrmBackend.pause drm
                     | None -> ()
                 elif kind <> "gone" then
                     // Input device, VT switching away ("pause"/"force"): libinput_suspend
@@ -6121,9 +5938,10 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     // already hold, so this second fd for the same device is
                     // redundant - close it and keep rendering on the original.
                     Composit.Logind.closeFd fd
-                    match server.DrmBackend with
-                    | Some drm -> DrmBackend.resume drm
-                    | None -> ()
+                    if session.Active then
+                        match server.DrmBackend with
+                        | Some drm -> DrmBackend.resume drm
+                        | None -> ()
                     requestFrame server
                 else
                     // evdev fds are freshly opened replacements; park them for the
@@ -6148,7 +5966,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 else
                     suspendInput ()
                     match server.DrmBackend with
-                    | Some drm -> DrmBackend.pause drm
+                    | Some drm -> server.LockPresentation.Reset(); DrmBackend.pause drm
                     | None -> ())
             session.Start()
             printfn "[init] logind handover armed: VT %d on %s, Ctrl+Alt+Fn switches VTs" session.VtNr session.SeatId
@@ -6167,7 +5985,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 printfn "[init] WARNING: DRM EGL present but GL backend failed; display will be blank"
         | Some _ -> ()  // DRM dumb-buffer fallback renders on the CPU
         | None ->
-            tryInitGpuBackend screenW screenH |> ignore
+            if argv |> Array.contains "--software-render" then
+                printfn "[init] Headless software rasterizer selected"
+            else tryInitGpuBackend screenW screenH |> ignore
 
         // Wire dmabuf import (GpuContext) + discover the render node for dmabuf-feedback.
         setupGpuContext server
@@ -6251,18 +6071,12 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 raiseSceneWindow server sw
             | None ->
                 // Not in the live stack → a minimized window clicked in the taskbar.
-                if server.HiddenWindows |> List.exists (fun sw -> SceneWindow.id sw = id) then
-                    restoreHiddenWindow server id
+                restoreHiddenWindow server id
 
         Composit.Shell.Apps.DesktopPanel.onCloseWindow <- fun id ->
             printfn "[panel] Close window %d" id
             match server.SceneStack |> List.tryFind (fun sw -> SceneWindow.id sw = id) with
-            | Some (WaylandWindow toplevel) ->
-                match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                | Some client ->
-                    sendToplevelClose client toplevel
-                    flushClient client
-                | None -> ()
+            | Some (WaylandWindow toplevel) -> requestToplevelClose server toplevel |> ignore
             | _ -> ()
 
         Composit.Shell.Apps.DesktopPanel.onExit <- fun () ->
@@ -6291,7 +6105,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
         // Let the session's portal Screenshot backend capture our framebuffer.
         Composit.Desktop.Ports.captureScreenshot <- fun path ->
-            try screenshotToPng server path; true
+            try owner.Invoke(fun () -> screenshotToPng server path); true
             with ex -> printfn "[screenshot] capture failed: %s" ex.Message; false
 
         // File-drop relay: browser-dropped files are forwarded over a unix socket
@@ -6438,10 +6252,21 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         let testControlServer =
             match testControlPort with
             | Some port ->
+                let window id action =
+                    match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Uid = id && tl.XdgSurface.Surface.Mapped) with
+                    | Some tl -> action tl; Ok ()
+                    | None -> Error (sprintf "No mapped window %d" id)
+                let motion (x: int) (y: int) =
+                    server.PointerX <- float x
+                    server.PointerY <- float y
+                    let time = uint32 Environment.TickCount
+                    handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.; Dy = 0. })
+                    time
+                let button time state =
+                    handleInputEvent server (PointerButton { TimeMs = time; Button = 0x110u; State = state })
                 let handlers: Composit.TestControl.CommandHandlers = {
                     Screenshot = fun path ->
-                        // PNG path: served by the main loop from the GPU readback (so dmabuf
-                        // client windows are included); software re-render if no GPU.
+                        // Control commands execute on the render thread.
                         if path.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then
                             screenshotToPng server path
                             Ok { Path = path; Width = server.ScreenWidth; Height = server.ScreenHeight }
@@ -6454,68 +6279,25 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                             | None -> Error "No headless framebuffer"
 
                     Click = fun (x, y) ->
-                        // Simulate pointer motion + button press + release
-                        server.PointerX <- float x
-                        server.PointerY <- float y
-                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        let sceneHit = hitTestScene server server.PointerX server.PointerY
-                        match sceneHit with
-                        | SceneToplevelClientHit(toplevel, relX, relY) ->
-                            let surface = toplevel.XdgSurface.Surface
-                            printfn "[click] (%d,%d) -> toplevel uid=%d title=%s surfaceId=%d rel=(%d,%d)" x y toplevel.Uid toplevel.Title surface.Id relX relY
-                            match findClientForSurface server.CompositorState.Clients surface with
-                            | Some client ->
-                                printfn "[click] delivering to clientFd=%d (focusedSurface=%A)" client.Fd (server.CompositorState.PointerFocusedSurface |> Option.map (fun s -> s.Id))
-                                // pointer enter + motion + button down + up + frame
-                                sendPointerEnter client server.CompositorState surface relX relY
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                sendPointerButton client server.CompositorState time 0x110u true  // BTN_LEFT
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                sendPointerButton client server.CompositorState time 0x110u false
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                sendPointerFrame client
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                Ok ()
-                            | None -> Error "No client for surface"
-                        | _ -> Ok ()  // Click on empty area, no error
-
-                    MoveMouse = fun (x, y) ->
-                        // Drive a synthetic absolute motion through the real input
-                        // path so pointer enter/leave/motion AND drag routing apply.
-                        server.PointerX <- float x
-                        server.PointerY <- float y
-                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
+                        let time = motion x y
+                        button time ButtonState.Pressed
+                        button time ButtonState.Released
                         Ok ()
-
-                    MouseDown = fun (x, y) ->
-                        server.PointerX <- float x
-                        server.PointerY <- float y
-                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
-                        handleInputEvent server (PointerButton { TimeMs = time; Button = 0x110u; State = ButtonState.Pressed })
+                    MoveMouse = fun (x, y) -> motion x y |> ignore; Ok ()
+                    MouseDown = fun (x, y) -> button (motion x y) ButtonState.Pressed; Ok ()
+                    MouseUp = fun (x, y) -> button (motion x y) ButtonState.Released; Ok ()
+                    Scroll = fun (v, h) ->
+                        let axis n = if n = 0. then None else Some n
+                        handleInputEvent server (PointerScroll { TimeMs = uint32 Environment.TickCount; Vertical = axis v; Horizontal = axis h; VerticalDiscrete = None; HorizontalDiscrete = None })
                         Ok ()
-
-                    MouseUp = fun (x, y) ->
-                        server.PointerX <- float x
-                        server.PointerY <- float y
-                        let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        handleInputEvent server (PointerMotion { TimeMs = time; Dx = 0.0; Dy = 0.0 })
-                        handleInputEvent server (PointerButton { TimeMs = time; Button = 0x110u; State = ButtonState.Released })
-                        Ok ()
-
                     KeyPress = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        dispatchKey server time keycode true
+                        handleInputEvent server (KeyboardKey { TimeMs = time; Keycode = keycode; State = KeyState.Pressed })
                         Ok ()
 
                     KeyRelease = fun keycode ->
                         let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                        dispatchKey server time keycode false
+                        handleInputEvent server (KeyboardKey { TimeMs = time; Keycode = keycode; State = KeyState.Released })
                         Ok ()
 
                     LaunchProgram = fun command ->
@@ -6534,93 +6316,35 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                             Ok proc.Id
                         with ex -> Error (sprintf "Failed to launch: %s" ex.Message)
 
-                    MoveWindow = fun (id, x, y) ->
-                        let idx = id - 1
-                        let toplevels = server.CompositorState.Toplevels
-                        if idx >= 0 && idx < toplevels.Length then
-                            let toplevel = toplevels.[idx]
-                            toplevel.X <- x
-                            toplevel.Y <- y
-                            Ok ()
-                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
-
+                    MoveWindow = fun (id, x, y) -> window id (fun tl -> moveToplevel server tl x y; requestFrame server)
                     ResizeWindow = fun (id, w, h) ->
-                        let idx = id - 1
-                        let toplevels = server.CompositorState.Toplevels
-                        if idx >= 0 && idx < toplevels.Length then
-                            let toplevel = toplevels.[idx]
-                            toplevel.Width <- w
-                            toplevel.Height <- h
-                            // Send configure to client
-                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                            | Some client ->
-                                let serial = CompositorState.nextSerial server.CompositorState
-                                let mutable off = 0
-                                off <- Compositor.Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id w h [||]
-                                off <- Compositor.Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-                                client.SendOffset <- off
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                            | None -> ()
-                            Ok ()
-                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
-
-                    CloseWindow = fun id ->
-                        let idx = id - 1
-                        let toplevels = server.CompositorState.Toplevels
-                        if idx >= 0 && idx < toplevels.Length then
-                            let toplevel = toplevels.[idx]
-                            match findClientForSurface server.CompositorState.Clients toplevel.XdgSurface.Surface with
-                            | Some client ->
-                                sendToplevelClose client toplevel
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                                Ok ()
-                            | None -> Error "No client for window"
-                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
-
-                    FocusWindow = fun id ->
-                        let idx = id - 1
-                        let toplevels = server.CompositorState.Toplevels
-                        if idx >= 0 && idx < toplevels.Length then
-                            let toplevel = toplevels.[idx]
-                            let surface = toplevel.XdgSurface.Surface
-                            server.CompositorState.FocusedSurface <- Some surface
-                            match findClientForSurface server.CompositorState.Clients surface with
-                            | Some client ->
-                                sendKeyboardEnter client server.CompositorState surface
-                                if client.SendOffset > 0 then
-                                    flushClient client
-                            | None -> ()
-                            Ok ()
-                        else Error (sprintf "Window %d not found (have %d windows)" id toplevels.Length)
-
+                        if w <= 0 || h <= 0 then Error "Window dimensions must be positive" else
+                        window id (fun tl -> configureToplevelGeometry server tl tl.X tl.Y w h false; requestFrame server)
+                    CloseWindow = fun id -> window id (WaylandWindow >> requestCloseSceneWindow server)
+                    FocusWindow = fun id -> window id (fun tl ->
+                        let sw = WaylandWindow tl
+                        switchWorkspace server (workspaceOf server sw)
+                        setFocus server (Some sw)
+                        raiseSceneWindow server sw)
                     GetState = fun () ->
                         {
                             ScreenWidth = server.ScreenWidth
                             ScreenHeight = server.ScreenHeight
                             PointerX = server.PointerX
                             PointerY = server.PointerY
-                            FocusedWindowId =
-                                match server.CompositorState.FocusedSurface with
-                                | Some s ->
-                                    server.CompositorState.Toplevels
-                                    |> List.tryFind (fun tl -> tl.XdgSurface.Surface.Id = s.Id)
-                                    |> Option.map (fun tl -> int tl.Id)
-                                | None -> None
-                            WindowCount = server.CompositorState.Toplevels.Length
+                            FrameCount = server.FrameCount
+                            FocusedWindowId = server.FocusedWindow |> Option.bind (function WaylandWindow tl -> Some tl.Uid | _ -> None)
+                            WindowCount = server.CompositorState.Toplevels |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped) |> List.length
                             ClientCount = server.Clients.Length
                         }
 
                     GetWindows = fun () ->
                         server.CompositorState.Toplevels
-                        |> List.mapi (fun idx tl ->
-                            let focused =
-                                match server.CompositorState.FocusedSurface with
-                                | Some s -> tl.XdgSurface.Surface.Id = s.Id
-                                | None -> false
+                        |> List.filter (fun tl -> tl.XdgSurface.Surface.Mapped)
+                        |> List.map (fun tl ->
+                            let focused = server.FocusedWindow |> Option.exists (function WaylandWindow active -> active.Uid = tl.Uid | _ -> false)
                             {
-                                Composit.TestControl.WindowInfo.Id = idx + 1  // 1-indexed
+                                Composit.TestControl.WindowInfo.Id = tl.Uid
                                 Title = tl.Title
                                 AppId = tl.AppId
                                 X = tl.X; Y = tl.Y
@@ -6630,7 +6354,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
                     Quit = fun () -> server.Running <- false
                 }
-                let srv = Composit.TestControl.createServer port handlers
+                let srv = Composit.TestControl.createServer port handlers owner
                 srv.Start()
                 Some srv
             | None -> None
@@ -6643,55 +6367,119 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         if argv |> Array.contains "--xwayland" then
             Composit.Xwayland.start () |> ignore
 
-            // Resolve an X window's wl_surface: by xwayland_shell_v1 serial (preferred),
-            // else by the legacy WL_SURFACE_ID object id in the Xwayland client.
-            let resolveXSurface (xw: Composit.XwaylandWm.X11Window) : WlSurface option =
-                match (if xw.Serial <> 0UL then
-                         match server.CompositorState.XwaylandSurfaceSerials.TryGetValue xw.Serial with
-                         | true, s -> Some s | _ -> None
-                       else None) with
-                | Some s -> Some s
-                | None ->
-                    if xw.SurfaceId <> 0u then
-                        match server.XwaylandClient with
-                        | Some c -> match c.Objects.TryFind xw.SurfaceId with Some (Surface s) -> Some s | _ -> None
-                        | None -> None
-                    else None
+            let state = server.CompositorState
+            let findX11Uid (xw: Composit.XwaylandWm.X11Window) =
+                server.XwaylandToplevels
+                |> Seq.tryPick (fun pair -> if obj.ReferenceEquals(pair.Value, xw) then Some pair.Key else None)
 
-            // Turn a resolved X window into a scene toplevel. Idempotent (skips if already
-            // mapped) and order-independent: called from onAssociated (X side ready) and
-            // OnXwaylandSerial (Wayland side just delivered the serial).
+            let findToplevel uid =
+                let matches (t: XdgToplevel) = t.Uid = uid
+                state.Toplevels |> List.tryFind matches
+                |> Option.orElseWith (fun () -> state.MinimizedToplevels |> List.tryFind matches)
+
+            let resolveXSurface (xw: Composit.XwaylandWm.X11Window) =
+                if xw.Serial <> 0UL then
+                    match state.XwaylandSurfaceSerials.TryGetValue xw.Serial with
+                    | true, surface -> Some surface
+                    | _ -> None
+                elif xw.SurfaceId <> 0u then
+                    server.XwaylandClient |> Option.bind (fun client ->
+                        match client.Objects.TryFind xw.SurfaceId with
+                        | Some (Surface surface) when surface.Role.IsNone -> Some surface
+                        | _ -> None)
+                else None
+
+            // The X event and Wayland commit are on separate sockets. Either may arrive first.
             let tryMapX11 (xw: Composit.XwaylandWm.X11Window) =
-                let already = server.XwaylandToplevels.Values |> Seq.exists (fun v -> obj.ReferenceEquals(v, xw))
-                if not already then
+                if xw.Mapped && xw.Associated && (findX11Uid xw).IsNone then
                     match resolveXSurface xw with
-                    | Some s ->
+                    | Some surface when surface.Role <> Some "xwayland_toplevel" ->
                         let tl = Composit.Compositor.Handlers.createX11Toplevel
-                                    server.CompositorState s xw.X xw.Y xw.Width xw.Height xw.Title
+                                    state surface xw.X xw.Y xw.Width xw.Height xw.Title
                         server.XwaylandToplevels.[tl.Uid] <- xw
+                        requestFrame server
                         printfn "[xwm] mapped X11 window 0x%x as toplevel uid=%d (%dx%d)" xw.Window tl.Uid tl.Width tl.Height
-                    | None -> ()  // surface not resolvable yet; OnXwaylandSerial will retry
+                    | _ -> ()
 
             Composit.XwaylandWm.onAssociated <- tryMapX11
-            // When set_serial arrives on the Wayland side, complete any pending X-side match.
-            server.CompositorState.OnXwaylandSerial <- fun serial ->
-                match Composit.XwaylandWm.bySerial serial with
-                | Some xw when xw.Mapped -> tryMapX11 xw
-                | _ -> ()
+            state.OnXwaylandSurfaceReady <- fun (surface, serial) ->
+                (if serial <> 0UL then Composit.XwaylandWm.bySerial serial
+                 else Composit.XwaylandWm.bySurfaceId surface.Id)
+                |> Option.iter tryMapX11
 
-            Composit.XwaylandWm.onUnmap <- fun xw ->
-                let uids = [ for kv in server.XwaylandToplevels do if obj.ReferenceEquals(kv.Value, xw) then yield kv.Key ]
-                for uid in uids do server.XwaylandToplevels.Remove uid |> ignore
-                match resolveXSurface xw with Some s -> s.Mapped <- false | None -> ()
-                server.CompositorState.Toplevels <-
-                    server.CompositorState.Toplevels |> List.filter (fun t -> not (List.contains t.Uid uids))
+            state.OnXwaylandSurfaceGone <- fun surface ->
+                state.XwaylandPendingSerials.Remove surface.Id |> ignore
+                let serial =
+                    state.XwaylandSurfaceSerials
+                    |> Seq.tryPick (fun pair -> if obj.ReferenceEquals(pair.Value, surface) then Some pair.Key else None)
+                let window =
+                    match serial with
+                    | Some key ->
+                        state.XwaylandSurfaceSerials.Remove key |> ignore
+                        Composit.XwaylandWm.bySerial key
+                    | None -> Composit.XwaylandWm.bySurfaceId surface.Id
+                window |> Option.iter Composit.XwaylandWm.clearAssociation
+
+            Composit.XwaylandWm.onUnmap <- fun xw serial ->
+                if serial <> 0UL then
+                    state.XwaylandSurfaceSerials.Remove serial |> ignore
+                    let pendingKey =
+                        state.XwaylandPendingSerials
+                        |> Seq.tryPick (fun pair -> if pair.Value = serial then Some pair.Key else None)
+                    pendingKey |> Option.iter (fun id -> state.XwaylandPendingSerials.Remove id |> ignore)
+                match findX11Uid xw with
+                | Some uid ->
+                    let tl = findToplevel uid
+                    server.XwaylandToplevels.Remove uid |> ignore
+                    match tl with
+                    | Some window ->
+                        let surface = window.XdgSurface.Surface
+                        surface.Mapped <- false
+                        match state.PointerFocusedSurface with
+                        | Some focused when obj.ReferenceEquals(focused, surface) -> state.PointerFocusedSurface <- None
+                        | _ -> ()
+                    | None -> ()
+                    let isOtherSceneWindow window = SceneWindow.id window <> uid
+                    state.Toplevels <- state.Toplevels |> List.filter (fun t -> t.Uid <> uid)
+                    state.MinimizedToplevels <- state.MinimizedToplevels |> List.filter (fun t -> t.Uid <> uid)
+                    server.SceneStack <- server.SceneStack |> List.filter isOtherSceneWindow
+                    server.HiddenWindows <- server.HiddenWindows |> List.filter isOtherSceneWindow
+                    server.WindowTileMemory.Remove uid |> ignore
+                    server.WindowWorkspace.Remove uid |> ignore
+                    match server.FocusedWindow with
+                    | Some window when SceneWindow.id window = uid -> setFocus server None
+                    | _ -> ()
+                    match server.Grab with
+                    | MoveGrab(t, _, _, _, _) | ResizeGrab(t, _, _, _, _, _, _, _) when t.Uid = uid -> server.Grab <- NoGrab
+                    | Wm2ButtonGrab(window, _, _) when SceneWindow.id window = uid ->
+                        server.Grab <- NoGrab
+                        server.Wm2CursorOverride <- None
+                    | _ -> ()
+                    requestFrame server
+                | None -> ()
+
+            Composit.XwaylandWm.onDisconnect <- fun () ->
+                state.XwaylandPendingSerials.Clear()
+                state.XwaylandSurfaceSerials.Clear()
+                Composit.Xwayland.stop ()
+
+            state.OnXwaylandClose <- fun uid ->
+                findToplevel uid |> Option.iter (fun tl -> requestToplevelClose server tl |> ignore)
 
             Composit.XwaylandWm.onTitle <- fun xw ->
-                for kv in server.XwaylandToplevels do
-                    if obj.ReferenceEquals(kv.Value, xw) then
-                        match server.CompositorState.Toplevels |> List.tryFind (fun t -> t.Uid = kv.Key) with
-                        | Some t -> t.Title <- xw.Title
-                        | None -> ()
+                findX11Uid xw |> Option.bind findToplevel |> Option.iter (fun tl ->
+                    tl.Title <- xw.Title
+                    requestFrame server)
+
+            Composit.XwaylandWm.onGeometry <- fun xw ->
+                findX11Uid xw |> Option.bind findToplevel |> Option.iter (fun tl ->
+                    tl.X <- xw.X
+                    tl.Y <- xw.Y
+                    tl.Width <- xw.Width
+                    tl.Height <- xw.Height
+                    tl.XdgSurface.GeometryWidth <- xw.Width
+                    tl.XdgSurface.GeometryHeight <- xw.Height
+                    requestFrame server)
 
         printfn ""
         printfn "[compositor] Running!"
@@ -6760,10 +6548,11 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         | Some drm when drm.Egl.IsSome ->
             server.Loop.AddFd(drm.DrmFd, EventLoop.PollFlags.In, fun (_, flags, _) ->
                 if flags.HasFlag(EventLoop.PollFlags.In) then
-                    Composit.Drm.DrmEvents.handleEvents drm.DrmFd (fun _seq _tvSec _tvUsec _userData ->
+                    Composit.Drm.DrmEvents.handleEvents drm.DrmFd (fun _seq _tvSec _tvUsec userData ->
                         for output in drm.Outputs do
-                            if output.WaitingForFlip then
-                                DrmBackend.handlePageFlipComplete output)
+                            if output.Crtc.Id = uint32 userData && output.WaitingForFlip && output.FlipFallbackUntilMs = 0L then
+                                DrmBackend.handlePageFlipComplete output
+                                completePresentation server output.Crtc.Id)
                     // Waking on the flip is enough: NeedsFrame is only cleared when we
                     // actually composite, so a repaint requested while scanout was busy
                     // is still pending and the loop below will draw it now.
@@ -6779,14 +6568,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
         // to ride on the 60Hz repaint gets its own timer. Each one only asks for a
         // frame when it actually changed something.
 
-        // 1Hz: clock face / panel clock / system-monitor gauges, folded together with
-        // the safety repaint that guards against a dirty path we failed to hook up.
-        // Merging them matters: an idle wm2 desktop shows a seconds clock, so it has
-        // to composite once a second anyway - two separate 1Hz timers would have
-        // doubled that for nothing.
+        // Ticking sets NeedsRedraw only on applets whose content changed.
         loop.AddTimer(1000, fun () ->
             server.AppWindows.Tick() |> ignore
-            requestFrame server
             true) |> ignore
 
         // 4Hz housekeeping: toast expiry, auto-lock, idle-notify, clipboard capture.
@@ -6809,20 +6593,21 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | _ -> ()
             true) |> ignore
 
-        // Streaming needs a steady cadence rather than a dirty-driven one: while a
-        // viewer is attached, tick a synthetic vblank so the encoder keeps feeding.
+        // A viewer needs encoder timestamps/keyframes even for a static desktop;
+        // it does not need us to composite that desktop again.
+        let mutable streamDue = false
+        let mutable bitmapSentAt = 0L
         if server.WsServer.IsSome || server.StreamServer.IsSome || server.WebRtcSender.IsSome then
             loop.AddTimer(16, fun () ->
                 let hasConsumer =
                     (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
                     (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
                     (server.WsServer |> Option.exists (fun w -> w.HasClients))
-                if hasConsumer then requestFrame server
+                streamDue <- hasConsumer
                 true) |> ignore
 
         // Main loop
         let mutable screenshotSaved = false
-        let mutable xwmAttempted = false
         // Fingerprint of what the taskbar shows, so the panel window list is only
         // rebuilt when the toplevel set / titles / focus / workspace actually move.
         let mutable panelFingerprint = ""
@@ -6830,16 +6615,14 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             let nowLoopMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             let busy = presentBusy server nowLoopMs
             // Fold in repaints requested by protocol handlers this iteration.
-            if server.CompositorState.FrameRequested then
-                server.CompositorState.FrameRequested <- false
-                server.NeedsFrame <- true
+            collectDamage server
             // A builtin window that dirtied itself (menus, applets, portal dialogs)
             // needs a composite too. Only windows the scene actually draws count -
             // an off-screen one keeps NeedsRedraw set and would spin the loop.
-            if not server.NeedsFrame && builtinNeedsRepaint server then server.NeedsFrame <- true
+            if builtinNeedsRepaint server then requestFrame server
             // Keep the --screenshot harness advancing until it has captured its frame.
             let screenshotWarmup = not screenshotSaved && screenshotPath.IsSome
-            if screenshotWarmup then server.NeedsFrame <- true
+            if screenshotWarmup then requestFrame server
 
             // Block until something happens. 0 = we owe a frame right now; a short
             // poll while scanout is busy; otherwise sleep until the next timer
@@ -6855,40 +6638,37 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             // Poll for events - this handles client connections and data via io_uring callbacks
             loop.Dispatch(timeout) |> ignore
 
-            // Bring up the X11 WM half once Xwayland is ready (one-shot; connecting
-            // earlier would block on the X setup before Xwayland has sent it).
-            if not xwmAttempted && Composit.Xwayland.Ready then
-                xwmAttempted <- true
+            // The launcher transfers the descriptor once Xwayland has reported its display.
+            match Composit.Xwayland.takeReadyWmFd () with
+            | Some fd ->
                 Composit.XwaylandWm.Trace <- (System.Environment.GetEnvironmentVariable "COMPOSIT_XWM_TRACE" = "1")
-                Composit.XwaylandWm.start loop Composit.Xwayland.WmFd |> ignore
+                if not (Composit.XwaylandWm.start loop fd) then Composit.Xwayland.stop ()
+            | None -> ()
             Composit.XwaylandWm.pump ()
 
             // Process display events (new clients)
             wlDisplay.FlushClients()
+            reconcileDesktop server
 
             // Process remote desktop input
             processWsInput server
             processStreamInput server
 
 
-            // Check for pending grab activation
-            match server.CompositorState.PendingGrab with
-            | MoveRequest(toplevelId, _) ->
-                // Find the toplevel and start move grab
-                match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = toplevelId) with
-                | Some toplevel ->
+            // Requests retain the originating toplevel, not its client-local wire id.
+            let state = server.CompositorState
+            let canStartGrab toplevel =
+                isOnCurrentWorkspace server (WaylandWindow toplevel)
+                && (state.Toplevels |> List.exists (fun tl -> obj.ReferenceEquals(tl, toplevel)))
+            match state.PendingGrab with
+            | MoveRequest toplevel ->
+                state.PendingGrab <- NoGrabRequest
+                if canStartGrab toplevel then
                     server.Grab <- MoveGrab(toplevel, server.PointerX, server.PointerY, toplevel.X, toplevel.Y)
-                    printfn "[grab] Started move grab for toplevel %d" toplevelId
-                | None -> ()
-                server.CompositorState.PendingGrab <- NoGrabRequest
-            | ResizeRequest(toplevelId, _, edges) ->
-                // Find the toplevel and start resize grab
-                match server.CompositorState.Toplevels |> List.tryFind (fun tl -> tl.Id = toplevelId) with
-                | Some toplevel ->
-                    server.Grab <- ResizeGrab(toplevel, server.PointerX, server.PointerY, toplevel.Width, toplevel.Height, edges)
-                    printfn "[grab] Started resize grab for toplevel %d (edges=%d)" toplevelId edges
-                | None -> ()
-                server.CompositorState.PendingGrab <- NoGrabRequest
+            | ResizeRequest(toplevel, edges) ->
+                state.PendingGrab <- NoGrabRequest
+                if canStartGrab toplevel then
+                    startResizeGrab server toplevel edges
             | NoGrabRequest -> ()
 
             // Update desktop panel window list from unified scene stack. Rebuilding
@@ -6904,7 +6684,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                         if isOnCurrentWorkspace server sw then
                             sb.Append(SceneWindow.id sw).Append(':').Append(SceneWindow.title sw).Append(';') |> ignore
                     sb.Append('#') |> ignore
-                    for sw in server.HiddenWindows do
+                    for sw in hiddenSceneWindows server do
                         if workspaceOf server sw = server.CurrentWorkspace then
                             sb.Append(SceneWindow.id sw).Append(':').Append(SceneWindow.title sw).Append(';') |> ignore
                     sb.ToString()
@@ -6916,7 +6696,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     // ones (clicking a minimized taskbar entry restores it).
                     let visible = server.SceneStack |> List.filter (isOnCurrentWorkspace server)
                     let minimized =
-                        server.HiddenWindows
+                        hiddenSceneWindows server
                         |> List.filter (fun sw -> workspaceOf server sw = server.CurrentWorkspace)
                     (visible @ minimized)
                     |> List.map (fun sw ->
@@ -6940,16 +6720,17 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     elif server.WsServer.IsSome then "Streaming"
                     else "Headless"
 
-            // Render frame - only when something asked for one and scanout is free.
+            collectDamage server
+            if builtinNeedsRepaint server then requestFrame server
+            // Render frame only when something asked for one and scanout is free.
             let renderedThisIteration =
                 if server.NeedsFrame && not (presentBusy server (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) then
                     server.NeedsFrame <- false
                     renderFrame server
+                    if not server.NeedsFrame then server.FullRepaint <- false
                     true
                 else false
 
-            // Screenshots asked for from other threads are served here, on the GL thread.
-            if renderedThisIteration || server.NeedsFrame = false then serveScreenshotRequests server
 
             // Process screencopy frames after rendering (copies framebuffer to client buffers)
             // Only readback from GPU if there are pending screencopy requests
@@ -6963,7 +6744,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     flushClient client
             | None -> ()
 
-            // Encode and stream video frame
+            let feedViewer = streamDue || renderedThisIteration
+            streamDue <- false
+            // Encode the most recent composited frame at the viewer cadence.
             match server.Encoder with
             | Some encoderBackend ->
                 let videoNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
@@ -6973,9 +6756,7 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                     (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
                     (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
                     (server.WsServer |> Option.exists (fun w -> w.HasClients))
-                // Nothing new was composited this iteration, so there is nothing new
-                // to encode - the FBO still holds the frame we already sent.
-                if not renderedThisIteration || not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else  // cap to ~60fps
+                if not feedViewer || server.FrameCount = 0UL || not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else
                 lastVideoSendMs <- videoNowMs
                 let ts = uint32 (videoNowMs &&& 0xFFFFFFFFL)
                 let wsOpt = server.WsServer
@@ -7057,7 +6838,8 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             | None -> ()
 
             match server.WsServer with
-            | Some ws when renderedThisIteration && ws.NeedsBitmapFallback && server.FrameCount % 6UL = 0UL ->
+            | Some ws when feedViewer && ws.NeedsBitmapFallback && Environment.TickCount64 - bitmapSentAt >= 100L ->
+                bitmapSentAt <- Environment.TickCount64
                 let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
                 readbackIfNeeded server
                 match server.HeadlessFramebuffer with
@@ -7086,6 +6868,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
 
         // Cleanup
         printfn "[cleanup] Shutting down..."
+        for (_, fd, _) in server.Clients do removeClient server fd
+        Composit.XwaylandWm.stop ()
+        Composit.Xwayland.stop ()
 
         // Destroy GPU backend
         match gpuBackend with

@@ -214,9 +214,35 @@ let init (loop: IoUringEventLoop) (cfg: SessionConfig) =
     // --- system bus: logind (lock / unlock / suspend) ---
     try
         let system = DbusConnection.ConnectSystem()
-        Login1.onLock system cfg.OnLock
-        Login1.onUnlock system cfg.OnUnlock
-        Login1.onPrepareForSleep system cfg.OnPrepareForSleep
+        let bus = "org.freedesktop.DBus"
+        let busPath = "/org/freedesktop/DBus"
+        let logindOwner =
+            match system.CallBlocking(bus, busPath, bus, "GetNameOwner", [ DStr Login1.Service ]) with
+            | Ok [ DStr owner ] -> Some owner
+            | _ -> None
+        let sessionPath =
+            match Composit.Logind.current with
+            | Some session -> Some session.SessionPath
+            | None ->
+                match system.CallBlocking(Login1.Service, Login1.ManagerPath, Login1.ManagerIface, "GetSessionByPID", [ DU32 0u ]) with
+                | Ok [ DPath path ] -> Some path
+                | _ ->
+                    match System.Environment.GetEnvironmentVariable "XDG_SESSION_ID" with
+                    | null | "" -> None
+                    | id -> Login1.getSession system id |> Result.toOption
+        let subscribe iface memberName path handler =
+            system.OnSignal(Some iface, Some memberName, fun s ->
+                if logindOwner.IsSome && s.Sender = logindOwner && s.Path = path then handler s.Body)
+            let broad = sprintf "type='signal',interface='%s',member='%s'" iface memberName
+            let tight = sprintf "type='signal',sender='%s',path='%s',interface='%s',member='%s'" Login1.Service path iface memberName
+            system.CallBlocking(bus, busPath, bus, "AddMatch", [ DStr tight ]) |> ignore
+            system.CallBlocking(bus, busPath, bus, "RemoveMatch", [ DStr broad ]) |> ignore
+        sessionPath |> Option.iter (fun path ->
+            subscribe Login1.SessionIface "Lock" path (fun _ -> cfg.OnLock())
+            subscribe Login1.SessionIface "Unlock" path (fun _ -> cfg.OnUnlock()))
+        subscribe Login1.ManagerIface "PrepareForSleep" Login1.ManagerPath (function
+            | [ DBool before ] -> cfg.OnPrepareForSleep before
+            | _ -> ())
 
         // Populate the System Settings applet's state from NetworkManager/UPower
         // (best-effort; before going async so we can use the blocking calls).

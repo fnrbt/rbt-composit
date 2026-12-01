@@ -22,6 +22,8 @@ let main argv =
                   OnUnlock = fun () ->
                     printfn "[session] unlock requested"
                     Composit.Applets.LockScreen.unlock ()
-                  OnPrepareForSleep = fun before -> printfn "[session] prepare-for-sleep: %b" before }
+                  OnPrepareForSleep = fun before ->
+                    printfn "[session] prepare-for-sleep: %b" before
+                    if before then Composit.Applets.LockScreen.lock () }
 
     Composit.Program.run argv sessionInit
