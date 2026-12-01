@@ -137,10 +137,6 @@ type Server = {
     mutable FbdevFd: int
     /// Current grab mode for interactive move/resize
     mutable Grab: GrabMode
-    /// Keyboard repeat state
-    mutable RepeatKeycode: uint32 option
-    mutable RepeatNextTime: int64  // Unix milliseconds for next repeat
-    mutable RepeatInDelay: bool    // True if in initial delay, false if in repeat rate
     /// Modifier key state (for keybindings)
     mutable SuperPressed: bool
     /// XKB modifier depressed bitmask (for WS keyboard path)
@@ -3947,8 +3943,7 @@ let markInput (server: Server) =
 
 /// Drop every key we are holding on the clients' behalf. Used when input is about
 /// to be taken away from us (VT switch): the focused client never sees the release
-/// events for keys still down, so send them ourselves, clear the modifier state and
-/// stop key repeat.
+/// events for keys still down, so send them ourselves and clear the modifier state.
 let releaseHeldKeys (server: Server) (time: uint32) =
     // Modifier keycodes we track in ModifiersDepressed, plus the Fn key that
     // triggered the switch (delivered as a release below by its own bit-less path).
@@ -3959,7 +3954,6 @@ let releaseHeldKeys (server: Server) (time: uint32) =
           125u, 64u; 126u, 64u ]    // super
         |> List.filter (fun (_, bit) -> server.ModifiersDepressed &&& bit <> 0u)
         |> List.map fst
-    server.RepeatKeycode <- None
     server.SuperPressed <- false
     server.ModifiersDepressed <- 0u
     for kc in held do
@@ -4104,14 +4098,6 @@ let dispatchKey (server: Server) (time: uint32) (keycode: uint32) (pressed: bool
             setFocus server (Some target)
             raiseSceneWindow server target
         consumed <- true
-    // key repeat (repeat ticks call deliverKey directly so they don't reset this)
-    if not consumed && pressed then
-        let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        server.RepeatKeycode <- Some keycode
-        server.RepeatNextTime <- now + 600L
-        server.RepeatInDelay <- true
-    elif not pressed then
-        match server.RepeatKeycode with Some kc when kc = keycode -> server.RepeatKeycode <- None | _ -> ()
     if not consumed then
         deliverKey server time keycode pressed (modsBefore <> server.ModifiersDepressed)
 
@@ -5749,7 +5735,7 @@ module private Caps =
 let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> unit) =
     Caps.dropAmbient ()
     printfn "==================================="
-    printfn "  Composit - F# Wayland Compositor"
+    printfn "  Rbt.Composit - F# Wayland Compositor"
     printfn "==================================="
     printfn ""
 
@@ -5769,15 +5755,15 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
                 let muslDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish-musl")
                 let glibcDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish")
                 if System.IO.Directory.Exists(muslDir) &&
-                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Composit")) then
+                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Rbt.Composit")) then
                     printfn "Auto-detected musl publish directory: %s" muslDir
                     Some muslDir
                 elif System.IO.Directory.Exists(glibcDir) &&
-                     System.IO.File.Exists(System.IO.Path.Combine(glibcDir, "Composit")) then
-                    printfn "Warning: Using glibc build - may not work on Alpine. Run 'dotnet publish -r linux-musl-x64 --self-contained -o publish-musl' for better compatibility."
+                     System.IO.File.Exists(System.IO.Path.Combine(glibcDir, "Rbt.Composit")) then
+                    printfn "Warning: Using glibc build - may not work on Alpine. Run 'dotnet publish Rbt.Composit.fsproj -r linux-musl-x64 --self-contained -o publish-musl' for better compatibility."
                     Some glibcDir
                 else
-                    printfn "Warning: No publish directory found. Run 'dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
+                    printfn "Warning: No publish directory found. Run 'dotnet publish Rbt.Composit.fsproj -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
                     None)
         Composit.QemuTest.Runner.runTest compositorPath useEgl
         0
@@ -5789,11 +5775,11 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             |> Option.orElseWith (fun () ->
                 let muslDir = System.IO.Path.Combine(System.Environment.CurrentDirectory, "publish-musl")
                 if System.IO.Directory.Exists(muslDir) &&
-                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Composit")) then
+                   System.IO.File.Exists(System.IO.Path.Combine(muslDir, "Rbt.Composit")) then
                     printfn "Auto-detected musl publish directory: %s" muslDir
                     Some muslDir
                 else
-                    printfn "No publish-musl directory. Run 'dotnet publish -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
+                    printfn "No publish-musl directory. Run 'dotnet publish Rbt.Composit.fsproj -c Release -r linux-musl-x64 --self-contained -o publish-musl' first."
                     None)
         Composit.QemuTest.Runner.runDrmTest compositorPath
         0
@@ -6042,9 +6028,6 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             FbdevPtr = fbdevPtr
             FbdevFd = fbdevFd
             Grab = NoGrab
-            RepeatKeycode = None
-            RepeatNextTime = 0L
-            RepeatInDelay = true
             SuperPressed = false
             ModifiersDepressed = 0u
             FocusKeymapIsVirtual = false
@@ -6861,10 +6844,9 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             // Block until something happens. 0 = we owe a frame right now; a short
             // poll while scanout is busy; otherwise sleep until the next timer
             // (Dispatch clamps to the nearest deadline, so this is ~250ms max).
-            // Key repeat is driven from this loop, so it needs its own cadence.
             let timeout =
                 if server.NeedsFrame && not busy && not screenshotWarmup then 0
-                elif server.RepeatKeycode.IsSome || screenshotWarmup then 8
+                elif screenshotWarmup then 8
                 elif server.NeedsFrame && busy then
                     // A real page flip wakes us via the DRM fd; only deadline-based
                     // pacing (no completion event) needs a short poll.
@@ -6888,23 +6870,6 @@ let run (argv: string[]) (sessionInit: Composit.EventLoop.IoUringEventLoop -> un
             processWsInput server
             processStreamInput server
 
-            // Process keyboard repeat
-            match server.RepeatKeycode with
-            | Some keycode ->
-                let now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                if now >= server.RepeatNextTime then
-                    // Re-deliver via the routing chokepoint (no repeat-timer reset).
-                    let time = uint32 (now &&& 0xFFFFFFFFL)
-                    deliverKey server time keycode true false
-
-                    // Schedule next repeat
-                    if server.RepeatInDelay then
-                        // Switch from delay to rate interval (40ms = 25Hz)
-                        server.RepeatInDelay <- false
-                        server.RepeatNextTime <- now + 40L
-                    else
-                        server.RepeatNextTime <- now + 40L
-            | None -> ()
 
             // Check for pending grab activation
             match server.CompositorState.PendingGrab with

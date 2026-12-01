@@ -59,7 +59,7 @@ republishes, rsyncs, and restarts Composit on the VM console).
   `Mode: DRM (real display, CPU dumb buffer)`.
 - **Launch**: `virt-customize` sets autologin on **tty1**; the user's
   `.bash_profile` execs `~/composit/run-vm.sh`, which runs
-  `Composit --session --theme wm2 --test-control-port 9100`. `--session` brings
+  `Rbt.Composit --session --theme wm2 --test-control-port 9100`. `--session` brings
   up all the D-Bus services; `COMPOSIT_SPAWN_NATIVE=1` makes the in-DE launcher
   spawn apps as native processes (instead of the AI-server `docker exec`).
 - **Apps**: launched into the session over ssh (same uid → shared

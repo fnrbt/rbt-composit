@@ -1,6 +1,8 @@
 services:
   composit:
-    build: .
+    build:
+      context: ${COMPOSIT_BUILD_CONTEXT:?Set COMPOSIT_BUILD_CONTEXT to the output of scripts/build-headless-local.sh --stage-only}
+      dockerfile: rbt-composit/Dockerfile
     ports:
       - "9000:9000/udp"
       - "9001:9001/tcp"

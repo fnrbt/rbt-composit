@@ -283,12 +283,12 @@ export EGL_PLATFORM=drm
 export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
 export LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH
 
-if [ -x /opt/composit/Composit ]; then
+if [ -x /opt/composit/Rbt.Composit ]; then
     cd /opt/composit
 
     # First run Skia rendering test (CPU + GPU)
     echo "Running Skia rendering test..."
-    ./Composit --skia-test 2>&1
+    ./Rbt.Composit --skia-test 2>&1
     SKIA_EXIT=$?
     echo ""
     echo "Skia test exited with code: $SKIA_EXIT"
@@ -302,7 +302,7 @@ if [ -x /opt/composit/Composit ]; then
     # Then run full graphics test
     echo ""
     echo "Running graphics test..."
-    ./Composit --graphics-test 2>&1
+    ./Rbt.Composit --graphics-test 2>&1
     EXIT_CODE=$?
 
     echo ""
@@ -322,7 +322,7 @@ if [ -x /opt/composit/Composit ]; then
     # Start compositor with headless mode, screenshot, and test control
     # Screenshot at frame 300 (~5s at 60fps) to capture client windows after they connect
     echo "Starting compositor with headless mode and test control..."
-    ./Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 300 --test-control-port 9090 &
+    ./Rbt.Composit --headless --screenshot /tmp/compositor.ppm --screenshot-frame 300 --test-control-port 9090 &
     COMPOSITOR_PID=$!
     echo "Compositor PID: $COMPOSITOR_PID"
 
@@ -696,7 +696,7 @@ if [ -x /opt/composit/Composit ]; then
         signal "compositor_failed"
     fi
 else
-    echo "Composit not found at /opt/composit/Composit"
+    echo "Rbt.Composit not found at /opt/composit/Rbt.Composit"
     echo "Contents of /opt:"
     ls -laR /opt/ 2>/dev/null || echo "No /opt"
     signal "no_binary"
@@ -1154,10 +1154,10 @@ cd /
 export LIBSEAT_BACKEND=noop
 export LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH
 
-if [ -x /opt/composit/Composit ]; then
+if [ -x /opt/composit/Rbt.Composit ]; then
     echo "=== Starting compositor in DRM mode ==="
     cd /opt/composit
-    ./Composit --no-panel --test-control-port 9090 > /tmp/composit.log 2>&1 &
+    ./Rbt.Composit --no-panel --test-control-port 9090 > /tmp/composit.log 2>&1 &
     PID=$!
 
     # .NET startup under TCG is slow - poll up to 4 minutes for the main loop banner
@@ -1215,7 +1215,7 @@ if [ -x /opt/composit/Composit ]; then
         signal "compositor_failed"
     fi
 else
-    echo "Composit not found at /opt/composit/Composit"
+    echo "Rbt.Composit not found at /opt/composit/Rbt.Composit"
     signal "no_binary"
 fi
 
