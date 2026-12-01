@@ -13,6 +13,13 @@ open Composit.Output
 
 #nowarn "9"
 
+/// Copy the packed compositor image to a possibly padded dumb-buffer mapping.
+let copyPackedToDumb (pixels: byte[]) (destination: nativeint) pitch width height =
+    let rowBytes = width * 4
+    let dst = Span<byte>(NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> destination), pitch * (height - 1) + rowBytes)
+    for row in 0 .. height - 1 do
+        pixels.AsSpan(row * rowBytes, rowBytes).CopyTo(dst.Slice(row * pitch, rowBytes))
+
 // ============================================================================
 // Native Helpers
 // ============================================================================
@@ -404,7 +411,7 @@ module DrmBackendImpl =
 
     /// Request page flip
     let pageFlip (drmFd: int) (crtcId: uint32) (fbId: uint32) =
-        drmModePageFlip(drmFd, crtcId, fbId, uint32 PageFlipFlags.Event, 0n)
+        drmModePageFlip(drmFd, crtcId, fbId, uint32 PageFlipFlags.Event, nativeint crtcId)
 
     /// Set mode synchronously (useful for reliable display updates)
     let setModeSync (drmFd: int) (crtcId: uint32) (fbId: uint32) (connId: uint32) (mode: DrmMode) =
@@ -783,17 +790,20 @@ let presentGlFrame (state: DrmBackendState) (output: DrmOutputState) : bool =
                         pageFlipFallbackWarned <- true
                         printfn "[drm] drmModePageFlip rejected (ret=%d errno=%d) - falling back to blocking setModeSync, paced at ~%dms"
                             ret (System.Runtime.InteropServices.Marshal.GetLastWin32Error()) flipFallbackIntervalMs
-                    DrmBackendImpl.setModeSync state.DrmFd output.Crtc.Id newFbId
-                        output.Connector.Id output.Mode |> ignore
-                    match output.CurrentBo with
-                    | Some oldBo -> GbmSurface.releaseBuffer output.GbmSurface oldBo
-                    | None -> ()
-                    output.CurrentBo <- Some newBo
-                    output.CurrentFb <- newFbId
-                    output.WaitingForFlip <- true
-                    output.FlipFallbackUntilMs <-
-                        System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 flipFallbackIntervalMs
-                    true
+                    let ret = DrmBackendImpl.setModeSync state.DrmFd output.Crtc.Id newFbId output.Connector.Id output.Mode
+                    if ret <> 0 then
+                        GbmSurface.releaseBuffer output.GbmSurface newBo
+                        false
+                    else
+                        match output.CurrentBo with
+                        | Some oldBo -> GbmSurface.releaseBuffer output.GbmSurface oldBo
+                        | None -> ()
+                        output.CurrentBo <- Some newBo
+                        output.CurrentFb <- newFbId
+                        output.WaitingForFlip <- true
+                        output.FlipFallbackUntilMs <-
+                            System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 flipFallbackIntervalMs
+                        true
 
 /// Handle page flip completion: the new buffer is now scanned out, so the old
 /// one can go back into the GBM surface's swapchain. FBs stay cached per-BO.

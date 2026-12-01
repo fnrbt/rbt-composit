@@ -72,7 +72,7 @@ let private activationDispatch (client: Client) (state: CompositorState) (object
     | Some (XdgActivation) ->
         // xdg_activation_v1: destroy=0, get_activation_token=1, activate=2
         match opcode with
-        | 0us -> ()  // destroy
+        | 0us -> retireObject client objectId
         | 1us -> getActivationToken client state objectId payload off
         | 2us -> activate client state objectId payload off
         | _ -> printfn "[proto] Unknown xdg_activation_v1 opcode %d" opcode
@@ -83,7 +83,7 @@ let private activationDispatch (client: Client) (state: CompositorState) (object
         | 1us -> tokenSetAppId client state objectId payload off
         | 2us -> tokenSetSurface client state objectId payload off
         | 3us -> tokenCommit client state objectId
-        | 4us -> ()  // destroy
+        | 4us -> retireObject client objectId
         | _ -> printfn "[proto] Unknown xdg_activation_token_v1 opcode %d" opcode
     | _ -> ()
 

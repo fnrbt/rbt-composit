@@ -55,6 +55,8 @@
     <Compile Include="src/Shell/Apps.fs" />
     <Compile Include="src/Shell/Render.fs" />
     <Compile Include="src/Backend.fs" />
+    <Compile Include="src/PresentationBarrier.fs" />
+    <Compile Include="src/LoopMailbox.fs" />
     <Compile Include="src/TestControl.fs" />
     <Compile Include="src/CudaInterop.fs" />
     <Compile Include="src/Encoder.fs" />
@@ -70,6 +72,7 @@
     <Compile Include="src/XwaylandWm.fs" />
     <Compile Include="src/AudioCapture.fs" />
     <Compile Include="src/FileDrop.fs" />
+    <Compile Include="src/WaylandTransport.fs" />
     <Compile Include="src/Program.fs" />
   </ItemGroup>
   <ItemGroup>

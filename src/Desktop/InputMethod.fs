@@ -60,7 +60,8 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
             | None ->
                 state.ActiveInputMethod <- Some im
                 printfn "[input-method] get_input_method -> %d (seat=%d)" imId seat
-        | Some Composit.WlProtocol.ZwpInputMethodManagerV2Request.Destroy | None -> ()
+        | Some Composit.WlProtocol.ZwpInputMethodManagerV2Request.Destroy -> retireObject client objectId
+        | None -> ()
     | Some (InputMethodObj im) ->
         match Composit.WlProtocol.decodeZwpInputMethodV2Request span (int opcode) with
         | Some (Composit.WlProtocol.ZwpInputMethodV2Request.CommitString text) -> im.PendingCommit <- Some text
@@ -79,13 +80,17 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
                 client.SendOffset <- client.SendOffset + Composit.WlProtocol.encodeZwpInputMethodKeyboardGrabV2RepeatInfo (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) kbd 25 600
             printfn "[input-method] grab_keyboard -> %d" kbd
         | Some Composit.WlProtocol.ZwpInputMethodV2Request.Destroy ->
-            client.Objects <- client.Objects.Remove(objectId)
+            retireObject client objectId
             match state.ActiveInputMethod with
             | Some a when obj.ReferenceEquals(a, im) -> state.ActiveInputMethod <- None
             | _ -> ()
         | None -> ()
-    | Some InputMethodKeyboardGrabObj | Some InputPopupSurfaceObj ->
-        client.Objects <- client.Objects.Remove(objectId)  // release/destroy
+    | Some InputMethodKeyboardGrabObj when opcode = 0us ->
+        match state.ActiveInputMethod with
+        | Some im when im.OwnerClientFd = client.Fd && im.GrabId = Some objectId -> im.GrabId <- None
+        | _ -> ()
+        retireObject client objectId
+    | Some InputPopupSurfaceObj when opcode = 0us -> retireObject client objectId
     | Some VirtualKeyboardManager ->
         match Composit.WlProtocol.decodeZwpVirtualKeyboardManagerV1Request span (int opcode) with
         | Some (Composit.WlProtocol.ZwpVirtualKeyboardManagerV1Request.CreateVirtualKeyboard(_seat, id)) ->
@@ -104,7 +109,8 @@ let private inputMethodDispatch (client: Client) (state: CompositorState) (objec
                 let realFd = client.ReceivedFds.Dequeue()
                 (match state.VirtualKeymap with Some (old, _) -> Native.close old |> ignore | None -> ())
                 state.VirtualKeymap <- Some (realFd, size)
-        | Some Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy | None -> client.Objects <- client.Objects.Remove(objectId)
+        | Some Composit.WlProtocol.ZwpVirtualKeyboardV1Request.Destroy -> retireObject client objectId
+        | None -> ()
     | _ -> ()
 
 let register (state: CompositorState) =

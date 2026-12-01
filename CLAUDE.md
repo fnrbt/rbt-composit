@@ -5,7 +5,17 @@
 From the checkout, `dll=$(scripts/build-headless-local.sh)` stages the current
 source and the pinned revisions from sibling repositories in `/tmp`, builds
 `Rbt.Composit.fsproj` in Release, and prints the path to `Rbt.Composit.dll`.
-Use `dotnet "$dll" --headless` or `scripts/record-wisp.py --composit "$dll"`.
+Use `dotnet "$dll" --headless` or `scripts/record-wisp.py --composit "$dll"`. Add `--software-render` to a headless run to select the CPU rasterizer instead of probing EGL.
+Headless regression gates (isolated runtime directories; do not point them at a live desktop):
+
+```sh
+python3 tests/run-headless.py "$dll" test_client.py test_input.py test_shm_client.py test_full_client.py test_wayland_transport.py tests/session_lock_client.py
+python3 test_multiclient_acceptance.py "$dll"
+python3 test_surface_transitions.py "$dll"
+```
+
+Test-control window IDs returned by `get_windows` are stable compositor IDs, not list indices. `get_state.frameCount` counts composites, not protocol requests or encoded video frames. Screenshots capture the last composited frame.
+
 For a different build, `stage=$(scripts/build-headless-local.sh --stage-only)`
 prints the workspace path instead. Build from `$stage/rbt-composit` and use
 `--artifacts-path "$stage/artifacts"` to isolate the two projects' intermediates.

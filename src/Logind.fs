@@ -312,9 +312,15 @@ type LogindSession internal (conn: DbusConnection, loop: IoUringEventLoop,
         // escape into the io_uring dispatch and take the compositor with it.
         let safely (what: string) (f: unit -> unit) =
             try f () with ex -> printfn "[logind] %s handler failed: %s" what ex.Message
+        let logindOwner =
+            match conn.CallBlocking(BusName, BusPath, BusName, "GetNameOwner", [ DStr Service ]) with
+            | Ok [ DStr owner ] -> Some owner
+            | _ -> None
+        let fromLogind (s: DBusSignal) = logindOwner.IsSome && s.Sender = logindOwner
+
 
         conn.OnSignal(Some SessionIface, Some "PauseDevice", fun s ->
-            if s.Path = sessionPath then
+            if s.Path = sessionPath && fromLogind s then
                 match s.Body with
                 | [ DU32 major; DU32 minor; DStr kind ] ->
                     safely "PauseDevice" (fun () -> this.OnPause major minor kind)
@@ -323,7 +329,7 @@ type LogindSession internal (conn: DbusConnection, loop: IoUringEventLoop,
         narrow SessionIface "PauseDevice"
 
         conn.OnSignal(Some SessionIface, Some "ResumeDevice", fun s ->
-            if s.Path = sessionPath then
+            if s.Path = sessionPath && fromLogind s then
                 match s.Body with
                 | [ DU32 major; DU32 minor; DFd fd ] ->
                     safely "ResumeDevice" (fun () -> this.OnResume major minor (int fd))
@@ -331,7 +337,7 @@ type LogindSession internal (conn: DbusConnection, loop: IoUringEventLoop,
         narrow SessionIface "ResumeDevice"
 
         conn.OnSignal(Some PropsIface, Some "PropertiesChanged", fun s ->
-            if s.Path = sessionPath then
+            if s.Path = sessionPath && fromLogind s then
                 match s.Body with
                 | DStr iface :: DArray(_, changed) :: _ when iface = SessionIface ->
                     changed

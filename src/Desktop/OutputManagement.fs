@@ -1,97 +1,161 @@
-/// Composit.Desktop.OutputManagement
-///
-/// wlr-output-management (zwlr_output_manager_v1): lets clients (wlr-randr, kanshi)
-/// enumerate the output(s) and request configuration. composit has a single virtual
-/// (streaming) output, so this advertises that one head + its current mode on bind.
-/// Configuration apply (resolution change) is not yet wired to the render/stream pipeline,
-/// so apply is answered with `cancelled`; enumeration (the common case) works fully.
+/// The single compositor output exposed through wlr-output-management v1–v2.
 module Composit.Desktop.OutputManagement
 
 open Composit.Compositor
 
 module W = Composit.WlProtocol
 
-let private mgrId (client: Client) =
-    client.Objects |> Map.toSeq |> Seq.tryPick (fun (id, o) -> match o with OutputManager -> Some id | _ -> None)
+let private space (client: Client) =
+    System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)
 
-/// Emit the head + its mode + done to a freshly-bound manager (server-allocated ids).
-let private syncOutputs (client: Client) (state: CompositorState) =
-    match mgrId client with
-    | None -> ()
-    | Some managerId ->
-        let buf = client.SendBuffer
-        let newId () = let i = client.NextServerId in client.NextServerId <- client.NextServerId + 1u; i
-        let w, h = state.ScreenWidth, state.ScreenHeight
-        let headId = newId ()
-        client.Objects <- client.Objects.Add(headId, OutputHeadObj)
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Head (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) managerId headId
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Name (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId "WL-1"
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Description (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId "Composit virtual output"
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1PhysicalSize (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId 0 0
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Enabled (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId 1
-        let modeId = newId ()
-        client.Objects <- client.Objects.Add(modeId, OutputModeObj)
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Mode (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId modeId
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Size (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) modeId w h
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Refresh (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) modeId 60000
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Preferred (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) modeId
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1CurrentMode (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId modeId
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Position (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId 0 0
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Transform (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId 0
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Scale (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId (1 <<< 8)  // wl_fixed 1.0
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Make (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId "Composit"
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Model (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) headId "Virtual"
-        state.OutputConfigSerial <- state.OutputConfigSerial + 1u
-        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Done (System.Span<byte>(buf, client.SendOffset, buf.Length - client.SendOffset)) managerId state.OutputConfigSerial
+let private newServerId (client: Client) =
+    let id = client.NextServerId
+    client.NextServerId <- id + 1u
+    id
 
-let private dispatch (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (off: int) =
+let private advertiseMode (client: Client) (state: CompositorState) headId modeId =
+    client.Objects <- client.Objects.Add(modeId, OutputModeObj)
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Mode (space client) headId modeId
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Size (space client) modeId state.ScreenWidth state.ScreenHeight
+    if state.OutputRefresh > 0 then
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Refresh (space client) modeId state.OutputRefresh
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Preferred (space client) modeId
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1CurrentMode (space client) headId modeId
+
+let private bind (client: Client) (state: CompositorState) managerId version =
+    let headId = newServerId client
+    let modeId = newServerId client
+    client.Objects <- client.Objects.Add(managerId, OutputManager { HeadId = headId; ModeId = modeId }).Add(headId, OutputHeadObj)
+    ensureEventCapacity client 256
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Head (space client) managerId headId
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Name (space client) headId OutputInfo.name
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Description (space client) headId OutputInfo.description
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Enabled (space client) headId 1
+    advertiseMode client state headId modeId
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Position (space client) headId 0 0
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Transform (space client) headId 0
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Scale (space client) headId 256
+    if version >= 2u then
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Make (space client) headId OutputInfo.make
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Model (space client) headId OutputInfo.model
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Done (space client) managerId state.OutputConfigSerial
+
+let private finishMode (client: Client) modeId =
+    client.SendOffset <- client.SendOffset + W.encodeZwlrOutputModeV1Finished (space client) modeId
+    retireObject client modeId
+
+let private resize (client: Client) (state: CompositorState) =
+    for KeyValue(id, resource) in client.Objects do
+        match resource with
+        | OutputManager manager ->
+            ensureEventCapacity client 80
+            finishMode client manager.ModeId
+            manager.ModeId <- newServerId client
+            advertiseMode client state manager.HeadId manager.ModeId
+            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Done (space client) id state.OutputConfigSerial
+        | _ -> ()
+
+let private configure (client: Client) (state: CompositorState) configId (config: WlrOutputConfiguration) apply =
+    let succeed () =
+        ensureEventCapacity client 8
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Succeeded (space client) configId
+    let fail () =
+        ensureEventCapacity client 8
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Failed (space client) configId
+    config.Used <- true
+    if config.Serial <> state.OutputConfigSerial then
+        ensureEventCapacity client 8
+        client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Cancelled (space client) configId
+    else
+        match config.Head with
+        | None -> rejectRequest client configId 2u "output head is missing from the configuration"
+        | Some DisabledHead -> fail ()
+        | Some (EnabledHead head) ->
+            let currentSize = state.ScreenWidth, state.ScreenHeight
+            let w, h, refresh =
+                match head.Mode with
+                | Some (CustomMode (w, h, refresh)) -> w, h, refresh
+                | _ -> state.ScreenWidth, state.ScreenHeight, state.OutputRefresh
+            let size = w, h
+            if defaultArg head.Position (0, 0) <> (0, 0) || defaultArg head.Transform 0 <> 0 ||
+               defaultArg head.Scale 256 <> 256 || (refresh <> 0 && refresh <> state.OutputRefresh) then
+                fail ()
+            elif size = currentSize then succeed ()
+            elif not state.CanResizeOutput || normalizeOutputSize w h <> size then fail ()
+            elif not apply then succeed ()
+            elif not (state.ApplyOutputSize size succeed) then fail ()
+
+let private dispatch (client: Client) (state: CompositorState) objectId (opcode: uint16) (payload: byte[]) off =
     let span = System.ReadOnlySpan<byte>(payload, off, payload.Length - off)
     match client.Objects.TryFind objectId with
-    | Some OutputManager ->
+    | Some (OutputManager manager) ->
         match W.decodeZwlrOutputManagerV1Request span (int opcode) with
-        | Some (W.ZwlrOutputManagerV1Request.CreateConfiguration(id, _serial)) ->
-            client.Objects <- client.Objects.Add(id, OutputConfigurationObj)
+        | Some (W.ZwlrOutputManagerV1Request.CreateConfiguration(id, serial)) ->
+            if validateNewId client id then
+                let config = { Serial = serial; HeadId = manager.HeadId; ModeId = manager.ModeId; Head = None; Used = false }
+                client.Objects <- client.Objects.Add(id, OutputConfigurationObj config)
         | Some W.ZwlrOutputManagerV1Request.Stop ->
-            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Finished (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) objectId
-            client.Objects <- client.Objects.Remove(objectId)
-        | None -> ()
-    | Some OutputConfigurationObj ->
+            ensureEventCapacity client 36
+            finishMode client manager.ModeId
+            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputHeadV1Finished (space client) manager.HeadId
+            retireObject client manager.HeadId
+            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputManagerV1Finished (space client) objectId
+            retireObject client objectId
+        | None -> rejectRequest client objectId 1u "invalid zwlr_output_manager_v1 request"
+    | Some (OutputConfigurationObj config) ->
         match W.decodeZwlrOutputConfigurationV1Request span (int opcode) with
-        | Some (W.ZwlrOutputConfigurationV1Request.EnableHead(id, _head)) ->
-            client.Objects <- client.Objects.Add(id, OutputConfigHeadObj)
-        | Some W.ZwlrOutputConfigurationV1Request.Test ->
-            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Succeeded (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) objectId
-        | Some W.ZwlrOutputConfigurationV1Request.Apply ->
-            // resolution change isn't wired to the render/stream pipeline yet (cancelled).
-            //
-            // DESIGN (TODO — dynamic output resize; see also the WS/stream viewer path):
-            //   A "resize core" should: realloc the framebuffer, recreate the NVENC session
-            //   at the new dimensions (resolution change generally needs session recreate,
-            //   not nvEncReconfigureEncoder), emit wl_output.mode + xdg_toplevel.configure so
-            //   apps relayout, and re-emit our head/mode here. Both this `apply` and the
-            //   streaming viewer would call that one core.
-            //
-            //   Viewer-driven resize (the main use) decouples LOGICAL size from VIDEO
-            //   dimensions, gated by a client "scale mode" toggle:
-            //     * scale mode ON  -> desktop stays native; the viewer just scales the
-            //                         native-size video to its window (CSS/canvas). No
-            //                         server resize, no new stream.
-            //     * scale mode OFF -> on a debounce (~200-400ms after the user stops
-            //                         dragging), the viewer sends its target size over the
-            //                         stream control channel; the resize core runs, NVENC
-            //                         emits a fresh SPS/PPS+IDR (the wire framing already
-            //                         allows a mid-stream resolution swap), and the web
-            //                         client flush()es + reconfigure()s its WebCodecs decoder
-            //                         on the new SPS and resizes its canvas. One clean swap,
-            //                         not per-frame churn.
-            client.SendOffset <- client.SendOffset + W.encodeZwlrOutputConfigurationV1Cancelled (System.Span<byte>(client.SendBuffer, client.SendOffset, client.SendBuffer.Length - client.SendOffset)) objectId
-        | Some (W.ZwlrOutputConfigurationV1Request.DisableHead _)
-        | Some W.ZwlrOutputConfigurationV1Request.Destroy
-        | None -> ()
-    | Some OutputConfigHeadObj -> ()   // set_mode/set_custom_mode/… accepted, not yet applied
-    | Some OutputHeadObj | Some OutputModeObj -> client.Objects <- client.Objects.Remove(objectId)  // release/destroy
+        | Some W.ZwlrOutputConfigurationV1Request.Destroy ->
+            match config.Head with
+            | Some (EnabledHead head) -> retireObject client head.Id
+            | _ -> ()
+            retireObject client objectId
+        | _ when config.Used -> rejectRequest client objectId 3u "output configuration has already been used"
+        | Some (W.ZwlrOutputConfigurationV1Request.EnableHead (id, head)) ->
+            if head <> config.HeadId then rejectRequest client objectId 0u "head belongs to another output manager"
+            elif config.Head.IsSome then rejectRequest client objectId 1u "output head is already configured"
+            elif validateNewId client id then
+                let head = { Id = id; ConfigId = objectId; Mode = None; Position = None; Transform = None; Scale = None }
+                config.Head <- Some (EnabledHead head)
+                client.Objects <- client.Objects.Add(id, OutputConfigHeadObj head)
+        | Some (W.ZwlrOutputConfigurationV1Request.DisableHead head) ->
+            if head <> config.HeadId then rejectRequest client objectId 0u "head belongs to another output manager"
+            elif config.Head.IsSome then rejectRequest client objectId 1u "output head is already configured"
+            else config.Head <- Some DisabledHead
+        | Some W.ZwlrOutputConfigurationV1Request.Test -> configure client state objectId config false
+        | Some W.ZwlrOutputConfigurationV1Request.Apply -> configure client state objectId config true
+        | None -> rejectRequest client objectId 1u "invalid zwlr_output_configuration_v1 request"
+    | Some (OutputConfigHeadObj head) ->
+        match client.Objects.TryFind head.ConfigId with
+        | Some (OutputConfigurationObj config) when config.Used ->
+            rejectRequest client head.ConfigId 3u "output configuration has already been used"
+        | Some (OutputConfigurationObj config) ->
+            let duplicate () = rejectRequest client objectId 1u "output head property is already set"
+            match W.decodeZwlrOutputConfigurationHeadV1Request span (int opcode) with
+            | Some (W.ZwlrOutputConfigurationHeadV1Request.SetMode mode) ->
+                if head.Mode.IsSome then duplicate ()
+                elif config.Serial = state.OutputConfigSerial && mode <> config.ModeId then
+                    rejectRequest client objectId 2u "mode does not belong to this output head"
+                else head.Mode <- Some (AdvertisedMode mode)
+            | Some (W.ZwlrOutputConfigurationHeadV1Request.SetCustomMode(w, h, refresh)) ->
+                if head.Mode.IsSome then duplicate ()
+                elif w <= 0 || h <= 0 || refresh < 0 then rejectRequest client objectId 3u "invalid custom output mode"
+                else head.Mode <- Some (CustomMode(w, h, refresh))
+            | Some (W.ZwlrOutputConfigurationHeadV1Request.SetPosition(x, y)) ->
+                if head.Position.IsSome then duplicate ()
+                else head.Position <- Some(x, y)
+            | Some (W.ZwlrOutputConfigurationHeadV1Request.SetTransform transform) ->
+                if head.Transform.IsSome then duplicate ()
+                elif transform < 0 || transform > 7 then rejectRequest client objectId 4u "invalid output transform"
+                else head.Transform <- Some transform
+            | Some (W.ZwlrOutputConfigurationHeadV1Request.SetScale scale) ->
+                if head.Scale.IsSome then duplicate ()
+                elif scale <= 0 then rejectRequest client objectId 5u "output scale must be positive"
+                else head.Scale <- Some scale
+            | None -> rejectRequest client objectId 1u "invalid zwlr_output_configuration_head_v1 request"
+        | _ -> ()
     | _ -> ()
 
 let register (state: CompositorState) =
     state.OutputMgmtDispatch <- dispatch
-    state.OutputMgmtSync <- syncOutputs
+    state.OutputMgmtBind <- bind
+    state.OutputMgmtResize <- resize

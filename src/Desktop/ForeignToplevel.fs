@@ -15,6 +15,7 @@ module Composit.Desktop.ForeignToplevel
 open Composit.Compositor
 
 // zwlr_foreign_toplevel_handle_v1.state enum: maximized=0, minimized=1, activated=2, fullscreen=3
+let private STATE_MINIMIZED = 1u
 let private STATE_ACTIVATED = 2u
 
 let private managerId (client: Client) =
@@ -28,7 +29,10 @@ let private isActivated (state: CompositorState) (tl: XdgToplevel) =
     | Some fs -> obj.ReferenceEquals(fs, tl.XdgSurface.Surface)
     | None -> false
 
-let private stateArray activated = if activated then [| STATE_ACTIVATED |] else [||]
+let private stateArray minimized activated =
+    if minimized then [| STATE_MINIMIZED |]
+    elif activated then [| STATE_ACTIVATED |]
+    else [||]
 
 /// Per-frame reconcile: emit toplevel/title/app_id/state/done for new windows, title/state
 /// updates on change, and closed for gone windows. Returns clients to flush.
@@ -45,14 +49,15 @@ let reconcile (state: CompositorState) : Client list =
                 if not (handles |> List.exists (fun h -> h.ToplevelUid = tl.Uid)) then
                     let hid = client.NextServerId
                     client.NextServerId <- client.NextServerId + 1u
-                    let activated = isActivated state tl
-                    let h = { Id = hid; ToplevelUid = tl.Uid; LastTitle = tl.Title; LastActivated = activated }
+                    let minimized = CompositorState.isMinimized state tl
+                    let activated = not minimized && isActivated state tl
+                    let h = { Id = hid; ToplevelUid = tl.Uid; LastTitle = tl.Title; LastActivated = activated; LastMinimized = minimized }
                     client.Objects <- client.Objects.Add(hid, ForeignToplevelHandleObj h)
                     let mutable off = client.SendOffset
                     off <- Events.foreignToplevelManagerToplevel client.SendBuffer off mgrId hid
                     off <- Events.foreignToplevelHandleTitle client.SendBuffer off hid tl.Title
                     off <- Events.foreignToplevelHandleAppId client.SendBuffer off hid tl.AppId
-                    off <- Events.foreignToplevelHandleState client.SendBuffer off hid (stateArray activated)
+                    off <- Events.foreignToplevelHandleState client.SendBuffer off hid (stateArray minimized activated)
                     off <- Events.foreignToplevelHandleDone client.SendBuffer off hid
                     client.SendOffset <- off
                     touched.Add client |> ignore
@@ -60,15 +65,18 @@ let reconcile (state: CompositorState) : Client list =
             for h in handles do
                 match mapped |> List.tryFind (fun tl -> tl.Uid = h.ToplevelUid) with
                 | Some tl ->
-                    let activated = isActivated state tl
+                    let minimized = CompositorState.isMinimized state tl
+                    let activated = not minimized && isActivated state tl
                     let mutable off = client.SendOffset
                     let mutable changed = false
                     if tl.Title <> h.LastTitle then
                         off <- Events.foreignToplevelHandleTitle client.SendBuffer off h.Id tl.Title
                         h.LastTitle <- tl.Title; changed <- true
-                    if activated <> h.LastActivated then
-                        off <- Events.foreignToplevelHandleState client.SendBuffer off h.Id (stateArray activated)
-                        h.LastActivated <- activated; changed <- true
+                    if activated <> h.LastActivated || minimized <> h.LastMinimized then
+                        off <- Events.foreignToplevelHandleState client.SendBuffer off h.Id (stateArray minimized activated)
+                        h.LastActivated <- activated
+                        h.LastMinimized <- minimized
+                        changed <- true
                     if changed then
                         off <- Events.foreignToplevelHandleDone client.SendBuffer off h.Id
                         client.SendOffset <- off
@@ -79,9 +87,10 @@ let reconcile (state: CompositorState) : Client list =
                     touched.Add client |> ignore
     List.ofSeq touched
 
-/// Send xdg_toplevel.close to the app that owns a toplevel (so it closes itself).
+/// Ask the selected toplevel's window system to close it.
 let private requestClose (state: CompositorState) (toplevelUid: int) =
     match state.Toplevels |> List.tryFind (fun tl -> tl.Uid = toplevelUid) with
+    | Some tl when tl.Id = 0u -> state.OnXwaylandClose tl.Uid
     | Some tl ->
         let owner =
             state.Clients |> List.tryFind (fun c ->
@@ -89,7 +98,7 @@ let private requestClose (state: CompositorState) (toplevelUid: int) =
                 | Some (XdgToplevelObj t) -> obj.ReferenceEquals(t, tl)
                 | _ -> false)
         match owner with
-        | Some c -> c.SendOffset <- Events.xdgToplevelClose c.SendBuffer c.SendOffset tl.Id
+        | Some c -> sendToplevelClose c tl
         | None -> ()
     | None -> ()
 

@@ -79,6 +79,7 @@ type StateInfo = {
     PointerX: float
     PointerY: float
     FocusedWindowId: int option
+    FrameCount: uint64
     WindowCount: int
     ClientCount: int
 }
@@ -96,6 +97,7 @@ type CommandHandlers = {
     MouseDown: int * int -> Result<unit, string>
     /// Release the left mouse button at screen coordinates.
     MouseUp: int * int -> Result<unit, string>
+    Scroll: float * float -> Result<unit, string>
     /// Press a key (keycode)
     KeyPress: uint32 -> Result<unit, string>
     /// Release a key (keycode)
@@ -195,6 +197,14 @@ let private processCommand (handlers: CommandHandlers) (request: CommandRequest)
                 | Error e -> failure e
             | Error e -> failure e
 
+        | "scroll" ->
+            match parseArgs<{| vertical: float; horizontal: float |}> request.Args with
+            | Ok args ->
+                match handlers.Scroll(args.vertical, args.horizontal) with
+                | Ok () -> successUnit()
+                | Error e -> failure e
+            | Error e -> failure e
+
         | "keypress" | "key_press" ->
             match parseArgs<{| keycode: uint32 |}> request.Args with
             | Ok args ->
@@ -276,11 +286,10 @@ let private processCommand (handlers: CommandHandlers) (request: CommandRequest)
 // TCP Server
 // =============================================================================
 
-type TestControlServer(port: int, handlers: CommandHandlers) =
+type TestControlServer(port: int, handlers: CommandHandlers, owner: Composit.LoopMailbox.LoopMailbox) =
     let mutable listener: TcpListener option = None
     let mutable running = false
     let mutable serverThread: Thread option = None
-    let pendingCommands = System.Collections.Concurrent.ConcurrentQueue<CommandRequest * (CommandResponse -> unit)>()
 
     /// Process a single client connection
     let handleClient (client: TcpClient) =
@@ -298,7 +307,7 @@ type TestControlServer(port: int, handlers: CommandHandlers) =
                 if not (String.IsNullOrEmpty(line)) then
                     try
                         let request = JsonSerializer.Deserialize<CommandRequest>(line, jsonOptions)
-                        let response = processCommand handlers request
+                        let response = owner.Invoke(fun () -> processCommand handlers request)
                         let responseJson = serializeResponse response
                         writer.WriteLine(responseJson)
                     with ex ->
@@ -318,13 +327,8 @@ type TestControlServer(port: int, handlers: CommandHandlers) =
         | Some l ->
             while running do
                 try
-                    if l.Pending() then
-                        let client = l.AcceptTcpClient()
-                        printfn "[test-control] Client connected from %A" client.Client.RemoteEndPoint
-                        // Handle in thread pool
-                        ThreadPool.QueueUserWorkItem(fun _ -> handleClient client) |> ignore
-                    else
-                        Thread.Sleep(50)
+                    let client = l.AcceptTcpClient()
+                    ThreadPool.QueueUserWorkItem(fun _ -> handleClient client) |> ignore
                 with ex ->
                     if running then
                         printfn "[test-control] Server error: %s" ex.Message
@@ -384,20 +388,21 @@ let defaultHandlers () : CommandHandlers = {
     MouseDown = fun _ -> Error "Not implemented"
     MouseUp = fun _ -> Error "Not implemented"
     KeyPress = fun _ -> Error "Not implemented"
+    Scroll = fun _ -> Error "Not implemented"
     KeyRelease = fun _ -> Error "Not implemented"
     LaunchProgram = fun _ -> Error "Not implemented"
     MoveWindow = fun _ -> Error "Not implemented"
     ResizeWindow = fun _ -> Error "Not implemented"
     CloseWindow = fun _ -> Error "Not implemented"
     FocusWindow = fun _ -> Error "Not implemented"
-    GetState = fun () -> { ScreenWidth = 0; ScreenHeight = 0; PointerX = 0.0; PointerY = 0.0; FocusedWindowId = None; WindowCount = 0; ClientCount = 0 }
+    GetState = fun () -> { ScreenWidth = 0; ScreenHeight = 0; PointerX = 0.0; PointerY = 0.0; FocusedWindowId = None; FrameCount = 0UL; WindowCount = 0; ClientCount = 0 }
     GetWindows = fun () -> []
     Quit = fun () -> ()
 }
 
 /// Create a test control server with handlers
-let createServer port handlers =
-    new TestControlServer(port, handlers)
+let createServer port handlers owner =
+    new TestControlServer(port, handlers, owner)
 
 // =============================================================================
 // Client Helper (for tests)

@@ -1,28 +1,5 @@
-/// XWayland window-manager half. Connects to the running Xwayland server as its
-/// X11 window manager (over the `-wm` socket from Composit.Xwayland) using libxcb
-/// via P/Invoke, selects SubstructureRedirect on the root so X clients' windows
-/// route through us, and associates each X window with the wl_surface Xwayland
-/// creates for it (the WL_SURFACE_ID client message). The compositor wires the
-/// callbacks below to map those surfaces into its scene as ordinary toplevels.
-///
-/// Scope: manages normal (non-override-redirect) toplevels — map/unmap/destroy,
-/// geometry, title, and X input-focus bridging. Override-redirect popups, the
-/// X11↔Wayland selection bridge, and full EWMH/ICCCM state are follow-ons.
-///
-/// STATUS (2026-06-13): the X11 WM is verified working at the protocol level —
-/// connect on the -wm fd, SubstructureRedirect on the root, and the full event
-/// stream (CreateNotify / MapRequest→map / MapNotify / ConfigureRequest /
-/// ConfigureNotify / PropertyNotify→title / DestroyNotify / UnmapNotify /
-/// ClientMessage) all handled, validated with both a synthetic xcb client and a
-/// real GTK app (zenity). The association→scene-toplevel seam is wired (Program.fs
-/// onAssociated → createX11Toplevel). The remaining gap is NOT in this code: in
-/// the current headless test box Xwayland's glamor can't init ("GBM Wayland
-/// interfaces not available" — we don't yet advertise a DRM device via wl_drm or
-/// linux-dmabuf v4 feedback) so it falls back to software, and in that mode it
-/// allocates the window's shm buffer but never creates/commits the wl_surface, so
-/// WL_SURFACE_ID never arrives and there is nothing to associate. Validate end-to-
-/// end on a GPU-backed seat (the AI server / local DRM) where glamor works, or add
-/// dmabuf-feedback so Xwayland uses GPU buffers.
+/// Manages rootless Xwayland toplevels over the X server's `-wm` socket.
+/// The compositor pairs these windows with the Wayland surfaces Xwayland creates.
 module Composit.XwaylandWm
 
 open System
@@ -41,6 +18,7 @@ type private ScreenIterator =
 module private Native =
     [<DllImport("libxcb.so.1")>] extern nativeint xcb_connect_to_fd(int fd, nativeint auth)
     [<DllImport("libxcb.so.1")>] extern int xcb_connection_has_error(nativeint c)
+    [<DllImport("libxcb.so.1")>] extern void xcb_disconnect(nativeint c)
     [<DllImport("libxcb.so.1")>] extern nativeint xcb_get_setup(nativeint c)
     [<DllImport("libxcb.so.1")>] extern ScreenIterator xcb_setup_roots_iterator(nativeint setup)
     [<DllImport("libxcb.so.1")>] extern int xcb_get_file_descriptor(nativeint c)
@@ -78,8 +56,8 @@ let [<Literal>] private CONFIG_WIDTH = 4us
 let [<Literal>] private CONFIG_HEIGHT = 8us
 let [<Literal>] private PROP_REPLACE = 0uy
 let [<Literal>] private INPUT_FOCUS_POINTER_ROOT = 1uy
+let [<Literal>] private ATOM_ATOM = 4u
 let [<Literal>] private ATOM_WM_NAME = 39u
-let [<Literal>] private ATOM_STRING = 31u
 let [<Literal>] private CURRENT_TIME = 0u
 // event response_type codes
 let [<Literal>] private CREATE_NOTIFY = 16
@@ -87,6 +65,7 @@ let [<Literal>] private DESTROY_NOTIFY = 17
 let [<Literal>] private UNMAP_NOTIFY = 18
 let [<Literal>] private MAP_NOTIFY = 19
 let [<Literal>] private MAP_REQUEST = 20
+let [<Literal>] private CONFIGURE_NOTIFY = 22
 let [<Literal>] private CONFIGURE_REQUEST = 23
 let [<Literal>] private PROPERTY_NOTIFY = 28
 let [<Literal>] private CLIENT_MESSAGE = 33
@@ -111,18 +90,22 @@ type X11Window =
 /// Fired once a window is both mapped and has its wl_surface id — ready to show.
 let mutable onAssociated: (X11Window -> unit) = ignore
 /// Fired when a window is unmapped or destroyed.
-let mutable onUnmap: (X11Window -> unit) = ignore
+let mutable onUnmap: (X11Window -> uint64 -> unit) = fun _ _ -> ()
 /// Fired when a managed window's title changes.
 let mutable onTitle: (X11Window -> unit) = ignore
+/// Fired when the X server confirms new geometry for a managed window.
+let mutable onGeometry: (X11Window -> unit) = ignore
+/// Fired when the X connection ends, including for unmatched Wayland surfaces.
+let mutable onDisconnect: (unit -> unit) = ignore
 
 let mutable Active = false
 let private windows = Dictionary<uint32, X11Window>()
 let mutable private conn = 0n
-let mutable private root = 0u
+let mutable private removeSource = ignore
+let mutable private focused = 0u
 let mutable private atomWlSurfaceId = 0u
 let mutable private atomWlSurfaceSerial = 0u
 let mutable private atomNetWmName = 0u
-let mutable private atomUtf8 = 0u
 let mutable private atomWmProtocols = 0u
 let mutable private atomWmDeleteWindow = 0u
 let mutable private atomAllowCommits = 0u
@@ -180,6 +163,37 @@ let private maybeAssociate (w: X11Window) =
         printfn "[xwm] associate window=0x%x surface=%u serial=%u %dx%d \"%s\"" w.Window w.SurfaceId w.Serial w.Width w.Height w.Title
         onAssociated w
 
+let unfocus (w: X11Window) =
+    if Active && focused = w.Window then
+        focused <- 0u
+        Native.xcb_set_input_focus(conn, INPUT_FOCUS_POINTER_ROOT, 1u (* PointerRoot *), CURRENT_TIME) |> ignore
+        Native.xcb_flush conn |> ignore
+
+/// Retire the keys for this surface generation but leave X map state alone.
+let clearAssociation (w: X11Window) =
+    if w.SurfaceId <> 0u || w.Serial <> 0UL then
+        unfocus w
+        let serial = w.Serial
+        w.Associated <- false
+        w.SurfaceId <- 0u
+        w.Serial <- 0UL
+        onUnmap w serial
+
+let stop () =
+    let wasActive = Active
+    Active <- false
+    removeSource ()
+    removeSource <- ignore
+    if conn <> 0n then
+        Native.xcb_disconnect conn
+        conn <- 0n
+    focused <- 0u
+    for w in windows.Values do
+        w.Mapped <- false
+        clearAssociation w
+    windows.Clear()
+    if wasActive then onDisconnect ()
+
 let mutable Trace = false
 
 let private handleEvent (ev: nativeint) =
@@ -197,38 +211,57 @@ let private handleEvent (ev: nativeint) =
         Native.xcb_map_window(conn, win) |> ignore
         // Subscribe to property changes so we track title updates.
         Native.xcb_change_window_attributes(conn, win, CW_EVENT_MASK, [| EVENT_MASK_PROPERTY_CHANGE |]) |> ignore
-        w.Mapped <- true
         w.Title <- fetchTitle win
+    elif rt = MAP_NOTIFY then
+        // Viewability and the association message can arrive in either order.
+        let w = getOrAdd (ru32 ev 8)
+        w.OverrideRedirect <- rb ev 12 <> 0uy
+        w.Mapped <- true
         maybeAssociate w
     elif rt = CONFIGURE_REQUEST then
         let win = ru32 ev 8
         let valueMask = ru16 ev 26
-        let w = getOrAdd win
         // Honor the requested size (and position); collect only the requested fields,
         // in xcb's fixed order: x, y, width, height.
         let vals = ResizeArray<uint>()
         let mutable mask = 0us
-        if valueMask &&& CONFIG_X <> 0us then mask <- mask ||| CONFIG_X; w.X <- ri16 ev 16; vals.Add(uint w.X)
-        if valueMask &&& CONFIG_Y <> 0us then mask <- mask ||| CONFIG_Y; w.Y <- ri16 ev 18; vals.Add(uint w.Y)
-        if valueMask &&& CONFIG_WIDTH <> 0us then mask <- mask ||| CONFIG_WIDTH; w.Width <- int (ru16 ev 20); vals.Add(uint w.Width)
-        if valueMask &&& CONFIG_HEIGHT <> 0us then mask <- mask ||| CONFIG_HEIGHT; w.Height <- int (ru16 ev 22); vals.Add(uint w.Height)
+        if valueMask &&& CONFIG_X <> 0us then mask <- mask ||| CONFIG_X; vals.Add(uint (ri16 ev 16))
+        if valueMask &&& CONFIG_Y <> 0us then mask <- mask ||| CONFIG_Y; vals.Add(uint (ri16 ev 18))
+        if valueMask &&& CONFIG_WIDTH <> 0us then mask <- mask ||| CONFIG_WIDTH; vals.Add(uint (ru16 ev 20))
+        if valueMask &&& CONFIG_HEIGHT <> 0us then mask <- mask ||| CONFIG_HEIGHT; vals.Add(uint (ru16 ev 22))
         if vals.Count > 0 then Native.xcb_configure_window(conn, win, mask, vals.ToArray()) |> ignore
+    elif rt = CONFIGURE_NOTIFY then
+        match windows.TryGetValue(ru32 ev 8) with
+        | true, w ->
+            w.X <- ri16 ev 16
+            w.Y <- ri16 ev 18
+            w.Width <- int (ru16 ev 20)
+            w.Height <- int (ru16 ev 22)
+            if w.Associated then onGeometry w
+        | _ -> ()
     elif rt = CLIENT_MESSAGE then
         let typ = ru32 ev 8
-        if typ = atomWlSurfaceId then
+        if rb ev 1 = 32uy && typ = atomWlSurfaceId then
             let win = ru32 ev 4
             let surfaceId = ru32 ev 12  // data32[0]
-            let w = getOrAdd win
-            w.SurfaceId <- surfaceId
-            maybeAssociate w
-        elif typ = atomWlSurfaceSerial then
+            match windows.TryGetValue win with
+            | true, w when surfaceId <> 0u && w.Serial = 0UL ->
+                if w.SurfaceId <> surfaceId then clearAssociation w
+                w.SurfaceId <- surfaceId
+                maybeAssociate w
+            | _ -> ()
+        elif rb ev 1 = 32uy && typ = atomWlSurfaceSerial then
             // xwayland_shell_v1 path: data32[0]=serial_lo, data32[1]=serial_hi.
             let win = ru32 ev 4
             let lo = ru32 ev 12
             let hi = ru32 ev 16
-            let w = getOrAdd win
-            w.Serial <- uint64 lo ||| (uint64 hi <<< 32)
-            maybeAssociate w
+            let serial = uint64 lo ||| (uint64 hi <<< 32)
+            match windows.TryGetValue win with
+            | true, w when serial <> 0UL ->
+                if w.Serial <> serial then clearAssociation w
+                w.Serial <- serial
+                maybeAssociate w
+            | _ -> ()
     elif rt = CREATE_NOTIFY then
         let win = ru32 ev 8
         let w = getOrAdd win
@@ -241,9 +274,8 @@ let private handleEvent (ev: nativeint) =
         let win = ru32 ev 8
         match windows.TryGetValue win with
         | true, w ->
-            if w.Associated then onUnmap w
             w.Mapped <- false
-            w.Associated <- false
+            clearAssociation w
             if rt = DESTROY_NOTIFY then windows.Remove win |> ignore
         | _ -> ()
     elif rt = PROPERTY_NOTIFY then
@@ -256,16 +288,14 @@ let private handleEvent (ev: nativeint) =
                 if w.Associated then onTitle w
             | _ -> ()
 
-let mutable private lastErr = -1
 let private drain () =
-    let err = Native.xcb_connection_has_error conn
-    if Trace && err <> lastErr then (printfn "[xwm] connection_has_error=%d" err; lastErr <- err)
     let mutable ev = Native.xcb_poll_for_event conn
     while ev <> 0n do
         (try handleEvent ev with ex -> printfn "[xwm] event handler error: %s" ex.Message)
         Native.free ev
         ev <- Native.xcb_poll_for_event conn
-    Native.xcb_flush conn |> ignore
+    if Native.xcb_connection_has_error conn <> 0 then stop ()
+    else Native.xcb_flush conn |> ignore
 
 /// Drain any pending X events. Safe to call every main-loop pass (returns
 /// immediately when the queue is empty) — belt-and-suspenders alongside the
@@ -279,10 +309,11 @@ let start (loop: IoUringEventLoop) (wmFd: int) : bool =
         conn <- Native.xcb_connect_to_fd(wmFd, 0n)
         if conn = 0n || Native.xcb_connection_has_error conn <> 0 then
             printfn "[xwm] xcb_connect_to_fd failed"
+            stop ()
             false
         else
             let it = Native.xcb_setup_roots_iterator(Native.xcb_get_setup conn)
-            root <- uint (Marshal.ReadInt32(it.data, 0))  // xcb_screen_t.root @ 0
+            let root = uint (Marshal.ReadInt32(it.data, 0))  // xcb_screen_t.root @ 0
             // Become the WM: request SubstructureRedirect+Notify on the root.
             let cookie = Native.xcb_change_window_attributes_checked(conn, root, CW_EVENT_MASK,
                             [| EVENT_MASK_SUBSTRUCTURE_REDIRECT ||| EVENT_MASK_SUBSTRUCTURE_NOTIFY |])
@@ -291,6 +322,7 @@ let start (loop: IoUringEventLoop) (wmFd: int) : bool =
             if err <> 0n then
                 Native.free err
                 printfn "[xwm] could not become WM (another X11 WM owns the root?)"
+                stop ()
                 false
             else
                 // Composite-redirect (manual) all root children so rootless Xwayland
@@ -303,62 +335,85 @@ let start (loop: IoUringEventLoop) (wmFd: int) : bool =
                 atomWlSurfaceId <- internAtom "WL_SURFACE_ID"
                 atomWlSurfaceSerial <- internAtom "WL_SURFACE_SERIAL"
                 atomNetWmName <- internAtom "_NET_WM_NAME"
-                atomUtf8 <- internAtom "UTF8_STRING"
                 atomWmProtocols <- internAtom "WM_PROTOCOLS"
                 atomWmDeleteWindow <- internAtom "WM_DELETE_WINDOW"
                 atomAllowCommits <- internAtom "_XWAYLAND_ALLOW_COMMITS"
                 Native.xcb_flush conn |> ignore
                 let xfd = Native.xcb_get_file_descriptor conn
-                loop.AddFd(xfd, PollFlags.In, fun (_, _, _) -> drain ()) |> ignore
+                let source =
+                    loop.AddFd(xfd, PollFlags.In, fun (_, flags, _) ->
+                        if Active then
+                            if flags.HasFlag(PollFlags.Hup) || flags.HasFlag(PollFlags.Err) then stop ()
+                            else drain ())
+                removeSource <- fun () -> loop.RemoveSource source
                 Active <- true
                 printfn "[xwm] became X11 window manager (root=0x%x, xcb fd=%d)" root xfd
                 drain ()  // handle anything already queued
-                true
+                Active
     with ex ->
         printfn "[xwm] start failed: %s" ex.Message
+        stop ()
         false
 
 /// Bridge compositor keyboard focus to the X server: give X input focus to the
 /// window so Xwayland routes keystrokes to its X client.
 let focus (w: X11Window) =
-    if Active then
+    if Active && w.Mapped && w.Associated then
+        focused <- w.Window
         Native.xcb_set_input_focus(conn, INPUT_FOCUS_POINTER_ROOT, w.Window, CURRENT_TIME) |> ignore
         Native.xcb_flush conn |> ignore
 
 /// Move/resize the X window to match its on-screen placement (so the X client
 /// knows its geometry). Coordinates are root-relative.
 let configure (w: X11Window) (x: int) (y: int) (width: int) (height: int) =
-    if Active then
-        w.X <- x; w.Y <- y; w.Width <- width; w.Height <- height
+    if Active && w.Mapped && w.Associated then
         Native.xcb_configure_window(conn, w.Window,
             CONFIG_X ||| CONFIG_Y ||| CONFIG_WIDTH ||| CONFIG_HEIGHT,
             [| uint x; uint y; uint width; uint height |]) |> ignore
         Native.xcb_flush conn |> ignore
 
-/// Ask the X client to close (WM_DELETE_WINDOW if supported, else kill).
-let closeWindow (w: X11Window) =
-    if Active then
-        // ClientMessage: WM_PROTOCOLS / WM_DELETE_WINDOW. 32 bytes.
-        let ev = Array.zeroCreate<byte> 32
-        ev.[0] <- byte CLIENT_MESSAGE
-        ev.[1] <- 32uy  // format
-        BitConverter.GetBytes(w.Window).CopyTo(ev, 4)
-        BitConverter.GetBytes(atomWmProtocols).CopyTo(ev, 8)
-        BitConverter.GetBytes(atomWmDeleteWindow).CopyTo(ev, 12)  // data32[0]
-        BitConverter.GetBytes(CURRENT_TIME).CopyTo(ev, 16)        // data32[1] = timestamp
-        Native.xcb_send_event(conn, 0uy, w.Window, 0u, ev) |> ignore
+let move (w: X11Window) (x: int) (y: int) =
+    if Active && w.Mapped && w.Associated then
+        Native.xcb_configure_window(conn, w.Window, CONFIG_X ||| CONFIG_Y, [| uint x; uint y |]) |> ignore
         Native.xcb_flush conn |> ignore
 
-/// Look up a managed window by its associated wl_surface id.
-let bySurfaceId (surfaceId: uint32) : X11Window option =
-    let mutable found = None
-    for kv in windows do
-        if kv.Value.SurfaceId = surfaceId then found <- Some kv.Value
-    found
+let private supportsDeleteWindow (w: X11Window) =
+    let cookie = Native.xcb_get_property(conn, 0uy, w.Window, atomWmProtocols, ATOM_ATOM, 0u, 1024u)
+    let reply = Native.xcb_get_property_reply(conn, cookie, 0n)
+    if reply = 0n then false
+    else
+        try
+            let data = Native.xcb_get_property_value reply
+            let length = Native.xcb_get_property_value_length reply
+            let mutable offset = 0
+            while offset + 4 <= length && ru32 data offset <> atomWmDeleteWindow do
+                offset <- offset + 4
+            Marshal.ReadByte(reply, 1) = 32uy && offset + 4 <= length
+        finally
+            Native.free reply
 
-/// Look up a managed window by its xwayland_shell_v1 association serial.
-let bySerial (serial: uint64) : X11Window option =
-    let mutable found = None
-    for kv in windows do
-        if kv.Value.Serial = serial && serial <> 0UL then found <- Some kv.Value
-    found
+/// Ask the X client to close (WM_DELETE_WINDOW if supported, else kill).
+let closeWindow (w: X11Window) =
+    if Active && w.Mapped && w.Associated then
+        if supportsDeleteWindow w then
+            // ClientMessage: WM_PROTOCOLS / WM_DELETE_WINDOW. 32 bytes.
+            let ev = Array.zeroCreate<byte> 32
+            ev.[0] <- byte CLIENT_MESSAGE
+            ev.[1] <- 32uy
+            BitConverter.GetBytes(w.Window).CopyTo(ev, 4)
+            BitConverter.GetBytes(atomWmProtocols).CopyTo(ev, 8)
+            BitConverter.GetBytes(atomWmDeleteWindow).CopyTo(ev, 12)
+            BitConverter.GetBytes(CURRENT_TIME).CopyTo(ev, 16)
+            Native.xcb_send_event(conn, 0uy, w.Window, 0u, ev) |> ignore
+        else
+            Native.xcb_kill_client(conn, w.Window) |> ignore
+        Native.xcb_flush conn |> ignore
+
+/// Look up a window by an association key, including a window not yet mapped.
+let bySurfaceId (surfaceId: uint32) =
+    if surfaceId = 0u then None
+    else windows.Values |> Seq.tryFind (fun w -> w.SurfaceId = surfaceId)
+
+let bySerial (serial: uint64) =
+    if serial = 0UL then None
+    else windows.Values |> Seq.tryFind (fun w -> w.Serial = serial)

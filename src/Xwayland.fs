@@ -1,13 +1,4 @@
-/// XWayland launcher (first milestone). Spawns rootless Xwayland connected to
-/// our compositor as a Wayland client, learns its X display via -displayfd, and
-/// holds the WM socket for the (not-yet-implemented) X11 window-manager half.
-///
-/// STATUS: launcher only. X clients can connect to the Xwayland server, but the
-/// X11 WM half — connecting on `WmFd` via xcb, selecting SubstructureRedirect on
-/// the root, handling MapRequest/ConfigureRequest, and associating each X window
-/// with its wl_surface via the WL_SURFACE_ID/WL_SURFACE_SERIAL property — is the
-/// large remaining piece. Without it, X windows' wl_surfaces exist but aren't
-/// mapped into the scene. Also pending: X11↔Wayland selection/clipboard bridge.
+/// Launches rootless Xwayland and transfers its WM socket once startup completes.
 module Composit.Xwayland
 
 open System
@@ -18,7 +9,7 @@ module private Native =
     [<DllImport("libc", SetLastError = true)>]
     extern int socketpair(int domain, int ``type``, int protocol, int[] sv)
     [<DllImport("libc", SetLastError = true)>]
-    extern int pipe(int[] fds)
+    extern int pipe2(int[] fds, int flags)
     [<DllImport("libc", SetLastError = true)>]
     extern int fcntl(int fd, int cmd, int arg)
     [<DllImport("libc", SetLastError = true, EntryPoint = "read")>]
@@ -28,36 +19,69 @@ module private Native =
 
 let [<Literal>] private AF_UNIX = 1
 let [<Literal>] private SOCK_STREAM = 1
+let [<Literal>] private CLOEXEC = 0x80000
 let [<Literal>] private F_GETFD = 1
 let [<Literal>] private F_SETFD = 2
 let [<Literal>] private FD_CLOEXEC = 1
+let [<Literal>] private EINTR = 4
 
-/// Compositor side of the WM socketpair — input to the xcb-based X11 WM.
-let mutable WmFd = -1
-let mutable Display = ""
+let mutable private wmFd = -1
+let mutable private reportedDisplay: string = null
 let mutable Proc: Process option = None
-/// Set true once Xwayland has reported its display (i.e. it is up and has sent
-/// the X setup on WmFd). The main loop starts the WM half once this flips.
-let mutable Ready = false
 
 let private clearCloexec (fd: int) =
     let flags = Native.fcntl(fd, F_GETFD, 0)
-    Native.fcntl(fd, F_SETFD, flags &&& ~~~FD_CLOEXEC) |> ignore
+    if flags < 0 || Native.fcntl(fd, F_SETFD, flags &&& ~~~FD_CLOEXEC) < 0 then
+        failwith "could not clear close-on-exec"
+
+let private closeFd fd =
+    if fd >= 0 then Native.close fd |> ignore
+
+/// Take the ready WM descriptor exactly once; the recipient owns its close.
+let takeReadyWmFd () =
+    if wmFd < 0 then None
+    else
+        match System.Threading.Volatile.Read(&reportedDisplay) with
+        | null -> None
+        | display ->
+            let fd = wmFd
+            wmFd <- -1
+            if display = "" then
+                closeFd fd
+                None
+            else
+                Environment.SetEnvironmentVariable("DISPLAY", display)
+                printfn "[xwayland] started on DISPLAY=%s; starting X11 WM half" display
+                Some fd
+
+let stop () =
+    closeFd wmFd
+    wmFd <- -1
+    match Proc with
+    | Some p ->
+        Proc <- None
+        try
+            if not p.HasExited then
+                try p.Kill() with :? InvalidOperationException -> ()
+        finally
+            p.Dispose()
+    | None -> ()
 
 /// Spawn Xwayland. Requires WAYLAND_DISPLAY to already point at the compositor.
-/// Returns true if it started and reported an X display (sets DISPLAY).
+/// The display number is learned asynchronously; call takeReadyWmFd on the main loop.
 let start () : bool =
-    try
-        let sv = Array.zeroCreate<int> 2
-        if Native.socketpair(AF_UNIX, SOCK_STREAM, 0, sv) <> 0 then failwith "socketpair failed"
-        let wmComp, wmX = sv.[0], sv.[1]
-        let dp = Array.zeroCreate<int> 2
-        if Native.pipe dp <> 0 then failwith "pipe failed"
-        let dispRead, dispWrite = dp.[0], dp.[1]
-        // The child must inherit the X-side WM fd and the displayfd write end.
+    let sv = [| -1; -1 |]
+    let dp = [| -1; -1 |]
+    let closeEnd (pair: int[]) index =
+        closeFd pair.[index]
+        pair.[index] <- -1
+    let openChild () =
+        if Native.socketpair(AF_UNIX, SOCK_STREAM ||| CLOEXEC, 0, sv) <> 0 then failwith "socketpair failed"
+        if Native.pipe2(dp, CLOEXEC) <> 0 then failwith "pipe2 failed"
+        // Only the child's WM socket and the display write end cross exec.
+        let wmX, dispWrite = sv.[1], dp.[1]
         clearCloexec wmX
         clearCloexec dispWrite
-
         let psi = ProcessStartInfo("Xwayland")
         psi.ArgumentList.Add "-rootless"
         // -shm makes Xwayland pass window buffers as wl_shm instead of dmabuf. Default on:
@@ -86,28 +110,54 @@ let start () : bool =
             setIfUnset "__GLX_VENDOR_LIBRARY_NAME" "nvidia"
             setIfUnset "__EGL_VENDOR_LIBRARY_FILENAMES" "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
         Proc <- Some(Process.Start psi)
-        Native.close dispWrite |> ignore         // close our copy → read sees the child's write
-        WmFd <- wmComp
+        closeEnd sv 1
+        closeEnd dp 1
 
-        // Read the display number OFF-thread: Xwayland only reports it once it has
-        // completed its Wayland handshake with us, which needs our main loop to be
-        // running — so blocking here would deadlock startup.
+        // Xwayland reports its display after completing the Wayland handshake,
+        // which needs the main loop to run while the display pipe is read.
+        let dispRead = dp.[0]
         let t =
             System.Threading.Thread(fun () ->
-                let buf = Array.zeroCreate<byte> 16
-                let n = int (Native.read(dispRead, buf, 16un))
-                Native.close dispRead |> ignore
-                if n > 0 then
-                    let num = Text.Encoding.ASCII.GetString(buf, 0, n).Trim()
-                    Display <- ":" + num
-                    Environment.SetEnvironmentVariable("DISPLAY", Display)
-                    Ready <- true
-                    printfn "[xwayland] started on DISPLAY=%s (wm fd=%d); starting X11 WM half" Display wmComp
-                else
-                    printfn "[xwayland] Xwayland did not report a display")
+                // Xwayland may write the number and newline separately. Closing
+                // after the first read can give the newline write a fatal EPIPE.
+                let digit = Array.zeroCreate<byte> 1
+                let mutable number = 0
+                let mutable count = 0
+                let mutable finished = false
+                let mutable valid = false
+                try
+                    while not finished do
+                        let n = Native.read(dispRead, digit, 1un)
+                        if n = 1L then
+                            let b = digit.[0]
+                            if b = 10uy then
+                                valid <- count > 0
+                                finished <- true
+                            elif b >= 48uy && b <= 57uy && count < 9 then
+                                number <- number * 10 + int b - 48
+                                count <- count + 1
+                            else finished <- true
+                        elif n = 0L || Marshal.GetLastPInvokeError() <> EINTR then
+                            finished <- true
+                finally
+                    closeFd dispRead
+                if not valid then printfn "[xwayland] Xwayland did not report a display"
+                System.Threading.Volatile.Write(&reportedDisplay, if valid then ":" + string number else ""))
         t.IsBackground <- true
         t.Start()
-        true
-    with ex ->
-        printfn "[xwayland] failed to start: %s" ex.Message
-        false
+        dp.[0] <- -1
+        wmFd <- sv.[0]
+        sv.[0] <- -1
+    try
+        try
+            openChild ()
+            true
+        with ex ->
+            stop ()
+            printfn "[xwayland] failed to start: %s" ex.Message
+            false
+    finally
+        closeEnd sv 0
+        closeEnd sv 1
+        closeEnd dp 0
+        closeEnd dp 1

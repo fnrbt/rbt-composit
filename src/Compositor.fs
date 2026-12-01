@@ -133,13 +133,14 @@ type WlBuffer = {
     Height: int
     Stride: int
     Format: uint32
-    /// Buffer data - either SHM memory or DMA-BUF (mutable: invalidated when pool is destroyed)
+    /// Buffer data remains valid until the last owner releases the buffer.
     mutable Data: BufferData option
-    /// Legacy: raw pointer for backward compatibility during transition (mutable: cleared on pool destroy)
     mutable RawData: nativeint
-    mutable Busy: bool
-    /// Pool this buffer was created from (for resize tracking)
-    PoolId: uint32 option
+    mutable CommittedUses: int
+    mutable WireAlive: bool
+    mutable RefCount: int
+    /// Stable pool identity, independent of the client's wire object ID.
+    Pool: WlShmPool option
     /// Offset within the pool
     PoolOffset: int
     /// Cached Framebuffer wrapping the buffer data (avoids creating new MemoryManager per frame)
@@ -151,23 +152,15 @@ type WlBuffer = {
     mutable GlTexDirty: bool
 }
 
-type WlShmPool = {
+and WlShmPool = {
     Id: uint32
     Fd: int
-    Size: int
-    /// Memory view into the mmap'd region
-    Memory: Memory<byte>
-    /// Keeps the MemoryManager alive to prevent GC issues
-    Manager: UnmanagedMemoryManager<byte>
-    /// Raw pointer for legacy code
-    RawData: nativeint
-    /// wl_shm_pool.destroy was called. Per spec the mmap survives until all buffers
-    /// created from the pool are also destroyed (clients commonly destroy the pool
-    /// right after creating buffers, e.g. Xwayland) — so we keep it until LiveBuffers=0.
+    mutable Size: int
+    mutable Memory: Memory<byte>
+    mutable Manager: UnmanagedMemoryManager<byte>
+    mutable RawData: nativeint
     mutable Destroyed: bool
-    /// Number of live wl_buffers created from this pool (mmap freed when this hits 0
-    /// after Destroyed).
-    mutable LiveBuffers: int
+    mutable Buffers: WlBuffer list
 }
 
 type WlCallback = {
@@ -181,6 +174,41 @@ type WlRegion = {
 
 /// Damage rectangle (x, y, width, height)
 type DamageRect = { X: int; Y: int; Width: int; Height: int }
+
+/// Damage accumulated independently for the CPU image and GPU texture.
+module BufferDamage =
+    type private Pending() =
+        member val Rects : DamageRect list option = None with get, set
+        member val CpuRects : DamageRect list option = None with get, set
+
+    let private pending = System.Runtime.CompilerServices.ConditionalWeakTable<WlBuffer, Pending>()
+    let private get buffer = pending.GetValue(buffer, fun _ -> Pending())
+
+    let markBufferDamage (buffer: WlBuffer) attached (surfaceDamage: DamageRect list) (bufferDamage: DamageRect list) =
+        if attached || not surfaceDamage.IsEmpty || not bufferDamage.IsEmpty then
+            let damage = get buffer
+            if attached || not surfaceDamage.IsEmpty then
+                damage.Rects <- None
+                damage.CpuRects <- None
+            else
+                damage.Rects <- damage.Rects |> Option.map (fun rects -> bufferDamage @ rects)
+                damage.CpuRects <- damage.CpuRects |> Option.map (fun rects -> bufferDamage @ rects)
+            buffer.GlTexDirty <- true
+
+    /// None means the whole buffer must be uploaded.
+    let getDamage buffer = (get buffer).Rects
+    let clear buffer = (get buffer).Rects <- Some []
+    let getCpuDamage buffer = (get buffer).CpuRects
+    let clearCpu buffer = (get buffer).CpuRects <- Some []
+
+    let clip width height (rect: DamageRect) =
+        let x1 = max 0L (int64 rect.X)
+        let y1 = max 0L (int64 rect.Y)
+        let x2 = min (int64 width) (int64 rect.X + int64 rect.Width)
+        let y2 = min (int64 height) (int64 rect.Y + int64 rect.Height)
+        if x2 > x1 && y2 > y1 then
+            Some (int x1, int y1, int (x2 - x1), int (y2 - y1))
+        else None
 
 type SurfaceState = {
     mutable Buffer: WlBuffer option
@@ -197,19 +225,51 @@ type SurfaceState = {
     mutable BufferAttached: bool
 }
 
+[<ReferenceEquality>]
 type WlSurface = {
     Id: uint32
     Pending: SurfaceState
     mutable Current: SurfaceState
     mutable Mapped: bool
     mutable Role: string option
+    mutable XdgSurfaceId: uint32 option
+    mutable SubsurfaceRole: WlSubsurface option
+    /// Back to front, with None representing this surface itself.
+    mutable PendingStack: WlSubsurface option list
+    mutable CurrentStack: WlSubsurface option list
+}
+
+and WlSubsurface = {
+    Id: uint32
+    Surface: WlSurface
+    Parent: WlSurface
+    mutable X: int
+    mutable Y: int
+    mutable PendingPosition: struct (int * int) option
+    mutable Sync: bool
+    mutable Attached: bool
+    mutable Active: bool
+    mutable LastCommit: uint64
+    mutable LastLatched: uint64
+    Cached: System.Collections.Generic.Queue<SurfaceCommit>
+}
+
+and SurfaceCommit = {
+    Serial: uint64
+    Content: SurfaceState
+    Stack: WlSubsurface option list
+    Positions: (WlSubsurface * struct (int * int)) list
+    Children: (WlSubsurface * uint64) list
 }
 
 type XdgSurface = {
     Id: uint32
     Surface: WlSurface
+    WmBaseId: uint32
+    mutable RoleObjectId: uint32 option
     mutable Configured: bool
-    mutable ConfigureSerial: uint32
+    mutable ConfigureSerials: uint32 list
+    mutable PendingGeometry: DamageRect option
     /// Window geometry (excludes CSD shadows)
     mutable GeometryX: int
     mutable GeometryY: int
@@ -274,8 +334,11 @@ type XdgPopup = {
     XdgSurface: XdgSurface
     Parent: XdgSurface option
     Positioner: XdgPositioner
+    RelativeX: int
+    RelativeY: int
     mutable X: int
     mutable Y: int
+    mutable Dismissed: bool
 }
 
 // ============================================================================
@@ -309,29 +372,27 @@ type ObjectType =
 
 type WlKeyboard = {
     Id: uint32
+    Version: uint32
 }
 
 type WlPointer = {
     Id: uint32
+    Version: uint32
 }
 
 type WlTouch = {
     Id: uint32
+    Version: uint32
 }
 
 type WlOutput = {
     Id: uint32
-    Width: int
-    Height: int
-    Refresh: int  // mHz
+    Version: uint32
 }
 
 type WlSeat = {
     Id: uint32
     Version: uint32
-    mutable Keyboard: WlKeyboard option
-    mutable Pointer: WlPointer option
-    mutable Touch: WlTouch option
 }
 
 // Data device types for clipboard
@@ -347,9 +408,6 @@ type WlDataSource = {
     mutable Actions: uint32
     /// True once this source has been used to start a drag (wl_data_device.start_drag).
     mutable IsDrag: bool
-    /// If Some, this source is a zwlr_data_control_source_v1 (its id); receive forwarding
-    /// must use zwlr_data_control_source_v1.send instead of wl_data_source.send.
-    mutable DataControlId: uint32 option
 }
 
 type WlDataOffer = {
@@ -370,7 +428,6 @@ type WlDataDevice = {
     Seat: WlSeat
     /// Bound version of wl_data_device_manager (3 = supports dnd actions).
     Version: uint32
-    mutable Selection: WlDataSource option
 }
 
 /// Active drag-and-drop session. There is at most one at a time.
@@ -394,15 +451,6 @@ type DragSession = {
     mutable Dropped: bool
 }
 
-type WlSubsurface = {
-    Id: uint32
-    Surface: WlSurface
-    Parent: WlSurface
-    mutable X: int
-    mutable Y: int
-    mutable Sync: bool
-}
-
 /// xdg_toplevel_decoration object
 type XdgToplevelDecoration = {
     Id: uint32
@@ -412,6 +460,7 @@ type XdgToplevelDecoration = {
 /// zwp_linux_buffer_params_v1 - params for creating DMA-BUF buffer
 type DmaBufParams = {
     Id: uint32
+    Version: uint32
     mutable Width: int
     mutable Height: int
     mutable Format: uint32
@@ -742,6 +791,37 @@ type ForeignToplevelHandle = {
     ToplevelUid: int
     mutable LastTitle: string
     mutable LastActivated: bool
+    mutable LastMinimized: bool
+}
+
+type WlrOutputManager = {
+    HeadId: uint32
+    mutable ModeId: uint32
+}
+
+type WlrOutputModeRequest =
+    | AdvertisedMode of uint32
+    | CustomMode of width: int * height: int * refresh: int
+
+type WlrOutputConfigHead = {
+    Id: uint32
+    ConfigId: uint32
+    mutable Mode: WlrOutputModeRequest option
+    mutable Position: (int * int) option
+    mutable Transform: int option
+    mutable Scale: int option
+}
+
+type WlrOutputHeadRequest =
+    | DisabledHead
+    | EnabledHead of WlrOutputConfigHead
+
+type WlrOutputConfiguration = {
+    Serial: uint32
+    HeadId: uint32
+    ModeId: uint32
+    mutable Head: WlrOutputHeadRequest option
+    mutable Used: bool
 }
 
 type WlObject =
@@ -771,13 +851,14 @@ type WlObject =
     | SubsurfaceObj of WlSubsurface
     | XdgDecorationManager
     | XdgToplevelDecorationObj of XdgToplevelDecoration
-    | LinuxDmabuf
+    | LinuxDmabuf of version: uint32
     | LinuxBufferParams of DmaBufParams
     | DmaBufBufferObj of DmaBufBuffer
     | DmabufFeedbackObj  // zwp_linux_dmabuf_feedback_v1 (v4): write-only, client may destroy
     | XwaylandShell      // xwayland_shell_v1 global (Xwayland surface association)
     | XwaylandSurfaceObj of WlSurface  // xwayland_surface_v1 role; carries its wl_surface
     | Presentation       // wp_presentation global (presentation-time)
+    | PresentationFeedbackObj
     // Idle Inhibit
     | IdleInhibitManager
     | IdleInhibitorObj of WlIdleInhibitor
@@ -816,8 +897,8 @@ type WlObject =
     | CursorShapeManager
     | CursorShapeDeviceObj of WlCursorShapeDevice
     // XDG Output
-    | XdgOutputManager
-    | XdgOutputObj of outputId: uint32
+    | XdgOutputManager of version: uint32
+    | XdgOutputObj of output: WlOutput * version: uint32
     // wlr foreign-toplevel management (taskbars)
     | ForeignToplevelManager
     | ForeignToplevelHandleObj of ForeignToplevelHandle
@@ -830,11 +911,11 @@ type WlObject =
     | VirtualKeyboardManager
     | VirtualKeyboardObj
     // wlr output-management (display config: wlr-randr, kanshi)
-    | OutputManager
+    | OutputManager of WlrOutputManager
     | OutputHeadObj
     | OutputModeObj
-    | OutputConfigurationObj
-    | OutputConfigHeadObj
+    | OutputConfigurationObj of WlrOutputConfiguration
+    | OutputConfigHeadObj of WlrOutputConfigHead
     // wlr data-control (clipboard managers, wl-paste --watch, host<->remote sync)
     | DataControlManager
     | DataControlDeviceObj
@@ -865,9 +946,17 @@ type WlObject =
     | PointerGesturePinchObj
     | PointerGestureHoldObj
 
+type PendingClientWrite = {
+    Bytes: byte[]
+    mutable Offset: int
+    mutable Fds: int[]
+}
+
 type Client = {
     Fd: int
     mutable Objects: Map<uint32, WlObject>
+    mutable IsXwayland: bool
+    mutable RelativePointers: WlRelativePointer list
     mutable NextId: uint32
     /// Next id for server-allocated objects (new_id events the server sends, e.g.
     /// wl_data_offer). Wayland reserves [0xff000000, 0xffffffff] for the server;
@@ -875,10 +964,20 @@ type Client = {
     mutable NextServerId: uint32
     mutable SendBuffer: byte[]
     mutable SendOffset: int
-    /// Queue of file descriptors to send with next message (via SCM_RIGHTS)
-    mutable FdsToSend: System.Collections.Generic.Queue<int>
-    /// Queue of received file descriptors (for create_pool messages)
-    mutable ReceivedFds: System.Collections.Generic.Queue<int>
+    /// Descriptors staged alongside the events in SendBuffer.
+    FdsToSend: System.Collections.Generic.Queue<int>
+    /// Incoming SCM_RIGHTS descriptors, consumed by requests in wire order.
+    ReceivedFds: System.Collections.Generic.Queue<int>
+    mutable ReceiveBuffer: byte[]
+    mutable ReceiveCount: int
+    PendingWrites: System.Collections.Generic.Queue<PendingClientWrite>
+    mutable PendingWriteBytes: int
+    mutable PendingWriteFds: int
+    mutable RegisterWritable: (unit -> EventLoop.EventSource) option
+    mutable WritableSource: EventLoop.EventSource option
+    mutable TransportFailed: bool
+    mutable CloseAfterFlush: bool
+    mutable WriteClosing: bool
     /// wl_compositor version this client bound (0 = not yet). Gates events that
     /// only exist from a given version (preferred_buffer_scale is v6).
     mutable CompositorVersion: uint32
@@ -898,8 +997,8 @@ type CursorInfo = {
 /// Pending grab request from xdg_toplevel.move/resize
 type GrabRequest =
     | NoGrabRequest
-    | MoveRequest of toplevelId: uint32 * serial: uint32
-    | ResizeRequest of toplevelId: uint32 * serial: uint32 * edges: uint32
+    | MoveRequest of XdgToplevel
+    | ResizeRequest of XdgToplevel * edges: uint32
 
 /// GPU context for dmabuf import and GPU-accelerated compositing
 type GpuContext = {
@@ -918,10 +1017,6 @@ type CompositorState = {
     mutable Popups: XdgPopup list
     mutable Subsurfaces: WlSubsurface list
     mutable NextSerial: uint32
-    /// Shared memory pools
-    mutable ShmPools: Map<uint32, WlShmPool>
-    /// Buffers
-    mutable Buffers: Map<uint32, WlBuffer>
     /// Keymap fd to send with keyboard binding
     mutable KeymapFd: int option
     /// Currently focused surface (for keyboard input)
@@ -968,12 +1063,15 @@ type CompositorState = {
     /// Key/modifier events from virtual keyboards, drained by the main loop into the
     /// focused surface (delivery needs findClientForSurface, which lives in Program.fs).
     PendingVirtualInput: System.Collections.Generic.Queue<VirtualInput>
-    /// Hook for dispatching wlr-output-management requests + emitting heads on bind.
+    /// Hooks for binding, dispatching and updating wlr-output-management objects.
     /// Set by Composit.Desktop.OutputManagement.
     mutable OutputMgmtDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
-    mutable OutputMgmtSync: Client -> CompositorState -> unit
-    /// Serial for zwlr_output_manager_v1.done (bumped each time heads are advertised).
+    mutable OutputMgmtBind: Client -> CompositorState -> uint32 -> uint32 -> unit
+    mutable OutputMgmtResize: Client -> CompositorState -> unit
+    /// Serial for zwlr_output_manager_v1.done; changes with the output state, not on bind.
     mutable OutputConfigSerial: uint32
+    mutable CanResizeOutput: bool
+    mutable ApplyOutputSize: (int * int) -> (unit -> unit) -> bool
     /// Dispatch hook for ext-idle-notify. Set by Composit.Desktop.IdleNotify.
     mutable IdleDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
     /// Unix-ms timestamp of the last keyboard/pointer input (for idle detection).
@@ -983,6 +1081,8 @@ type CompositorState = {
     /// The main loop ORs this into Server.NeedsFrame and clears it, so the
     /// compositor only repaints when something actually happened.
     mutable FrameRequested: bool
+    mutable FullRepaintRequested: bool
+    mutable SceneDamage: (WlSurface * DamageRect list) list
     /// Set while the session is locked (ext-session-lock). Set by Composit.Desktop.SessionLock.
     mutable SessionLock: WlSessionLock option
     mutable SessionLockDispatch: Client -> CompositorState -> uint32 -> uint16 -> byte[] -> int -> unit
@@ -1013,12 +1113,12 @@ type CompositorState = {
     // Pointer Constraints
     mutable ActiveLockedPointer: WlLockedPointer option
     mutable ActiveConfinedPointer: WlConfinedPointer option
-    mutable RelativePointers: WlRelativePointer list
     // Layer Shell
     mutable LayerSurfaces: WlLayerSurface list
     /// Screen dimensions for layer shell exclusive zone calculations
     mutable ScreenWidth: int
     mutable ScreenHeight: int
+    mutable OutputRefresh: int  // mHz
     /// Pending grab request from xdg_toplevel.move/resize
     mutable PendingGrab: GrabRequest
     /// GPU context for dmabuf import (None in headless mode)
@@ -1029,8 +1129,11 @@ type CompositorState = {
     /// xwayland_shell_v1 association: 64-bit serial (from xwayland_surface_v1.set_serial)
     /// → the wl_surface. The X11 WM matches this against each window's WL_SURFACE_SERIAL.
     XwaylandSurfaceSerials: System.Collections.Generic.Dictionary<uint64, WlSurface>
-    /// Fired when a set_serial arrives, so the X11 WM half can complete a pending match.
-    mutable OnXwaylandSerial: uint64 -> unit
+    XwaylandPendingSerials: System.Collections.Generic.Dictionary<uint32, uint64>
+    /// A committed serial, or a legacy surface (serial zero), is ready for the XWM.
+    mutable OnXwaylandSurfaceReady: WlSurface * uint64 -> unit
+    mutable OnXwaylandSurfaceGone: WlSurface -> unit
+    mutable OnXwaylandClose: int -> unit
     /// wp_presentation: pending feedback objects, (target surface, feedback object id).
     /// Fired (presented) once at the next frame, then cleared (one-shot per spec).
     mutable PresentationFeedbacks: (WlSurface * uint32) list
@@ -1062,8 +1165,6 @@ module CompositorState =
         Popups = []
         Subsurfaces = []
         NextSerial = 1u
-        ShmPools = Map.empty
-        Buffers = Map.empty
         KeymapFd = None
         FocusedSurface = None
         PointerFocusedSurface = None
@@ -1080,11 +1181,16 @@ module CompositorState =
         InputMethodDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.InputMethod
         PendingVirtualInput = System.Collections.Generic.Queue<VirtualInput>()
         OutputMgmtDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.OutputManagement
-        OutputMgmtSync = (fun _ _ -> ())
-        OutputConfigSerial = 0u
+        OutputMgmtBind = (fun _ _ _ _ -> ())
+        OutputMgmtResize = (fun _ _ -> ())
+        OutputConfigSerial = 1u
+        CanResizeOutput = false
+        ApplyOutputSize = (fun _ _ -> false)
         IdleDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.IdleNotify
         LastInputTime = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         FrameRequested = true
+        FullRepaintRequested = true
+        SceneDamage = []
         SessionLock = None
         SessionLockDispatch = (fun _ _ _ _ _ _ -> ())  // registered by Composit.Desktop.SessionLock
         VirtualKeymap = None
@@ -1105,18 +1211,21 @@ module CompositorState =
         // Pointer Constraints
         ActiveLockedPointer = None
         ActiveConfinedPointer = None
-        RelativePointers = []
         // Layer Shell
         LayerSurfaces = []
         ScreenWidth = 1920
         ScreenHeight = 1080
+        OutputRefresh = 60000
         // Grab
         PendingGrab = NoGrabRequest
         // GPU
         GpuContext = None
         DmabufMainDevice = None
         XwaylandSurfaceSerials = System.Collections.Generic.Dictionary<uint64, WlSurface>()
-        OnXwaylandSerial = ignore
+        XwaylandPendingSerials = System.Collections.Generic.Dictionary<uint32, uint64>()
+        OnXwaylandSurfaceReady = ignore
+        OnXwaylandSurfaceGone = ignore
+        OnXwaylandClose = ignore
         PresentationFeedbacks = []
         NextBufferId = 0x10000u  // Start high to avoid conflicts with client object IDs
         // Text Input
@@ -1137,6 +1246,17 @@ module CompositorState =
         let s = state.NextSerial
         state.NextSerial <- s + 1u
         s
+
+    let isMinimized (state: CompositorState) toplevel =
+        state.MinimizedToplevels |> List.exists (fun tl -> obj.ReferenceEquals(tl, toplevel))
+
+    let minimize (state: CompositorState) (toplevel: XdgToplevel) =
+        if toplevel.XdgSurface.Surface.Mapped && not (isMinimized state toplevel) then
+            state.MinimizedToplevels <- toplevel :: state.MinimizedToplevels
+            state.FrameRequested <- true
+
+    let restore (state: CompositorState) toplevel =
+        state.MinimizedToplevels <- state.MinimizedToplevels |> List.filter (fun tl -> not (obj.ReferenceEquals(tl, toplevel)))
 
 // Native helpers for keymap
 module private Native =
@@ -1171,32 +1291,16 @@ module BufferCleanup =
     /// so the render pre-pass drains and deletes these. Single-threaded; no lock needed.
     let deadGlTextures = System.Collections.Generic.List<uint32>()
 
-    /// Release a WlBuffer and clean up its resources
-    let releaseBuffer (buffer: WlBuffer) =
+    /// DMA-BUF EGL images and textures also require their owning context to be current.
+    let deadDmaBufTextures = System.Collections.Generic.List<GpuTextureInfo>()
+
+    let enqueueBuffer (buffer: WlBuffer) =
         if buffer.GlTex2D <> 0u then
             deadGlTextures.Add buffer.GlTex2D
             buffer.GlTex2D <- 0u
         match buffer.Data with
-        | Some (ShmData _) ->
-            // SHM memory is owned by the pool, not the buffer
-            ()
-
-        | Some (DmaBufGpu(planes, textureOpt)) ->
-            // Destroy GPU resources if any
-            textureOpt |> Option.iter (fun texInfo ->
-                // Delete GL texture
-                Egl.Gles.glDeleteTextures(1, [| texInfo.GlTextureId |])
-                // Note: EGLImage should be destroyed by the caller who owns it
-                // eglDestroyImage would be called here if we tracked it
-            )
-            // Close dmabuf fds
-            for plane in planes do
-                Native.close plane.Fd |> ignore
-            printfn "[buffer] Released DmaBuf GPU buffer %d (%d planes)" buffer.Id planes.Length
-
-        | None ->
-            // Legacy buffer - nothing to clean up
-            ()
+        | Some (DmaBufGpu(_, Some texture)) -> deadDmaBufTextures.Add texture
+        | _ -> ()
 
 /// Create a memfd holding the xkb keymap; returns (fd, byteLength). Shared by
 /// wl_keyboard and the input-method keyboard grab. fd is sent via SCM_RIGHTS.
@@ -1746,6 +1850,14 @@ module Events =
         let off = writeHeader buf offset xdgOutputId (8 + 4 + strLen) 4
         writeString buf off description
 
+    let private outputString (buf: byte[]) offset outputId opcode (text: string) =
+        let strLen = (Text.Encoding.UTF8.GetByteCount(text) + 4) &&& ~~~3
+        let off = writeHeader buf offset outputId (12 + strLen) opcode
+        writeString buf off text
+
+    let outputName buf offset outputId name = outputString buf offset outputId 4 name
+    let outputDescription buf offset outputId description = outputString buf offset outputId 5 description
+
     // ---- wlr foreign-toplevel management ----
     let private strSize (s: string) =
         let n = Text.Encoding.UTF8.GetBytes(s + "\x00").Length
@@ -1865,14 +1977,235 @@ module Shm =
             printfn "[shm] mremap success oldSize=%d newSize=%d ptr=%A->%A" oldSize newSize ptr newPtr
             Some newPtr
 
+let retainBuffer (buffer: WlBuffer) =
+    buffer.RefCount <- buffer.RefCount + 1
+
+let private freePool (pool: WlShmPool) =
+    Shm.unmapPool pool.RawData pool.Size
+    (pool.Manager :> IDisposable).Dispose()
+    Native.close pool.Fd |> ignore
+
+let destroyPool (pool: WlShmPool) =
+    if not pool.Destroyed then
+        pool.Destroyed <- true
+        if List.isEmpty pool.Buffers then freePool pool
+
+let releaseBuffer (buffer: WlBuffer) =
+    buffer.RefCount <- buffer.RefCount - 1
+    if buffer.RefCount = 0 then
+        BufferCleanup.enqueueBuffer buffer
+        match buffer.Pool with
+        | Some pool ->
+            pool.Buffers <- pool.Buffers |> List.filter (fun b -> not (obj.ReferenceEquals(b, buffer)))
+            if pool.Destroyed && List.isEmpty pool.Buffers then freePool pool
+        | None ->
+            match buffer.Data with
+            | Some (DmaBufGpu(planes, _)) ->
+                for plane in planes do Native.close plane.Fd |> ignore
+            | _ -> ()
+        buffer.Data <- None
+        buffer.RawData <- 0n
+        buffer.CachedFramebuffer <- None
+
+let destroyDmaBufParams (parameters: DmaBufParams) =
+    for plane in parameters.Planes do Native.close plane.Fd |> ignore
+    parameters.Planes <- []
+
+let destroyBuffer (buffer: WlBuffer) =
+    if buffer.WireAlive then
+        buffer.WireAlive <- false
+        releaseBuffer buffer
+
+let internal ensureEventCapacity (client: Client) count =
+    let required = client.SendOffset + count
+    if required > client.SendBuffer.Length then
+        let buffer = Array.zeroCreate<byte> (max required (2 * client.SendBuffer.Length))
+        Array.Copy(client.SendBuffer, buffer, client.SendOffset)
+        client.SendBuffer <- buffer
+
+/// Retire a protocol object; only the client-allocated ID space needs delete_id.
+let retireObject (client: Client) id =
+    if client.Objects.ContainsKey id then
+        client.Objects <- client.Objects.Remove id
+        if id > 1u && id < 0xff000000u then
+            ensureEventCapacity client 12
+            client.SendOffset <- Events.displayDeleteId client.SendBuffer client.SendOffset id
+
+let private finishCallback (client: Client) id data =
+    ensureEventCapacity client 12
+    client.SendOffset <- Events.callbackDone client.SendBuffer client.SendOffset id data
+    retireObject client id
+
+let internal rejectRequest (client: Client) id code (message: string) =
+    ensureEventCapacity client (24 + message.Length)
+    client.SendOffset <- Events.displayError client.SendBuffer client.SendOffset id code message
+    client.CloseAfterFlush <- true
+
+let internal validateNewId (client: Client) id =
+    if id <= 1u || id >= 0xff000000u || client.Objects.ContainsKey id then
+        rejectRequest client 1u 0u "Invalid new object ID"
+        false
+    else true
+
+let private dropCommittedBuffer client (buffer: WlBuffer) =
+    buffer.CommittedUses <- buffer.CommittedUses - 1
+    match client with
+    | ValueSome (client: Client) when buffer.CommittedUses = 0 && buffer.WireAlive ->
+        ensureEventCapacity client 8
+        client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset buffer.Id
+    | _ -> ()
+    releaseBuffer buffer
+
+let private discardContent client (content: SurfaceState) =
+    match content.Buffer with
+    | Some buffer -> dropCommittedBuffer client buffer
+    | None -> ()
+    content.Buffer <- None
+    match client with
+    | ValueSome client ->
+        for callback in content.FrameCallbacks do retireObject client callback.Id
+    | ValueNone -> ()
+    content.FrameCallbacks <- []
+
+let private discardSubsurfaceCache client (subsurface: WlSubsurface) =
+    for update in subsurface.Cached do discardContent client update.Content
+    subsurface.Cached.Clear()
+
+/// Drop the surface's buffer references on disconnect, without sending wire events.
+let releaseSurfaceBuffers (surface: WlSurface) =
+    surface.Pending.Buffer |> Option.iter releaseBuffer
+    surface.Pending.Buffer <- None
+    discardContent ValueNone surface.Current
+    surface.SubsurfaceRole |> Option.iter (discardSubsurfaceCache ValueNone)
+
+let surfaceBuffers (surface: WlSurface) = seq {
+    yield! surface.Pending.Buffer |> Option.toList
+    yield! surface.Current.Buffer |> Option.toList
+    match surface.SubsurfaceRole with
+    | Some sub ->
+        for update in sub.Cached do
+            match update.Content.Buffer with
+            | Some buffer -> yield buffer
+            | None -> ()
+    | None -> ()
+}
+
 // ============================================================================
 // Protocol Handlers
 // ============================================================================
 
 type ProtocolHandler = Client -> CompositorState -> uint32 -> byte[] -> int -> unit
 
+module internal OutputInfo =
+    let name = "WL-1"
+    let description = "Composit virtual output"
+    let make = "Composit"
+    let model = "Virtual"
+
+    let sendMode (client: Client) (state: CompositorState) (output: WlOutput) =
+        ensureEventCapacity client 24
+        client.SendOffset <- Seat.OutputEvents.mode client.SendBuffer client.SendOffset output.Id 3u state.ScreenWidth state.ScreenHeight state.OutputRefresh
+
+    let sendDone (client: Client) (output: WlOutput) =
+        ensureEventCapacity client 8
+        client.SendOffset <- Seat.OutputEvents.donev client.SendBuffer client.SendOffset output.Id
+
+    let usesCoreDone (client: Client) (output: WlOutput) version =
+        version >= 3u && output.Version >= 2u &&
+        (match client.Objects.TryFind output.Id with
+         | Some (OutputObj bound) -> obj.ReferenceEquals(bound, output)
+         | _ -> false)
+
+let normalizeOutputSize width height =
+    max 320 (min 7680 (width &&& ~~~1)), max 240 (min 4320 (height &&& ~~~1))
+
+/// Update the geometry read by future binds and queue one update for each live binding.
+let resizeOutputGeometry (state: CompositorState) width height =
+    if width <> state.ScreenWidth || height <> state.ScreenHeight then
+        state.ScreenWidth <- width
+        state.ScreenHeight <- height
+        state.OutputConfigSerial <- state.OutputConfigSerial + 1u
+        for client in state.Clients do
+            for KeyValue(id, resource) in client.Objects do
+                match resource with
+                | OutputObj output -> OutputInfo.sendMode client state output
+                | XdgOutputObj (output, version) ->
+                    ensureEventCapacity client 24
+                    client.SendOffset <- Events.xdgOutputLogicalSize client.SendBuffer client.SendOffset id width height
+                    if not (OutputInfo.usesCoreDone client output version) then
+                        client.SendOffset <- Events.xdgOutputDone client.SendBuffer client.SendOffset id
+                | _ -> ()
+            // v3 xdg-output clients commit their logical size on the corresponding wl_output.done.
+            for KeyValue(_, resource) in client.Objects do
+                match resource with
+                | OutputObj output when output.Version >= 2u -> OutputInfo.sendDone client output
+                | _ -> ()
+            state.OutputMgmtResize client state
+
+module private RegistryGlobals =
+    // Array position plus one is the advertised global name.
+    let entries =
+        [|
+           struct ("wl_compositor", 6u)
+           struct ("wl_shm", 1u)
+           struct ("xdg_wm_base", 1u)
+           struct ("wl_seat", 7u)
+           struct ("wl_output", 4u)
+           struct ("wl_data_device_manager", 3u)
+           struct ("wl_subcompositor", 1u)
+           struct ("zxdg_decoration_manager_v1", 1u)
+           struct ("zwp_linux_dmabuf_v1", 4u)
+           struct ("zwp_idle_inhibit_manager_v1", 1u)
+           struct ("wp_viewporter", 1u)
+           struct ("xdg_activation_v1", 1u)
+           struct ("zwp_primary_selection_device_manager_v1", 1u)
+           struct ("zwp_pointer_constraints_v1", 1u)
+           struct ("zwp_relative_pointer_manager_v1", 1u)
+           struct ("zwlr_layer_shell_v1", 4u)
+           struct ("wp_fractional_scale_manager_v1", 1u)
+           struct ("zwp_text_input_manager_v3", 1u)
+           struct ("zwlr_screencopy_manager_v1", 3u)
+           struct ("wp_cursor_shape_manager_v1", 1u)
+           struct ("zxdg_output_manager_v1", 3u)
+           struct ("zwlr_foreign_toplevel_manager_v1", 3u)
+           struct ("zwp_input_method_manager_v2", 1u)
+           struct ("zwp_virtual_keyboard_manager_v1", 1u)
+           struct ("zwlr_output_manager_v1", 2u)
+           struct ("zwlr_data_control_manager_v1", 2u)
+           struct ("ext_idle_notifier_v1", 1u)
+           struct ("ext_session_lock_manager_v1", 1u)
+           struct ("xwayland_shell_v1", 1u)
+           struct ("wp_presentation", 1u)
+           struct ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1u)
+           struct ("wp_content_type_manager_v1", 1u)
+           struct ("wp_tearing_control_manager_v1", 1u)
+           struct ("xdg_toplevel_icon_manager_v1", 1u)
+           struct ("zwp_pointer_gestures_v1", 3u)
+        |]
+
+    let version (client: Client) (state: CompositorState) id maximum =
+        match id with
+        | 9u when state.DmabufMainDevice.IsNone -> 3u  // no render node for v4 feedback
+        | 29u when not client.IsXwayland -> 0u
+        | _ -> maximum
+
+    let supports client state id iface requested =
+        if id = 0u || id > uint32 entries.Length || requested = 0u then false
+        else
+            let struct (expected, maximum) = entries.[int id - 1]
+            iface = expected && requested <= version client state id maximum
+
 module Handlers =
     open Wire
+
+    let commitXwaylandSerial (state: CompositorState) (surface: WlSurface) =
+        match state.XwaylandPendingSerials.TryGetValue surface.Id with
+        | true, serial ->
+            state.XwaylandPendingSerials.Remove surface.Id |> ignore
+            state.XwaylandSurfaceSerials.Add(serial, surface)
+            state.OnXwaylandSurfaceReady(surface, serial)
+        | _ when surface.Role.IsNone -> state.OnXwaylandSurfaceReady(surface, 0UL)
+        | _ -> ()
 
     /// Monotonic counter for XdgToplevel.Uid (process-unique window identity).
     let mutable private nextToplevelUid = 0
@@ -1886,8 +2219,11 @@ module Handlers =
         let xdgSurface =
             { XdgSurface.Id = 0u
               Surface = surface
+              WmBaseId = 0u
+              RoleObjectId = None
               Configured = true
-              ConfigureSerial = 0u
+              ConfigureSerials = []
+              PendingGeometry = None
               GeometryX = 0; GeometryY = 0
               GeometryWidth = (if w > 0 then w else 640)
               GeometryHeight = (if h > 0 then h else 480) }
@@ -1906,7 +2242,7 @@ module Handlers =
               UseClientDecorations = false  // X11 windows get server-side decorations
               DecorationTheme = None }
         surface.Role <- Some "xwayland_toplevel"
-        surface.Mapped <- true
+        surface.Mapped <- surface.Current.Buffer.IsSome
         state.Toplevels <- toplevel :: state.Toplevels
         toplevel
 
@@ -1915,69 +2251,57 @@ module Handlers =
         let callbackId, _ = readUint32 payload off
         printfn "[proto] wl_display.sync -> callback %d" callbackId
 
-        // Add callback object
-        let cb = { WlCallback.Id = callbackId }
-        client.Objects <- client.Objects.Add(callbackId, Callback cb)
+        if validateNewId client callbackId then
+            let cb = { WlCallback.Id = callbackId }
+            client.Objects <- client.Objects.Add(callbackId, Callback cb)
+            finishCallback client callbackId (CompositorState.nextSerial state)
 
-        // Send callback.done immediately
+    let private tryXdgSurface (client: Client) (surface: WlSurface) =
+        match surface.XdgSurfaceId with
+        | Some id ->
+            match client.Objects.TryFind id with
+            | Some (XdgSurfaceObj xdg) -> ValueSome xdg
+            | _ -> ValueNone
+        | None -> ValueNone
+
+    let private xdgRoleObject (client: Client) (xdg: XdgSurface) =
+        match xdg.RoleObjectId with
+        | Some id -> client.Objects.TryFind id
+        | None -> None
+
+    let private appendXdgConfigure (client: Client) (state: CompositorState) (xdg: XdgSurface) =
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Events.callbackDone client.SendBuffer 0 callbackId serial
+        xdg.ConfigureSerials <- serial :: xdg.ConfigureSerials
+        client.SendOffset <- Events.xdgSurfaceConfigure client.SendBuffer client.SendOffset xdg.Id serial
 
-        // Delete the callback
-        client.Objects <- client.Objects.Remove(callbackId)
+    let private configureToplevel (client: Client) state (toplevel: XdgToplevel) width height =
+        let states = toplevel.States |> Set.toArray
+        ensureEventCapacity client (32 + 4 * states.Length)
+        client.SendOffset <- Events.xdgToplevelConfigure client.SendBuffer client.SendOffset toplevel.Id width height states
+        appendXdgConfigure client state toplevel.XdgSurface
+
+    let private configurePopup (client: Client) state (popup: XdgPopup) =
+        ensureEventCapacity client 36
+        client.SendOffset <-
+            Events.xdgPopupConfigure client.SendBuffer client.SendOffset popup.Id
+                popup.RelativeX popup.RelativeY popup.Positioner.Width popup.Positioner.Height
+        appendXdgConfigure client state popup.XdgSurface
+
+    let private awaitingInitialCommit (xdg: XdgSurface) =
+        not xdg.Configured && xdg.ConfigureSerials.IsEmpty
 
     /// wl_display.get_registry (opcode 1)
     let displayGetRegistry (client: Client) (state: CompositorState) objectId payload off =
         let registryId, _ = readUint32 payload off
-        printfn "[proto] wl_display.get_registry -> %d" registryId
-
-        client.Objects <- client.Objects.Add(registryId, Registry 0u)
-
-        // Send globals - write directly to SendBuffer, no temp allocations
-        let mutable off = 0
-        off <- Events.registryGlobal client.SendBuffer off registryId 1u "wl_compositor" 6u
-        off <- Events.registryGlobal client.SendBuffer off registryId 2u "wl_shm" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 3u "xdg_wm_base" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 4u "wl_seat" 7u
-        off <- Events.registryGlobal client.SendBuffer off registryId 5u "wl_output" 4u
-        off <- Events.registryGlobal client.SendBuffer off registryId 6u "wl_data_device_manager" 3u
-        off <- Events.registryGlobal client.SendBuffer off registryId 7u "wl_subcompositor" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 8u "zxdg_decoration_manager_v1" 1u
-        // Advertise dmabuf v4 (feedback) only when we have a GPU render node to name
-        // as main_device; otherwise v3 (static format list), which clients can still
-        // use for dmabuf — or fall back to SHM when GpuContext is absent.
-        off <- Events.registryGlobal client.SendBuffer off registryId 9u "zwp_linux_dmabuf_v1" (if state.DmabufMainDevice.IsSome then 4u else 3u)
-        // New protocol globals
-        off <- Events.registryGlobal client.SendBuffer off registryId 10u "zwp_idle_inhibit_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 11u "wp_viewporter" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 12u "xdg_activation_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 13u "zwp_primary_selection_device_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 14u "zwp_pointer_constraints_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 15u "zwp_relative_pointer_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 16u "zwlr_layer_shell_v1" 4u
-        // Additional protocols
-        off <- Events.registryGlobal client.SendBuffer off registryId 17u "wp_fractional_scale_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 18u "zwp_text_input_manager_v3" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 19u "zwlr_screencopy_manager_v1" 3u
-        off <- Events.registryGlobal client.SendBuffer off registryId 20u "wp_cursor_shape_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 21u "zxdg_output_manager_v1" 3u
-        off <- Events.registryGlobal client.SendBuffer off registryId 22u "zwlr_foreign_toplevel_manager_v1" 3u
-        off <- Events.registryGlobal client.SendBuffer off registryId 23u "zwp_input_method_manager_v2" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 24u "zwp_virtual_keyboard_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 25u "zwlr_output_manager_v1" 2u
-        off <- Events.registryGlobal client.SendBuffer off registryId 26u "zwlr_data_control_manager_v1" 2u
-        off <- Events.registryGlobal client.SendBuffer off registryId 27u "ext_idle_notifier_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 28u "ext_session_lock_manager_v1" 1u
-        // Xwayland surface association (race-free; Xwayland 24.1 prefers it over WL_SURFACE_ID).
-        off <- Events.registryGlobal client.SendBuffer off registryId 29u "xwayland_shell_v1" 1u
-        // presentation-time (vsync feedback for mpv/games/toolkits).
-        off <- Events.registryGlobal client.SendBuffer off registryId 30u "wp_presentation" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 31u "zwp_keyboard_shortcuts_inhibit_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 32u "wp_content_type_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 33u "wp_tearing_control_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 34u "xdg_toplevel_icon_manager_v1" 1u
-        off <- Events.registryGlobal client.SendBuffer off registryId 35u "zwp_pointer_gestures_v1" 3u
-        client.SendOffset <- off
+        if validateNewId client registryId then
+            client.Objects <- client.Objects.Add(registryId, Registry 0u)
+            for i = 0 to RegistryGlobals.entries.Length - 1 do
+                let id = uint32 (i + 1)
+                let struct (iface, maximum) = RegistryGlobals.entries.[i]
+                let version = RegistryGlobals.version client state id maximum
+                if version > 0u then
+                    ensureEventCapacity client (20 + ((iface.Length + 4) &&& ~~~3))
+                    client.SendOffset <- Events.registryGlobal client.SendBuffer client.SendOffset registryId id iface version
 
     /// wl_registry.bind (opcode 0)
     let registryBind (client: Client) (state: CompositorState) objectId payload off =
@@ -1988,6 +2312,9 @@ module Handlers =
         printfn "[proto] wl_registry.bind name=%d iface=%s version=%d -> %d" name iface version newId
 
         match iface with
+        | _ when not (RegistryGlobals.supports client state name iface version) ->
+            rejectRequest client objectId 0u "registry bind did not match an advertised global and version"
+        | _ when not (validateNewId client newId) -> ()
         | "wl_compositor" ->
             client.CompositorVersion <- version
             client.Objects <- client.Objects.Add(newId, Compositor)
@@ -2001,23 +2328,26 @@ module Handlers =
         | "xdg_wm_base" ->
             client.Objects <- client.Objects.Add(newId, XdgWmBase)
         | "wl_seat" ->
-            let seat = { WlSeat.Id = newId; Version = version; Keyboard = None; Pointer = None; Touch = None }
+            let seat = { WlSeat.Id = newId; Version = version }
             client.Objects <- client.Objects.Add(newId, SeatObj seat)
-            // Send capabilities and name - write directly to SendBuffer
-            let mutable off = 0
+            ensureEventCapacity client 32
+            let mutable off = client.SendOffset
             off <- Seat.SeatEvents.capabilities client.SendBuffer off newId (uint32 (Seat.SeatCapability.Keyboard ||| Seat.SeatCapability.Pointer ||| Seat.SeatCapability.Touch))
-            off <- Seat.SeatEvents.name client.SendBuffer off newId "seat0"
+            if version >= 2u then
+                off <- Seat.SeatEvents.name client.SendBuffer off newId "seat0"
             client.SendOffset <- off
         | "wl_output" ->
-            let output = { WlOutput.Id = newId; Width = 1920; Height = 1080; Refresh = 60000 }
+            let output = { WlOutput.Id = newId; Version = version }
             client.Objects <- client.Objects.Add(newId, OutputObj output)
-            // Send geometry, mode, scale, done - write directly to SendBuffer
-            let mutable off = 0
-            off <- Seat.OutputEvents.geometry client.SendBuffer off newId 0 0 0 0 0 "Composit" "Virtual" 0
-            off <- Seat.OutputEvents.mode client.SendBuffer off newId 3u output.Width output.Height output.Refresh
-            off <- Seat.OutputEvents.scale client.SendBuffer off newId 1
-            off <- Seat.OutputEvents.donev client.SendBuffer off newId
-            client.SendOffset <- off
+            ensureEventCapacity client 160
+            client.SendOffset <- Seat.OutputEvents.geometry client.SendBuffer client.SendOffset newId 0 0 0 0 0 OutputInfo.make OutputInfo.model 0
+            OutputInfo.sendMode client state output
+            if version >= 4u then
+                client.SendOffset <- Events.outputName client.SendBuffer client.SendOffset newId OutputInfo.name
+                client.SendOffset <- Events.outputDescription client.SendBuffer client.SendOffset newId OutputInfo.description
+            if version >= 2u then
+                client.SendOffset <- Seat.OutputEvents.scale client.SendBuffer client.SendOffset newId 1
+                OutputInfo.sendDone client output
         | "wl_data_device_manager" ->
             client.Objects <- client.Objects.Add(newId, DataDeviceManager version)
         | "wl_subcompositor" ->
@@ -2025,16 +2355,14 @@ module Handlers =
         | "zxdg_decoration_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, XdgDecorationManager)
         | "zwp_linux_dmabuf_v1" ->
-            client.Objects <- client.Objects.Add(newId, LinuxDmabuf)
-            // The format/modifier events are deprecated and MUST NOT be sent at v4
-            // (clients use get_default_feedback instead). Only send them for v1–v3.
+            client.Objects <- client.Objects.Add(newId, LinuxDmabuf version)
             if version < 4u then
+                ensureEventCapacity client ((if version >= 3u then 32 else 12) * dmabufFeedbackFormats.Length)
                 let mutable off = client.SendOffset
-                // DRM_FORMAT_ARGB8888 = 0x34325241, XRGB8888 = 0x34325258, LINEAR modifier (0)
-                off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325241u
-                off <- Events.linuxDmabufFormat client.SendBuffer off newId 0x34325258u
-                off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325241u 0u 0u
-                off <- Events.linuxDmabufModifier client.SendBuffer off newId 0x34325258u 0u 0u
+                for format, modifier in dmabufFeedbackFormats do
+                    off <- Events.linuxDmabufFormat client.SendBuffer off newId format
+                    if version >= 3u then
+                        off <- Events.linuxDmabufModifier client.SendBuffer off newId format (uint32 (modifier >>> 32)) (uint32 modifier)
                 client.SendOffset <- off
         | "zwp_idle_inhibit_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, IdleInhibitManager)
@@ -2065,15 +2393,13 @@ module Handlers =
         | "wp_cursor_shape_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, CursorShapeManager)
         | "zxdg_output_manager_v1" ->
-            client.Objects <- client.Objects.Add(newId, XdgOutputManager)
+            client.Objects <- client.Objects.Add(newId, XdgOutputManager version)
         | "zwp_input_method_manager_v2" ->
             client.Objects <- client.Objects.Add(newId, InputMethodManager)
         | "zwp_virtual_keyboard_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, VirtualKeyboardManager)
         | "zwlr_output_manager_v1" ->
-            client.Objects <- client.Objects.Add(newId, OutputManager)
-            // Emit the output head(s) synchronously in this bind roundtrip.
-            state.OutputMgmtSync client state
+            state.OutputMgmtBind client state newId version
         | "zwlr_data_control_manager_v1" ->
             client.Objects <- client.Objects.Add(newId, DataControlManager)
         | "ext_idle_notifier_v1" ->
@@ -2134,6 +2460,10 @@ module Handlers =
             }
             Mapped = false
             Role = None
+            XdgSurfaceId = None
+            SubsurfaceRole = None
+            PendingStack = [None]
+            CurrentStack = [None]
         }
 
         client.Objects <- client.Objects.Add(surfaceId, Surface surface)
@@ -2164,6 +2494,7 @@ module Handlers =
         match Shm.mapPool fd size with
         | None ->
             printfn "[proto] Failed to map SHM pool"
+            Native.close fd |> ignore
         | Some (memory, manager, ptr) ->
             let pool = {
                 WlShmPool.Id = poolId
@@ -2173,10 +2504,9 @@ module Handlers =
                 Manager = manager
                 RawData = ptr
                 Destroyed = false
-                LiveBuffers = 0
+                Buffers = []
             }
             client.Objects <- client.Objects.Add(poolId, ShmPool pool)
-            state.ShmPools <- state.ShmPools.Add(poolId, pool)
 
     /// wl_shm_pool.resize (opcode 2)
     let shmPoolResize (client: Client) (state: CompositorState) objectId payload off =
@@ -2190,30 +2520,17 @@ module Handlers =
             else
                 match Shm.remapPool pool.RawData pool.Size newSize with
                 | Some newPtr ->
-                    // Dispose old manager before creating new one
                     (pool.Manager :> IDisposable).Dispose()
                     let manager = new UnmanagedMemoryManager<byte>(newPtr, newSize)
-                    let newPool = {
-                        pool with
-                            Size = newSize
-                            Memory = manager.Memory
-                            Manager = manager
-                            RawData = newPtr
-                    }
-                    client.Objects <- client.Objects.Add(objectId, ShmPool newPool)
-                    state.ShmPools <- state.ShmPools.Add(objectId, newPool)
-
-                    // Update all existing buffers from this pool with new memory mappings (in-place)
-                    for kvp in client.Objects do
-                        match kvp.Value with
-                        | Buffer buf when buf.PoolId = Some objectId ->
-                            let bufferSize = buf.Stride * buf.Height
-                            if buf.PoolOffset >= 0 && buf.PoolOffset + bufferSize <= newSize then
-                                let newMemory = newPool.Memory.Slice(buf.PoolOffset, bufferSize)
-                                buf.Data <- Some (ShmData(newMemory, buf.Stride))
-                                buf.RawData <- newPtr + nativeint buf.PoolOffset
-                                buf.CachedFramebuffer <- None
-                            | _ -> ()
+                    pool.Size <- newSize
+                    pool.Memory <- manager.Memory
+                    pool.Manager <- manager
+                    pool.RawData <- newPtr
+                    for buf in pool.Buffers do
+                        let bufferSize = buf.Stride * buf.Height
+                        buf.Data <- Some (ShmData(pool.Memory.Slice(buf.PoolOffset, bufferSize), buf.Stride))
+                        buf.RawData <- newPtr + nativeint buf.PoolOffset
+                        buf.CachedFramebuffer <- None
                 | None ->
                     printfn "[proto] Failed to resize SHM pool %d" objectId
         | _ ->
@@ -2231,12 +2548,13 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (ShmPool pool) ->
-            let bufferSize = stride * height
-            printfn "[proto]   pool %d base=%A size=%d, buffer offset=%d bufferSize=%d" objectId pool.RawData pool.Size bufOffset bufferSize
-            // Validate bounds
-            if bufOffset < 0 || bufOffset + bufferSize > pool.Size then
+            let size64 = int64 stride * int64 height
+            if bufOffset < 0 || width <= 0 || height <= 0 || stride <= 0 ||
+               int64 stride < int64 width * 4L || size64 > int64 pool.Size ||
+               int64 bufOffset + size64 > int64 pool.Size then
                 printfn "[proto] Buffer bounds exceed pool size"
             else
+                let bufferSize = int size64
                 // Slice the pool's Memory to get buffer-specific view
                 let bufferMemory = pool.Memory.Slice(bufOffset, bufferSize)
                 let buffer = {
@@ -2247,16 +2565,17 @@ module Handlers =
                     Format = format
                     Data = Some (ShmData(bufferMemory, stride))
                     RawData = pool.RawData + nativeint bufOffset
-                    Busy = false
-                    PoolId = Some objectId
+                    CommittedUses = 0
+                    WireAlive = true
+                    RefCount = 1
+                    Pool = Some pool
                     PoolOffset = bufOffset
                     CachedFramebuffer = None
                     GlTex2D = 0u
                     GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
-                state.Buffers <- state.Buffers.Add(bufferId, buffer)
-                pool.LiveBuffers <- pool.LiveBuffers + 1
+                pool.Buffers <- buffer :: pool.Buffers
         | _ ->
             printfn "[proto] Pool %d not found" objectId
 
@@ -2269,18 +2588,18 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
-            surface.Pending.BufferAttached <- true
             if bufferId = 0u then
+                surface.Pending.Buffer |> Option.iter releaseBuffer
                 surface.Pending.Buffer <- None
+                surface.Pending.BufferAttached <- true
+            elif (match tryXdgSurface client surface with ValueSome xdg -> not xdg.Configured | _ -> false) then
+                rejectRequest client surface.XdgSurfaceId.Value 3u "Buffer attached before xdg_surface configure was acknowledged"
             else
-                // Resolve the buffer in THIS client's object namespace — buffer IDs
-                // are per-client and collide across clients. Using the global
-                // state.Buffers map here let one client attach another client's
-                // buffer; when that other client exited and freed it, the first
-                // window's content vanished (drew white). (cf. screencopy, which
-                // already looks up client.Objects.)
                 match client.Objects.TryFind bufferId with
                 | Some (Buffer buffer) ->
+                    retainBuffer buffer
+                    surface.Pending.Buffer |> Option.iter releaseBuffer
+                    surface.Pending.BufferAttached <- true
                     surface.Pending.Buffer <- Some buffer
                     surface.Pending.BufferX <- x
                     surface.Pending.BufferY <- y
@@ -2293,11 +2612,10 @@ module Handlers =
         let callbackId, _ = readUint32 payload off
         printfn "[proto] wl_surface.frame -> %d" callbackId
 
-        let cb = { WlCallback.Id = callbackId }
-        client.Objects <- client.Objects.Add(callbackId, Callback cb)
-
         match client.Objects.TryFind objectId with
-        | Some (Surface surface) ->
+        | Some (Surface surface) when validateNewId client callbackId ->
+            let cb = { WlCallback.Id = callbackId }
+            client.Objects <- client.Objects.Add(callbackId, Callback cb)
             surface.Pending.FrameCallbacks <- cb :: surface.Pending.FrameCallbacks
         | _ -> ()
 
@@ -2327,69 +2645,227 @@ module Handlers =
             surface.Pending.BufferDamage <- rect :: surface.Pending.BufferDamage
         | _ -> ()
 
+    let rec private effectivelySynchronized (sub: WlSubsurface) =
+        sub.Attached &&
+            (sub.Sync ||
+                match sub.Parent.SubsurfaceRole with
+                | Some parent -> effectivelySynchronized parent
+                | None -> false)
+
+    let rec private updateChildMapping (parent: WlSurface) =
+        for entry in parent.CurrentStack do
+            match entry with
+            | Some sub when sub.Attached ->
+                sub.Surface.Mapped <- parent.Mapped && sub.Surface.Current.Buffer.IsSome
+                updateChildMapping sub.Surface
+            | _ -> ()
+
+    let private resetXdg (xdg: XdgSurface) =
+        xdg.Configured <- false
+        xdg.ConfigureSerials <- []
+        xdg.PendingGeometry <- None
+        xdg.GeometryX <- 0
+        xdg.GeometryY <- 0
+        xdg.GeometryWidth <- 0
+        xdg.GeometryHeight <- 0
+
+    let private unmapPopup (client: Client) (state: CompositorState) (popup: XdgPopup) =
+        let surface = popup.XdgSurface.Surface
+        discardContent (ValueSome client) surface.Current
+        surface.Mapped <- false
+        updateChildMapping surface
+        resetXdg popup.XdgSurface
+        state.GrabbedPopups <- state.GrabbedPopups |> List.filter (fun p -> not (obj.ReferenceEquals(p, popup)))
+
+    let rec private dismissChildPopups (client: Client) (state: CompositorState) (parent: XdgSurface) =
+        for popup in state.Popups do
+            match popup.Parent with
+            | Some p when obj.ReferenceEquals(p, parent) && not popup.Dismissed ->
+                dismissChildPopups client state popup.XdgSurface
+                ensureEventCapacity client 8
+                client.SendOffset <- Events.xdgPopupDone client.SendBuffer client.SendOffset popup.Id
+                popup.Dismissed <- true
+                unmapPopup client state popup
+            | _ -> ()
+
+    let private resetToplevel (state: CompositorState) (toplevel: XdgToplevel) =
+        toplevel.Title <- ""
+        toplevel.AppId <- ""
+        toplevel.States <- Set.empty
+        toplevel.Width <- 640
+        toplevel.Height <- 480
+        toplevel.MinWidth <- 0
+        toplevel.MinHeight <- 0
+        toplevel.MaxWidth <- 0
+        toplevel.MaxHeight <- 0
+        toplevel.SavedX <- 0
+        toplevel.SavedY <- 0
+        toplevel.SavedWidth <- 0
+        toplevel.SavedHeight <- 0
+        match state.PendingGrab with
+        | MoveRequest candidate | ResizeRequest(candidate, _) when obj.ReferenceEquals(candidate, toplevel) ->
+            state.PendingGrab <- NoGrabRequest
+        | _ -> ()
+        if state.MinimizedToplevels |> List.exists (fun t -> obj.ReferenceEquals(t, toplevel)) then
+            state.MinimizedToplevels <- state.MinimizedToplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, toplevel)))
+            state.Toplevels <- toplevel :: state.Toplevels
+
+    let private applyContent (client: Client) (state: CompositorState) (surface: WlSurface) (update: SurfaceCommit) =
+        let content = update.Content
+        let current = surface.Current
+        let wasMapped = surface.Mapped
+        let mutable changedGeometry =
+            (content.BufferAttached && (current.BufferX <> content.BufferX || current.BufferY <> content.BufferY)) ||
+            not (obj.ReferenceEquals(surface.CurrentStack, update.Stack)) ||
+            not update.Positions.IsEmpty || not update.Children.IsEmpty ||
+            not (obj.ReferenceEquals(current.InputRegion, content.InputRegion)) ||
+            not (obj.ReferenceEquals(current.OpaqueRegion, content.OpaqueRegion))
+        let changedBuffer =
+            content.BufferAttached &&
+                match current.Buffer, content.Buffer with
+                | Some old, Some next -> not (obj.ReferenceEquals(old, next))
+                | _ -> true
+        if content.BufferAttached then
+            current.Buffer |> Option.iter (dropCommittedBuffer (ValueSome client))
+            // The attachment already owns a committed reference; transfer it, don't re-acquire it.
+            current.Buffer <- content.Buffer
+            current.BufferX <- content.BufferX
+            current.BufferY <- content.BufferY
+        current.FrameCallbacks <- content.FrameCallbacks @ current.FrameCallbacks
+        current.InputRegion <- content.InputRegion
+        current.OpaqueRegion <- content.OpaqueRegion
+        current.Damage <- content.Damage
+        current.BufferDamage <- content.BufferDamage
+        match current.Buffer with
+        | Some buffer -> BufferDamage.markBufferDamage buffer changedBuffer content.Damage content.BufferDamage
+        | None -> ()
+
+        surface.CurrentStack <- update.Stack
+        for entry in update.Stack do
+            match entry with
+            | Some sub when sub.Attached -> sub.Active <- true
+            | _ -> ()
+        for (sub, struct (x, y)) in update.Positions do
+            sub.X <- x
+            sub.Y <- y
+
+        match tryXdgSurface client surface with
+        | ValueSome xdg ->
+            let role = xdgRoleObject client xdg
+            if current.Buffer.IsNone && content.BufferAttached && wasMapped then
+                surface.Mapped <- false
+                dismissChildPopups client state xdg
+                resetXdg xdg
+                match role with
+                | Some (XdgToplevelObj toplevel) -> resetToplevel state toplevel
+                | Some (XdgPopupObj popup) -> unmapPopup client state popup
+                | _ -> ()
+            else
+                match xdg.PendingGeometry with
+                | Some geometry ->
+                    changedGeometry <- changedGeometry ||
+                        xdg.GeometryX <> geometry.X || xdg.GeometryY <> geometry.Y ||
+                        xdg.GeometryWidth <> geometry.Width || xdg.GeometryHeight <> geometry.Height
+                    xdg.GeometryX <- geometry.X
+                    xdg.GeometryY <- geometry.Y
+                    xdg.GeometryWidth <- geometry.Width
+                    xdg.GeometryHeight <- geometry.Height
+                    xdg.PendingGeometry <- None
+                | None -> ()
+                if awaitingInitialCommit xdg then
+                    match role with
+                    | Some (XdgToplevelObj toplevel) ->
+                        let sized = toplevel.States.Contains XdgToplevelState.Maximized || toplevel.States.Contains XdgToplevelState.Fullscreen
+                        configureToplevel client state toplevel (if sized then toplevel.Width else 0) (if sized then toplevel.Height else 0)
+                    | Some (XdgPopupObj popup) when not popup.Dismissed -> configurePopup client state popup
+                    | _ -> ()
+                surface.Mapped <-
+                    current.Buffer.IsSome && xdg.Configured &&
+                        match role with
+                        | Some (XdgToplevelObj _) -> true
+                        | Some (XdgPopupObj popup) ->
+                            not popup.Dismissed && (popup.Parent |> Option.forall (fun p -> p.Surface.Mapped))
+                        | _ -> false
+        | ValueNone ->
+            surface.Mapped <-
+                current.Buffer.IsSome &&
+                    match surface.SubsurfaceRole, surface.Role with
+                    | Some sub, _ -> sub.Active && sub.Attached && sub.Parent.Mapped
+                    | None, Some ("subsurface" | "xdg_toplevel" | "xdg_popup") -> false
+                    | None, role -> role.IsSome
+
+        if client.IsXwayland then
+            if content.BufferAttached && content.Buffer.IsNone then state.OnXwaylandSurfaceGone surface
+            commitXwaylandSerial state surface
+        if changedBuffer || changedGeometry || wasMapped <> surface.Mapped || not content.Damage.IsEmpty then
+            state.FullRepaintRequested <- true
+        elif surface.Mapped && not content.BufferDamage.IsEmpty && not state.FullRepaintRequested then
+            match surface.Role, current.Buffer with
+            | Some "xdg_toplevel", Some { Data = Some (ShmData _) } ->
+                state.SceneDamage <- (surface, content.BufferDamage) :: state.SceneDamage
+            | _ -> state.FullRepaintRequested <- true
+
+    let rec private applyUpdate client state surface (update: SurfaceCommit) =
+        applyContent client state surface update
+        for sub, serial in update.Children do
+            applyCached client state sub serial
+
+    and private applyCached client state (sub: WlSubsurface) serial =
+        while sub.Cached.Count > 0 && sub.Cached.Peek().Serial <= serial do
+            applyUpdate client state sub.Surface (sub.Cached.Dequeue())
+
+    let private snapshotUpdate (surface: WlSurface) serial =
+        let mutable positions = []
+        let mutable children = []
+        for entry in surface.PendingStack do
+            match entry with
+            | Some sub ->
+                match sub.PendingPosition with
+                | Some pos ->
+                    positions <- (sub, pos) :: positions
+                    sub.PendingPosition <- None
+                | None -> ()
+                if sub.LastLatched <> sub.LastCommit then
+                    children <- (sub, sub.LastCommit) :: children
+                    sub.LastLatched <- sub.LastCommit
+            | None -> ()
+        let pending = surface.Pending
+        let update =
+            { Serial = serial; Content = { pending with Buffer = pending.Buffer }
+              Stack = surface.PendingStack; Positions = positions; Children = children }
+        // Convert pending ownership into a committed use, including while waiting in a cache.
+        match pending.Buffer with
+        | Some buffer -> buffer.CommittedUses <- buffer.CommittedUses + 1
+        | None -> ()
+        pending.Buffer <- None
+        pending.BufferAttached <- false
+        pending.FrameCallbacks <- []
+        pending.Damage <- []
+        pending.BufferDamage <- []
+        update
+
     /// wl_surface.commit (opcode 6)
     let surfaceCommit (client: Client) (state: CompositorState) objectId payload off =
-        printfn "[proto] wl_surface.commit"
-        // New content / geometry: the compositor needs to repaint.
-        state.FrameRequested <- true
-
         match client.Objects.TryFind objectId with
         | Some (Surface surface) ->
-            // Per Wayland spec: "after commit, there is no pending buffer until the next attach."
-            // Only release/replace the buffer if wl_surface.attach was called since last commit.
-            // Without this check, commits without attach would spuriously release the current
-            // buffer, allowing the client to write to it while the compositor still reads it.
-            let bufferAttached = surface.Pending.BufferAttached
-
-            if bufferAttached then
-                // Release the previous buffer (only if it's a different buffer than the new one)
-                let sameBuffer =
-                    match surface.Current.Buffer, surface.Pending.Buffer with
-                    | Some oldBuf, Some newBuf -> obj.ReferenceEquals(oldBuf, newBuf)
-                    | _ -> false
-                if not sameBuffer then
-                    match surface.Current.Buffer with
-                    | Some oldBuf when oldBuf.Busy ->
-                        client.SendOffset <- Events.bufferRelease client.SendBuffer client.SendOffset oldBuf.Id
-                        oldBuf.Busy <- false
-                    | _ -> ()
-
-            // Apply pending state to current
-            // Accumulate frame callbacks (don't replace - unfired callbacks from previous commits must be preserved)
-            let accumulatedCallbacks = surface.Current.FrameCallbacks @ surface.Pending.FrameCallbacks
-            let newBuffer = if bufferAttached then surface.Pending.Buffer else surface.Current.Buffer
-            let newBufferX = if bufferAttached then surface.Pending.BufferX else surface.Current.BufferX
-            let newBufferY = if bufferAttached then surface.Pending.BufferY else surface.Current.BufferY
-            surface.Current <- {
-                Buffer = newBuffer
-                BufferX = newBufferX
-                BufferY = newBufferY
-                FrameCallbacks = accumulatedCallbacks
-                InputRegion = surface.Pending.InputRegion
-                OpaqueRegion = surface.Pending.OpaqueRegion
-                Damage = surface.Pending.Damage
-                BufferDamage = surface.Pending.BufferDamage
-                BufferAttached = false
-            }
-            // Clear pending state
-            surface.Pending.BufferAttached <- false
-            surface.Pending.FrameCallbacks <- []
-            surface.Pending.Damage <- []
-            surface.Pending.BufferDamage <- []
-
-            // Mark new buffer as busy (compositor is using it)
-            if bufferAttached then
-                match surface.Current.Buffer with
-                | Some buffer ->
-                    buffer.Busy <- true
-                    // Content (re)committed → the persistent GL texture needs re-upload.
-                    buffer.GlTexDirty <- true
-                | None -> ()
-
-            // Mark as mapped if we have a buffer and role
-            if surface.Current.Buffer.IsSome && surface.Role.IsSome then
-                surface.Mapped <- true
-                printfn "[proto] Surface %d is now mapped" surface.Id
+            let valid =
+                match tryXdgSurface client surface with
+                | ValueSome xdg when xdg.RoleObjectId.IsNone ->
+                    rejectRequest client xdg.Id 1u "Commit before constructing an xdg_surface role"
+                    false
+                | ValueSome xdg when surface.Pending.Buffer.IsSome && not xdg.Configured ->
+                    rejectRequest client xdg.Id 3u "Buffer committed before xdg_surface configure was acknowledged"
+                    false
+                | _ -> true
+            if valid then
+                match surface.SubsurfaceRole with
+                | Some sub when effectivelySynchronized sub ->
+                    sub.LastCommit <- sub.LastCommit + 1UL
+                    sub.Cached.Enqueue(snapshotUpdate surface sub.LastCommit)
+                | _ ->
+                    applyUpdate client state surface (snapshotUpdate surface 0UL)
+                    updateChildMapping surface
+                    state.FrameRequested <- true
         | _ -> ()
 
     /// xdg_wm_base.get_xdg_surface (opcode 2)
@@ -2398,21 +2874,28 @@ module Handlers =
         let surfaceId, _ = readUint32 payload off
         printfn "[proto] xdg_wm_base.get_xdg_surface -> %d (surface=%d)" xdgSurfaceId surfaceId
 
-        match client.Objects.TryFind surfaceId with
-        | Some (Surface surface) ->
-            let xdgSurface = {
-                XdgSurface.Id = xdgSurfaceId
-                Surface = surface
-                Configured = false
-                ConfigureSerial = 0u
-                GeometryX = 0
-                GeometryY = 0
-                GeometryWidth = 0
-                GeometryHeight = 0
-            }
-            client.Objects <- client.Objects.Add(xdgSurfaceId, XdgSurfaceObj xdgSurface)
-        | _ ->
-            printfn "[proto] Surface %d not found" surfaceId
+        if validateNewId client xdgSurfaceId then
+            match client.Objects.TryFind surfaceId with
+            | Some (Surface surface) when surface.Role.IsNone && surface.XdgSurfaceId.IsNone ->
+                if surface.Pending.Buffer.IsSome || surface.Current.Buffer.IsSome then
+                    rejectRequest client objectId 4u "wl_surface already has a buffer"
+                else
+                    let xdgSurface = {
+                        XdgSurface.Id = xdgSurfaceId
+                        Surface = surface
+                        WmBaseId = objectId
+                        RoleObjectId = None
+                        Configured = false
+                        ConfigureSerials = []
+                        PendingGeometry = None
+                        GeometryX = 0
+                        GeometryY = 0
+                        GeometryWidth = 0
+                        GeometryHeight = 0
+                    }
+                    surface.XdgSurfaceId <- Some xdgSurfaceId
+                    client.Objects <- client.Objects.Add(xdgSurfaceId, XdgSurfaceObj xdgSurface)
+            | _ -> rejectRequest client objectId 0u "Cannot create xdg_surface for this wl_surface"
 
     /// xdg_wm_base.pong (opcode 3)
     let xdgWmBasePong (client: Client) (state: CompositorState) objectId payload off =
@@ -2436,13 +2919,22 @@ module Handlers =
         }
         client.Objects <- client.Objects.Add(positionerId, XdgPositionerObj positioner)
 
+    let private canConstructXdgRole client id role (xdg: XdgSurface) =
+        if xdg.RoleObjectId.IsSome then
+            rejectRequest client xdg.Id 2u "xdg_surface role object already exists"
+            false
+        elif xdg.Surface.Role |> Option.exists ((<>) role) then
+            rejectRequest client xdg.WmBaseId 0u "wl_surface already has a different role"
+            false
+        else validateNewId client id
+
     /// xdg_surface.get_toplevel (opcode 1)
     let xdgSurfaceGetToplevel (client: Client) (state: CompositorState) objectId payload off =
         let toplevelId, _ = readUint32 payload off
         printfn "[proto] xdg_surface.get_toplevel -> %d" toplevelId
 
         match client.Objects.TryFind objectId with
-        | Some (XdgSurfaceObj xdgSurface) ->
+        | Some (XdgSurfaceObj xdgSurface) when canConstructXdgRole client toplevelId "xdg_toplevel" xdgSurface ->
             // Cascade windows: each new window offset by 50 pixels
             let cascadeOffset = state.Toplevels.Length * 50
             nextToplevelUid <- nextToplevelUid + 1
@@ -2473,18 +2965,8 @@ module Handlers =
             state.Toplevels <- toplevel :: state.Toplevels
             printfn "[proto] Toplevels count now: %d" state.Toplevels.Length
 
-            // Set role on surface
             xdgSurface.Surface.Role <- Some "xdg_toplevel"
-
-            // Send configure events
-            let serial = CompositorState.nextSerial state
-            xdgSurface.ConfigureSerial <- serial
-
-            // xdg_toplevel.configure and xdg_surface.configure - write directly
-            let mutable off = 0
-            off <- Events.xdgToplevelConfigure client.SendBuffer off toplevelId 0 0 [||]
-            off <- Events.xdgSurfaceConfigure client.SendBuffer off xdgSurface.Id serial
-            client.SendOffset <- off
+            xdgSurface.RoleObjectId <- Some toplevelId
         | _ ->
             printfn "[proto] xdg_surface %d not found" objectId
 
@@ -2495,8 +2977,14 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (XdgSurfaceObj xdgSurface) ->
-            if serial = xdgSurface.ConfigureSerial then
-                xdgSurface.Configured <- true
+            // Stored newest first: acknowledging a serial consumes it and every older one.
+            let rec consume newer = function
+                | sent :: _ when sent = serial ->
+                    xdgSurface.ConfigureSerials <- List.rev newer
+                    xdgSurface.Configured <- true
+                | sent :: older -> consume (sent :: newer) older
+                | [] -> rejectRequest client objectId 4u "Unknown or already-acknowledged configure serial"
+            consume [] xdgSurface.ConfigureSerials
         | _ -> ()
 
     /// xdg_surface.set_window_geometry (opcode 3)
@@ -2508,10 +2996,12 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (XdgSurfaceObj xdgSurface) ->
-            xdgSurface.GeometryX <- x
-            xdgSurface.GeometryY <- y
-            xdgSurface.GeometryWidth <- width
-            xdgSurface.GeometryHeight <- height
+            if xdgSurface.RoleObjectId.IsNone then
+                rejectRequest client objectId 1u "Set window geometry before constructing a role"
+            elif width <= 0 || height <= 0 then
+                rejectRequest client objectId 5u "Window geometry must have positive dimensions"
+            else
+                xdgSurface.PendingGeometry <- Some { X = x; Y = y; Width = width; Height = height }
         | _ -> ()
 
     /// xdg_surface.get_popup (opcode 2)
@@ -2522,7 +3012,8 @@ module Handlers =
         printfn "[proto] xdg_surface.get_popup -> %d (parent=%d, positioner=%d)" popupId parentId positionerId
 
         match client.Objects.TryFind objectId, client.Objects.TryFind positionerId with
-        | Some (XdgSurfaceObj xdgSurface), Some (XdgPositionerObj positioner) ->
+        | Some (XdgSurfaceObj xdgSurface), Some (XdgPositionerObj positioner)
+            when canConstructXdgRole client popupId "xdg_popup" xdgSurface ->
             let parent =
                 match client.Objects.TryFind parentId with
                 | Some (XdgSurfaceObj p) -> Some p
@@ -2533,14 +3024,14 @@ module Handlers =
             let parentToplevel =
                 match parent with
                 | Some p ->
-                    state.Toplevels |> List.tryFind (fun t -> t.XdgSurface.Id = p.Id)
+                    state.Toplevels |> List.tryFind (fun t -> obj.ReferenceEquals(t.XdgSurface, p))
                 | None -> None
 
             // Also check if parent is itself a popup (nested menus)
             let parentPopup =
                 match parent with
                 | Some p ->
-                    state.Popups |> List.tryFind (fun pp -> pp.XdgSurface.Id = p.Id)
+                    state.Popups |> List.tryFind (fun pp -> obj.ReferenceEquals(pp.XdgSurface, p))
                 | None -> None
 
             let parentX, parentY =
@@ -2596,24 +3087,18 @@ module Handlers =
                 XdgPopup.Id = popupId
                 XdgSurface = xdgSurface
                 Parent = parent
-                Positioner = positioner
+                Positioner = { positioner with Width = positioner.Width }
+                RelativeX = relX
+                RelativeY = relY
                 X = popupX
                 Y = popupY
+                Dismissed = false
             }
             client.Objects <- client.Objects.Add(popupId, XdgPopupObj popup)
             state.Popups <- popup :: state.Popups
 
-            // Set role on surface
             xdgSurface.Surface.Role <- Some "xdg_popup"
-
-            // Send configure with position relative to parent
-            let serial = CompositorState.nextSerial state
-            xdgSurface.ConfigureSerial <- serial
-
-            let mutable off = 0
-            off <- Events.xdgPopupConfigure client.SendBuffer off popupId relX relY positioner.Width positioner.Height
-            off <- Events.xdgSurfaceConfigure client.SendBuffer off xdgSurface.Id serial
-            client.SendOffset <- off
+            xdgSurface.RoleObjectId <- Some popupId
         | _ ->
             printfn "[proto] xdg_surface or positioner not found"
 
@@ -2712,50 +3197,198 @@ module Handlers =
         let pointerId, _ = readUint32 payload off
         printfn "[proto] wl_seat.get_pointer -> %d" pointerId
 
-        let pointer = { WlPointer.Id = pointerId }
-        client.Objects <- client.Objects.Add(pointerId, PointerObj pointer)
-
         match client.Objects.TryFind objectId with
         | Some (SeatObj seat) ->
-            seat.Pointer <- Some pointer
+            let pointer = { WlPointer.Id = pointerId; Version = seat.Version }
+            client.Objects <- client.Objects.Add(pointerId, PointerObj pointer)
         | _ -> ()
 
     // Data-exchange handlers (data_device_manager / _device / _source / _offer) moved
     // to Composit.Desktop.DataExchange and reached via state.DataDispatch.
+
+    let rec private isAncestor (ancestor: WlSurface) (surface: WlSurface) =
+        obj.ReferenceEquals(ancestor, surface) ||
+            match surface.SubsurfaceRole with
+            | Some sub when sub.Attached -> isAncestor ancestor sub.Parent
+            | _ -> false
 
     /// wl_subcompositor.get_subsurface (opcode 1)
     let subcompositorGetSubsurface (client: Client) (state: CompositorState) objectId payload off =
         let subsurfaceId, off = readUint32 payload off
         let surfaceId, off = readUint32 payload off
         let parentId, _ = readUint32 payload off
-        printfn "[proto] wl_subcompositor.get_subsurface -> %d (surface=%d parent=%d)" subsurfaceId surfaceId parentId
+        if validateNewId client subsurfaceId then
+            match client.Objects.TryFind surfaceId, client.Objects.TryFind parentId with
+            | Some (Surface surface), Some (Surface parent) ->
+                if surface.XdgSurfaceId.IsSome || surface.SubsurfaceRole.IsSome ||
+                   (surface.Role |> Option.exists ((<>) "subsurface")) then
+                    rejectRequest client objectId 0u "wl_surface already has a role object or a different role"
+                elif isAncestor surface parent then
+                    rejectRequest client objectId 1u "A subsurface cannot be its own ancestor"
+                else
+                    let sub = {
+                        WlSubsurface.Id = subsurfaceId
+                        Surface = surface
+                        Parent = parent
+                        X = 0
+                        Y = 0
+                        PendingPosition = None
+                        Sync = true
+                        Attached = true
+                        Active = false
+                        LastCommit = 0UL
+                        LastLatched = 0UL
+                        Cached = System.Collections.Generic.Queue<_>()
+                    }
+                    surface.Role <- Some "subsurface"
+                    surface.SubsurfaceRole <- Some sub
+                    parent.PendingStack <- parent.PendingStack @ [Some sub]
+                    client.Objects <- client.Objects.Add(subsurfaceId, SubsurfaceObj sub)
+                    state.Subsurfaces <- sub :: state.Subsurfaces
+            | Some (Surface _), _ -> rejectRequest client objectId 1u "Invalid subsurface parent"
+            | _ -> rejectRequest client objectId 0u "Invalid subsurface wl_surface"
 
-        match client.Objects.TryFind surfaceId, client.Objects.TryFind parentId with
-        | Some (Surface surface), Some (Surface parent) ->
-            let subsurface = {
-                WlSubsurface.Id = subsurfaceId
-                Surface = surface
-                Parent = parent
-                X = 0
-                Y = 0
-                Sync = true
-            }
-            surface.Role <- Some "subsurface"
-            client.Objects <- client.Objects.Add(subsurfaceId, SubsurfaceObj subsurface)
-            state.Subsurfaces <- subsurface :: state.Subsurfaces
-        | _ ->
-            printfn "[proto] Surface or parent not found"
-
-    /// wl_subsurface.set_position (opcode 1)
-    let subsurfaceSetPosition (client: Client) (state: CompositorState) objectId payload off =
+    let subsurfaceSetPosition (sub: WlSubsurface) payload off =
         let x, off = readInt32 payload off
         let y, _ = readInt32 payload off
+        if sub.Attached then sub.PendingPosition <- Some (struct (x, y))
 
-        match client.Objects.TryFind objectId with
-        | Some (SubsurfaceObj subsurface) ->
-            subsurface.X <- x
-            subsurface.Y <- y
-        | _ -> ()
+    let subsurfaceRestack (client: Client) (sub: WlSubsurface) above payload off =
+        let targetId, _ = readUint32 payload off
+        if sub.Attached then
+            let stack = sub.Parent.PendingStack
+            let target =
+                match client.Objects.TryFind targetId with
+                | Some (Surface target) when obj.ReferenceEquals(target, sub.Parent) -> ValueSome None
+                | Some (Surface target) ->
+                    match target.SubsurfaceRole with
+                    | Some sibling when sibling.Attached && obj.ReferenceEquals(sibling.Parent, sub.Parent) && not (obj.ReferenceEquals(sibling, sub)) ->
+                        ValueSome (Some sibling)
+                    | _ -> ValueNone
+                | _ -> ValueNone
+            match target with
+            | ValueSome target ->
+                let same entry item =
+                    match entry, item with
+                    | Some a, Some b -> obj.ReferenceEquals(a, b)
+                    | None, None -> true
+                    | _ -> false
+                let moving = Some sub
+                let rec place = function
+                    | [] -> []
+                    | entry :: rest when same entry moving -> place rest
+                    | entry :: rest when same entry target ->
+                        if above then entry :: moving :: place rest else moving :: entry :: place rest
+                    | entry :: rest -> entry :: place rest
+                sub.Parent.PendingStack <- place stack
+            | ValueNone -> rejectRequest client sub.Id 0u "Stacking target must be the parent or a sibling"
+
+    let rec private applyDesynchronizedCaches client state (sub: WlSubsurface) =
+        if not (effectivelySynchronized sub) then
+            sub.LastLatched <- sub.LastCommit
+            if sub.Cached.Count > 0 then
+                applyCached client state sub sub.LastCommit
+                state.FrameRequested <- true
+            for entry in sub.Surface.PendingStack do
+                match entry with
+                | Some child -> applyDesynchronizedCaches client state child
+                | None -> ()
+
+    let subsurfaceSetDesync client state (sub: WlSubsurface) =
+        if sub.Sync then
+            sub.Sync <- false
+            applyDesynchronizedCaches client state sub
+            updateChildMapping sub.Surface
+
+    let private discardPendingContent client (surface: WlSurface) =
+        let pending = surface.Pending
+        pending.Buffer |> Option.iter releaseBuffer
+        pending.Buffer <- None
+        pending.BufferAttached <- false
+        for cb in List.rev pending.FrameCallbacks do retireObject client cb.Id
+        pending.FrameCallbacks <- []
+        pending.Damage <- []
+        pending.BufferDamage <- []
+
+    let private detachSubsurface client (state: CompositorState) (sub: WlSubsurface) =
+        if sub.Attached then
+            sub.Attached <- false
+            sub.Active <- false
+            let keep = function Some entry -> not (obj.ReferenceEquals(entry, sub)) | None -> true
+            sub.Parent.PendingStack <- sub.Parent.PendingStack |> List.filter keep
+            sub.Parent.CurrentStack <- sub.Parent.CurrentStack |> List.filter keep
+            discardSubsurfaceCache (ValueSome client) sub
+            discardContent (ValueSome client) sub.Surface.Current
+            sub.Surface.Mapped <- false
+            updateChildMapping sub.Surface
+            state.Subsurfaces <- state.Subsurfaces |> List.filter (fun entry -> not (obj.ReferenceEquals(entry, sub)))
+            state.FrameRequested <- true
+            state.FullRepaintRequested <- true
+
+    let subsurfaceDestroy client state (sub: WlSubsurface) =
+        detachSubsurface client state sub
+        sub.Surface.SubsurfaceRole <- None
+        retireObject client sub.Id
+
+    let surfaceDestroy (client: Client) (state: CompositorState) (surface: WlSurface) =
+        let hasXdgRole = match tryXdgSurface client surface with ValueSome xdg -> xdg.RoleObjectId.IsSome | _ -> false
+        if hasXdgRole || surface.SubsurfaceRole.IsSome then
+            rejectRequest client surface.Id 4u "Destroy the surface role object before wl_surface"
+        else
+            if client.IsXwayland then state.OnXwaylandSurfaceGone surface
+            for entry in surface.PendingStack do
+                match entry with
+                | Some sub -> detachSubsurface client state sub
+                | None -> ()
+            discardPendingContent client surface
+            discardContent (ValueSome client) surface.Current
+            surface.Mapped <- false
+            state.Surfaces <- state.Surfaces |> List.filter (fun s -> not (obj.ReferenceEquals(s, surface)))
+            state.PresentationFeedbacks <- state.PresentationFeedbacks |> List.filter (fun (owner, id) ->
+                if obj.ReferenceEquals(owner, surface) then
+                    ensureEventCapacity client 8
+                    client.SendOffset <- Events.presentationDiscarded client.SendBuffer client.SendOffset id
+                    retireObject client id
+                    false
+                else true)
+            retireObject client surface.Id
+            state.FrameRequested <- true
+
+    let xdgWmBaseDestroy (client: Client) objectId =
+        if client.Objects |> Map.exists (fun _ obj -> match obj with XdgSurfaceObj xdg -> xdg.WmBaseId = objectId | _ -> false) then
+            rejectRequest client objectId 1u "Destroy xdg_surfaces before xdg_wm_base"
+        else retireObject client objectId
+
+    let xdgSurfaceDestroy client (xdg: XdgSurface) =
+        if xdg.RoleObjectId.IsSome then
+            rejectRequest client xdg.Id 6u "Destroy the xdg role object before xdg_surface"
+        else
+            xdg.Surface.XdgSurfaceId <- None
+            retireObject client xdg.Id
+
+    let xdgToplevelDestroy client (state: CompositorState) (toplevel: XdgToplevel) =
+        let xdg = toplevel.XdgSurface
+        let surface = xdg.Surface
+        discardPendingContent client surface
+        discardContent (ValueSome client) surface.Current
+        surface.Mapped <- false
+        updateChildMapping surface
+        dismissChildPopups client state xdg
+        resetXdg xdg
+        xdg.RoleObjectId <- None
+        state.Toplevels <- state.Toplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, toplevel)))
+        state.MinimizedToplevels <- state.MinimizedToplevels |> List.filter (fun t -> not (obj.ReferenceEquals(t, toplevel)))
+        retireObject client toplevel.Id
+        state.FrameRequested <- true
+
+    let xdgPopupDestroy client (state: CompositorState) (popup: XdgPopup) =
+        dismissChildPopups client state popup.XdgSurface
+        discardPendingContent client popup.XdgSurface.Surface
+        unmapPopup client state popup
+        popup.XdgSurface.RoleObjectId <- None
+        state.Popups <- state.Popups |> List.filter (fun p -> not (obj.ReferenceEquals(p, popup)))
+        retireObject client popup.Id
+        state.FrameRequested <- true
 
 
     /// wl_seat.get_keyboard (opcode 1)
@@ -2763,12 +3396,10 @@ module Handlers =
         let keyboardId, _ = readUint32 payload off
         printfn "[proto] wl_seat.get_keyboard -> %d" keyboardId
 
-        let keyboard = { WlKeyboard.Id = keyboardId }
-        client.Objects <- client.Objects.Add(keyboardId, KeyboardObj keyboard)
-
         match client.Objects.TryFind objectId with
         | Some (SeatObj seat) ->
-            seat.Keyboard <- Some keyboard
+            let keyboard = { WlKeyboard.Id = keyboardId; Version = seat.Version }
+            client.Objects <- client.Objects.Add(keyboardId, KeyboardObj keyboard)
 
             // Send keymap
             let keymapStr = Seat.defaultKeymap
@@ -2784,10 +3415,9 @@ module Handlers =
                 Native.lseek(fd, 0L, 0) |> ignore  // Seek back to start
 
                 // Send keymap event - fd will be sent via SCM_RIGHTS
-                let mutable off = Seat.KeyboardEvents.keymap client.SendBuffer 0 keyboardId 1u (uint32 keymapBytes.Length)
-
-                // Send repeat info (rate=25, delay=600) - only for wl_seat version >= 4
-                if seat.Version >= 4u then
+                ensureEventCapacity client 32
+                let mutable off = Seat.KeyboardEvents.keymap client.SendBuffer client.SendOffset keyboardId 1u (uint32 keymapBytes.Length)
+                if keyboard.Version >= 4u then
                     off <- Seat.KeyboardEvents.repeatInfo client.SendBuffer off keyboardId 25 600
 
                 client.SendOffset <- off
@@ -2827,8 +3457,10 @@ module Handlers =
         let seatId, off = readUint32 payload off
         let serial, _ = readUint32 payload off
         printfn "[proto] xdg_toplevel.move seat=%d serial=%d" seatId serial
-        // Set pending grab - will be activated in Program.fs
-        state.PendingGrab <- MoveRequest(objectId, serial)
+        match client.Objects.TryFind objectId, client.Objects.TryFind seatId with
+        | Some (XdgToplevelObj toplevel), Some (SeatObj _) ->
+            state.PendingGrab <- MoveRequest toplevel
+        | _ -> ()
 
     /// xdg_toplevel.resize (opcode 6)
     let xdgToplevelResize (client: Client) (state: CompositorState) objectId payload off =
@@ -2836,8 +3468,10 @@ module Handlers =
         let serial, off = readUint32 payload off
         let edges, _ = readUint32 payload off
         printfn "[proto] xdg_toplevel.resize seat=%d serial=%d edges=%d" seatId serial edges
-        // Set pending grab - will be activated in Program.fs
-        state.PendingGrab <- ResizeRequest(objectId, serial, edges)
+        match client.Objects.TryFind objectId, client.Objects.TryFind seatId with
+        | Some (XdgToplevelObj toplevel), Some (SeatObj _) ->
+            state.PendingGrab <- ResizeRequest(toplevel, edges)
+        | _ -> ()
 
     /// zxdg_decoration_manager_v1.get_toplevel_decoration (opcode 1)
     let xdgDecorationManagerGetToplevelDecoration (client: Client) (state: CompositorState) objectId payload off =
@@ -2854,26 +3488,28 @@ module Handlers =
             client.Objects <- client.Objects.Add(decorationId, XdgToplevelDecorationObj decoration)
 
             // Send configure event with mode = 2 (server_side)
-            let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decorationId 2u
-            client.SendOffset <- off
+            ensureEventCapacity client 12
+            client.SendOffset <- Events.xdgToplevelDecorationConfigure client.SendBuffer client.SendOffset decorationId 2u
             toplevel.UseClientDecorations <- false
         | _ ->
             printfn "[proto] Toplevel %d not found" toplevelId
 
     /// zwp_linux_dmabuf_v1.create_params (opcode 1)
-    let linuxDmabufCreateParams (client: Client) (state: CompositorState) objectId payload off =
+    let linuxDmabufCreateParams (client: Client) version payload off =
         let paramsId, _ = readUint32 payload off
         printfn "[proto] zwp_linux_dmabuf_v1.create_params -> %d" paramsId
 
-        let bufParams = {
-            DmaBufParams.Id = paramsId
-            Width = 0
-            Height = 0
-            Format = 0u
-            Flags = 0u
-            Planes = []
-        }
-        client.Objects <- client.Objects.Add(paramsId, LinuxBufferParams bufParams)
+        if validateNewId client paramsId then
+            let bufParams = {
+                DmaBufParams.Id = paramsId
+                Version = version
+                Width = 0
+                Height = 0
+                Format = 0u
+                Flags = 0u
+                Planes = []
+            }
+            client.Objects <- client.Objects.Add(paramsId, LinuxBufferParams bufParams)
 
     /// zwp_linux_dmabuf_v1.get_default_feedback (opcode 2) / get_surface_feedback
     /// (opcode 3, v4). Both create a feedback object; we send the same default
@@ -2883,12 +3519,13 @@ module Handlers =
     /// optional). No-op when we have no GPU render node to name as main_device.
     let linuxDmabufGetFeedback (client: Client) (state: CompositorState) payload off =
         let feedbackId, _ = readUint32 payload off
-        client.Objects <- client.Objects.Add(feedbackId, DmabufFeedbackObj)
         match state.DmabufMainDevice with
-        | Some dev ->
+        | Some dev when validateNewId client feedbackId ->
+            client.Objects <- client.Objects.Add(feedbackId, DmabufFeedbackObj)
             let (fd, size) = createDmabufFormatTableFd ()
             if fd >= 0 then
                 let indices = [| for i in 0 .. dmabufFeedbackFormats.Length - 1 -> uint16 i |]
+                ensureEventCapacity client (96 + 2 * indices.Length)
                 let mutable o = client.SendOffset
                 o <- Events.dmabufFeedbackFormatTable client.SendBuffer o feedbackId size
                 o <- Events.dmabufFeedbackMainDevice client.SendBuffer o feedbackId dev
@@ -2900,28 +3537,35 @@ module Handlers =
                 client.SendOffset <- o
                 client.FdsToSend.Enqueue fd
                 printfn "[dmabuf] sent feedback (main_device=%u, %d formats) to feedback obj %d" dev indices.Length feedbackId
-        | None -> ()
+        | _ -> ()
 
     /// xwayland_shell_v1.get_xwayland_surface(id, surface) — assign the xwayland role.
-    let xwaylandGetSurface (client: Client) (state: CompositorState) payload off =
+    let xwaylandGetSurface (client: Client) objectId payload off =
         let xsId, off = readUint32 payload off
         let surfId, _ = readUint32 payload off
-        match client.Objects.TryFind surfId with
-        | Some (Surface surface) ->
-            surface.Role <- Some "xwayland"
-            client.Objects <- client.Objects.Add(xsId, XwaylandSurfaceObj surface)
-            printfn "[proto] xwayland_shell_v1.get_xwayland_surface %d (surface %d)" xsId surfId
-        | _ -> printfn "[proto] get_xwayland_surface: surface %d not found" surfId
+        if validateNewId client xsId then
+            match client.Objects.TryFind surfId with
+            | Some (Surface surface) when surface.Role.IsNone ->
+                surface.Role <- Some "xwayland"
+                client.Objects <- client.Objects.Add(xsId, XwaylandSurfaceObj surface)
+            | _ -> rejectRequest client objectId 0u "Xwayland surface is missing or already has a role"
 
-    /// xwayland_surface_v1.set_serial(lo, hi) — record the association serial and
-    /// notify the X11 WM so it can complete a pending match.
-    let xwaylandSetSerial (state: CompositorState) (surface: WlSurface) payload off =
+    /// The association becomes visible only at the corresponding wl_surface.commit.
+    let xwaylandSetSerial (client: Client) (state: CompositorState) objectId (surface: WlSurface) payload off =
         let lo, off = readUint32 payload off
         let hi, _ = readUint32 payload off
         let serial = uint64 lo ||| (uint64 hi <<< 32)
-        state.XwaylandSurfaceSerials.[serial] <- surface
-        printfn "[proto] xwayland_surface_v1.set_serial %u" serial
-        state.OnXwaylandSerial serial
+        match client.Objects.TryFind surface.Id with
+        | Some (Surface live) when obj.ReferenceEquals(live, surface) ->
+            if serial = 0UL || state.XwaylandSurfaceSerials.ContainsKey serial
+                   || (state.XwaylandPendingSerials |> Seq.exists (fun pair -> pair.Key <> surface.Id && pair.Value = serial)) then
+                rejectRequest client objectId 1u "Invalid Xwayland association serial"
+            elif surface.Role = Some "xwayland_toplevel"
+                     || (state.XwaylandSurfaceSerials.Values |> Seq.exists (fun s -> obj.ReferenceEquals(s, surface))) then
+                rejectRequest client objectId 0u "Xwayland surface already associated"
+            else
+                state.XwaylandPendingSerials.[surface.Id] <- serial
+        | _ -> rejectRequest client objectId 0u "Xwayland surface no longer exists"
 
     /// wp_presentation.feedback(surface, callback) — register a one-shot feedback
     /// object to fire `presented` at the surface's next frame.
@@ -2929,7 +3573,9 @@ module Handlers =
         let surfId, off = readUint32 payload off
         let fbId, _ = readUint32 payload off
         match client.Objects.TryFind surfId with
-        | Some (Surface surface) -> state.PresentationFeedbacks <- (surface, fbId) :: state.PresentationFeedbacks
+        | Some (Surface surface) when validateNewId client fbId ->
+            client.Objects <- client.Objects.Add(fbId, PresentationFeedbackObj)
+            state.PresentationFeedbacks <- (surface, fbId) :: state.PresentationFeedbacks
         | _ -> ()
 
     /// zwp_linux_buffer_params_v1.add (opcode 0) - fd comes from client
@@ -2972,6 +3618,7 @@ module Handlers =
             bufParams.Flags <- flags
 
             let planes = List.rev bufParams.Planes  // Reverse to get correct plane order
+            bufParams.Planes <- []  // The buffer or failed import now owns the FDs.
 
             match state.GpuContext with
             | Some _ ->
@@ -2990,18 +3637,19 @@ module Handlers =
                     Format = format
                     Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
                     RawData = 0n
-                    Busy = false
-                    PoolId = None
+                    CommittedUses = 0
+                    WireAlive = true
+                    RefCount = 1
+                    Pool = None
                     PoolOffset = 0
                     CachedFramebuffer = None
                     GlTex2D = 0u
                     GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
-                state.Buffers <- state.Buffers.Add(bufferId, buffer)
 
                 // Send created event
-                let off = Events.linuxBufferParamsCreated client.SendBuffer 0 bufParams.Id bufferId
+                let off = Events.linuxBufferParamsCreated client.SendBuffer client.SendOffset bufParams.Id bufferId
                 client.SendOffset <- off
                 printfn "[dmabuf] Created GPU buffer %d (%dx%d, %d planes)" bufferId width height planes.Length
 
@@ -3009,7 +3657,7 @@ module Handlers =
                 // No GPU context - close fds and send failed
                 for plane in planes do Native.close plane.Fd |> ignore
                 printfn "[dmabuf] Import failed (no GPU context) - client should fall back to SHM"
-                let off = Events.linuxBufferParamsFailed client.SendBuffer 0 bufParams.Id
+                let off = Events.linuxBufferParamsFailed client.SendBuffer client.SendOffset bufParams.Id
                 client.SendOffset <- off
         | _ -> ()
 
@@ -3025,6 +3673,7 @@ module Handlers =
         match client.Objects.TryFind objectId with
         | Some (LinuxBufferParams bufParams) ->
             let planes = List.rev bufParams.Planes  // Reverse to get correct plane order
+            bufParams.Planes <- []  // The buffer or failed import now owns the FDs.
 
             match state.GpuContext with
             | Some _ ->
@@ -3038,15 +3687,16 @@ module Handlers =
                     Format = format
                     Data = Some (DmaBufGpu(planes, None))  // Texture created lazily
                     RawData = 0n
-                    Busy = false
-                    PoolId = None
+                    CommittedUses = 0
+                    WireAlive = true
+                    RefCount = 1
+                    Pool = None
                     PoolOffset = 0
                     CachedFramebuffer = None
                     GlTex2D = 0u
                     GlTexDirty = true
                 }
                 client.Objects <- client.Objects.Add(bufferId, Buffer buffer)
-                state.Buffers <- state.Buffers.Add(bufferId, buffer)
                 printfn "[dmabuf] Created GPU buffer %d (create_immed, %dx%d, %d planes)" bufferId width height planes.Length
 
             | None ->
@@ -3086,8 +3736,11 @@ module Handlers =
     /// zwp_idle_inhibitor_v1.destroy (opcode 0)
     let idleInhibitorDestroy (client: Client) (state: CompositorState) objectId =
         printfn "[proto] zwp_idle_inhibitor_v1.destroy %d" objectId
-        state.IdleInhibitors <- state.IdleInhibitors |> List.filter (fun i -> i.Id <> objectId)
-        client.Objects <- client.Objects.Remove(objectId)
+        match client.Objects.TryFind objectId with
+        | Some (IdleInhibitorObj removed) ->
+            state.IdleInhibitors <- state.IdleInhibitors |> List.filter (fun i -> not (obj.ReferenceEquals(i, removed)))
+            retireObject client objectId
+        | _ -> ()
 
     // ========================================================================
     // keyboard-shortcuts-inhibit / content-type / tearing-control /
@@ -3109,8 +3762,11 @@ module Handlers =
         | _ -> printfn "[proto] shortcuts-inhibit: surface %d not found" surfaceId
 
     let shortcutsInhibitorDestroy (client: Client) (state: CompositorState) objectId =
-        state.ShortcutsInhibitors <- state.ShortcutsInhibitors |> List.filter (fun i -> i.Id <> objectId)
-        client.Objects <- client.Objects.Remove objectId
+        match client.Objects.TryFind objectId with
+        | Some (KeyboardShortcutsInhibitorObj removed) ->
+            state.ShortcutsInhibitors <- state.ShortcutsInhibitors |> List.filter (fun i -> not (obj.ReferenceEquals(i, removed)))
+            retireObject client objectId
+        | _ -> ()
 
     /// wp_content_type_manager_v1.get_surface_content_type (id, surface)
     let contentTypeManagerGet (client: Client) (state: CompositorState) objectId payload off =
@@ -3232,7 +3888,7 @@ module Handlers =
         | Some (ViewportObj viewport) ->
             state.Viewports <- state.Viewports.Remove(viewport.Surface.Id)
         | _ -> ()
-        client.Objects <- client.Objects.Remove(objectId)
+        retireObject client objectId
 
     // ========================================================================
     // xdg_toplevel State Handlers (maximize/fullscreen)
@@ -3264,13 +3920,9 @@ module Handlers =
 
     /// Helper to send configure with states
     let sendToplevelConfigure (client: Client) (state: CompositorState) (toplevel: XdgToplevel) (width: int) (height: int) =
-        let serial = CompositorState.nextSerial state
-        toplevel.XdgSurface.ConfigureSerial <- serial
-        let statesArray = toplevel.States |> Set.toArray
-        let mutable off = 0
-        off <- Events.xdgToplevelConfigure client.SendBuffer off toplevel.Id width height statesArray
-        off <- Events.xdgSurfaceConfigure client.SendBuffer off toplevel.XdgSurface.Id serial
-        client.SendOffset <- off
+        let xdg = toplevel.XdgSurface
+        if xdg.Id <> 0u && not (awaitingInitialCommit xdg) then
+            configureToplevel client state toplevel width height
 
     /// Calculate available area accounting for layer shell exclusive zones
     let getAvailableArea (state: CompositorState) =
@@ -3396,18 +4048,7 @@ module Handlers =
         printfn "[proto] xdg_toplevel.set_minimized"
 
         match client.Objects.TryFind objectId with
-        | Some (XdgToplevelObj toplevel) ->
-            // Remove from visible toplevels and add to minimized list
-            state.Toplevels <- state.Toplevels |> List.filter (fun t -> t.Id <> toplevel.Id)
-            state.MinimizedToplevels <- toplevel :: state.MinimizedToplevels
-            // Unmap the surface so it won't be rendered
-            toplevel.XdgSurface.Surface.Mapped <- false
-            // Clear focus if this was focused
-            match state.FocusedSurface with
-            | Some s when s.Id = toplevel.XdgSurface.Surface.Id ->
-                state.FocusedSurface <- None
-            | _ -> ()
-            printfn "[toplevel] Minimized window '%s'" toplevel.Title
+        | Some (XdgToplevelObj toplevel) -> CompositorState.minimize state toplevel
         | _ -> ()
 
     // ========================================================================
@@ -3447,7 +4088,8 @@ module Handlers =
             if state.FocusedSurface = Some surface then
                 lockedPtr.Active <- true
                 state.ActiveLockedPointer <- Some lockedPtr
-                client.SendOffset <- Events.lockedPointerLocked client.SendBuffer 0 lockId
+                ensureEventCapacity client 8
+                client.SendOffset <- Events.lockedPointerLocked client.SendBuffer client.SendOffset lockId
                 printfn "[pointer-constraints] Lock activated"
         | _ ->
             printfn "[proto] Surface or pointer not found for lock"
@@ -3483,7 +4125,8 @@ module Handlers =
             if state.FocusedSurface = Some surface then
                 confinedPtr.Active <- true
                 state.ActiveConfinedPointer <- Some confinedPtr
-                client.SendOffset <- Events.confinedPointerConfined client.SendBuffer 0 confineId
+                ensureEventCapacity client 8
+                client.SendOffset <- Events.confinedPointerConfined client.SendBuffer client.SendOffset confineId
                 printfn "[pointer-constraints] Confine activated"
         | _ ->
             printfn "[proto] Surface or pointer not found for confine"
@@ -3513,10 +4156,11 @@ module Handlers =
         printfn "[proto] zwp_relative_pointer_manager_v1.get_relative_pointer -> %d (pointer=%d)" relPtrId pointerId
 
         match client.Objects.TryFind pointerId with
-        | Some (PointerObj pointer) ->
+        | Some (PointerObj pointer) when validateNewId client relPtrId ->
             let relPtr = { WlRelativePointer.Id = relPtrId; Pointer = pointer }
             client.Objects <- client.Objects.Add(relPtrId, RelativePointerObj relPtr)
-            state.RelativePointers <- relPtr :: state.RelativePointers
+            client.RelativePointers <- relPtr :: client.RelativePointers
+        | Some (PointerObj _) -> ()
         | _ ->
             printfn "[proto] Pointer not found for relative pointer"
 
@@ -3566,7 +4210,8 @@ module Handlers =
             // Send initial configure
             let serial = CompositorState.nextSerial state
             layerSurface.ConfigureSerial <- serial
-            client.SendOffset <- Events.layerSurfaceConfigure client.SendBuffer 0 layerSurfaceId serial 0 0
+            ensureEventCapacity client 20
+            client.SendOffset <- Events.layerSurfaceConfigure client.SendBuffer client.SendOffset layerSurfaceId serial 0 0
         | _ ->
             printfn "[proto] Surface %d not found for layer surface" surfaceId
 
@@ -3660,8 +4305,7 @@ module Handlers =
 
         match client.Objects.TryFind objectId with
         | Some (SeatObj seat) ->
-            let touch = { WlTouch.Id = touchId }
-            seat.Touch <- Some touch
+            let touch = { WlTouch.Id = touchId; Version = seat.Version }
             client.Objects <- client.Objects.Add(touchId, TouchObj touch)
         | _ -> ()
 
@@ -3685,9 +4329,8 @@ module Handlers =
             state.FractionalScales <- state.FractionalScales.Add(surface.Id, fractionalScale)
 
             // Send preferred_scale event immediately
-            let mutable evtOff = 0
-            evtOff <- Events.fractionalScalePreferredScale client.SendBuffer evtOff fractionalScaleId state.PreferredScale
-            client.SendOffset <- evtOff
+            ensureEventCapacity client 12
+            client.SendOffset <- Events.fractionalScalePreferredScale client.SendBuffer client.SendOffset fractionalScaleId state.PreferredScale
         | _ ->
             printfn "[proto] Surface %d not found for fractional_scale" surfaceId
 
@@ -3824,9 +4467,8 @@ module Handlers =
             ti.Serial <- ti.Serial + 1u
 
             // Send done event to acknowledge the commit
-            let mutable evtOff = 0
-            evtOff <- Events.textInputDone client.SendBuffer evtOff ti.Id ti.Serial
-            client.SendOffset <- evtOff
+            ensureEventCapacity client 12
+            client.SendOffset <- Events.textInputDone client.SendBuffer client.SendOffset ti.Id ti.Serial
         | _ -> ()
 
     // ========================================================================
@@ -3871,7 +4513,7 @@ module Handlers =
         // Send buffer info (format, width, height, stride)
         // Format 1 = XRGB8888
         let stride = state.ScreenWidth * 4
-        let mutable evtOff = 0
+        let mutable evtOff = client.SendOffset
         evtOff <- Events.screencopyFrameBuffer client.SendBuffer evtOff frameId 1u (uint32 state.ScreenWidth) (uint32 state.ScreenHeight) (uint32 stride)
         // buffer_done is only in version 3+
         if managerVersion >= 3u then
@@ -3919,7 +4561,7 @@ module Handlers =
 
         // Send buffer info
         let stride = width * 4
-        let mutable evtOff = 0
+        let mutable evtOff = client.SendOffset
         evtOff <- Events.screencopyFrameBuffer client.SendBuffer evtOff frameId 1u (uint32 width) (uint32 height) (uint32 stride)
         // buffer_done is only in version 3+
         if managerVersion >= 3u then
@@ -3937,16 +4579,18 @@ module Handlers =
             let buffer =
                 match client.Objects.TryFind bufferId with
                 | Some (Buffer buf) -> Some buf
-                | _ -> state.Buffers.TryFind bufferId  // fallback to global map
+                | _ -> None
             match buffer with
             | Some buffer ->
+                retainBuffer buffer
+                frame.Buffer |> Option.iter releaseBuffer
                 frame.Buffer <- Some buffer
                 frame.CopyRequested <- true
                 // The actual copy will happen in the render loop
             | None ->
                 printfn "[proto] Buffer %d not found for screencopy" bufferId
                 // Send failed event
-                client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer 0 frame.Id
+                client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer client.SendOffset frame.Id
         | _ -> ()
 
     // ========================================================================
@@ -3982,43 +4626,44 @@ module Handlers =
         state.Cursor.Surface <- None
 
     /// zxdg_output_manager_v1.get_xdg_output (opcode 1)
-    let xdgOutputManagerGetXdgOutput (client: Client) (state: CompositorState) objectId payload off =
+    let xdgOutputManagerGetXdgOutput (client: Client) (state: CompositorState) objectId version payload off =
         let xdgOutputId, off = readUint32 payload off
         let outputId, _ = readUint32 payload off
-        printfn "[proto] zxdg_output_manager_v1.get_xdg_output -> %d (output=%d)" xdgOutputId outputId
-
-        client.Objects <- client.Objects.Add(xdgOutputId, XdgOutputObj outputId)
-
-        // Send logical position, size, name, description, done
-        let mutable evtOff = 0
-        evtOff <- Events.xdgOutputLogicalPosition client.SendBuffer evtOff xdgOutputId 0 0
-        evtOff <- Events.xdgOutputLogicalSize client.SendBuffer evtOff xdgOutputId state.ScreenWidth state.ScreenHeight
-        evtOff <- Events.xdgOutputName client.SendBuffer evtOff xdgOutputId "HDMI-A-1"
-        evtOff <- Events.xdgOutputDescription client.SendBuffer evtOff xdgOutputId "Composit Virtual Output"
-        evtOff <- Events.xdgOutputDone client.SendBuffer evtOff xdgOutputId
-        // zxdg_output_v1 v3 deprecates xdg_output.done: clients (GTK4) ignore it
-        // and only re-evaluate the monitor on wl_output.done. Without this
-        // trailing one, GTK computes the monitor scale as mode/logical = 1920/0
-        // and every surface inherits scale 0 (GTK 4.22 then crashes in
-        // gtk_window_realize_icon).
-        evtOff <- Seat.OutputEvents.donev client.SendBuffer evtOff outputId
-        client.SendOffset <- evtOff
+        match client.Objects.TryFind outputId with
+        | Some (OutputObj output) when validateNewId client xdgOutputId ->
+            client.Objects <- client.Objects.Add(xdgOutputId, XdgOutputObj (output, version))
+            ensureEventCapacity client 100
+            let buf = client.SendBuffer
+            let mutable evtOff = Events.xdgOutputLogicalPosition buf client.SendOffset xdgOutputId 0 0
+            evtOff <- Events.xdgOutputLogicalSize buf evtOff xdgOutputId state.ScreenWidth state.ScreenHeight
+            if version >= 2u then
+                evtOff <- Events.xdgOutputName buf evtOff xdgOutputId OutputInfo.name
+                evtOff <- Events.xdgOutputDescription buf evtOff xdgOutputId OutputInfo.description
+            // A v1 wl_output has no done event to delimit the xdg-output state.
+            client.SendOffset <- evtOff
+            if OutputInfo.usesCoreDone client output version then OutputInfo.sendDone client output
+            else client.SendOffset <- Events.xdgOutputDone buf evtOff xdgOutputId
+        | Some (OutputObj _) -> ()
+        | _ -> rejectRequest client objectId 0u "zxdg_output_manager_v1 expected a wl_output"
 
 // ============================================================================
 // Message Dispatch
 // ============================================================================
 
 let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32) (opcode: uint16) (payload: byte[]) (payloadOff: int) (fd: int option) =
-    // Rendering is event-driven: any client request may change what is on screen
-    // (commit, attach, map/unmap, ack_configure, set_cursor, subsurface/popup
-    // moves, screencopy, frame callbacks). Flagging the whole dispatch is the
-    // conservative chokepoint - the process still goes fully idle when no client
-    // is talking to us, which is the property that matters.
-    state.FrameRequested <- true
     match client.Objects.TryFind objectId with
-    | None ->
-        printfn "[proto] Unknown object %d" objectId
+    | None -> printfn "[proto] Unknown object %d" objectId
     | Some obj ->
+        // Pending surface/region/SHM requests are not visible until commit. A
+        // display roundtrip or a registry bind must not composite the desktop.
+        match obj with
+        | Surface _ when opcode = 0us -> state.FrameRequested <- true; state.FullRepaintRequested <- true
+        | XdgToplevelObj _ | XdgPopupObj _ | LayerSurfaceObj _
+        | PointerObj _ | CursorShapeDeviceObj _ | XdgToplevelDecorationObj _
+        | SessionLockManager | SessionLockObj _ | SessionLockSurfaceObj _ ->
+            state.FrameRequested <- true
+            state.FullRepaintRequested <- true
+        | _ -> ()
         match obj with
         | Display ->
             match opcode with
@@ -4040,66 +4685,32 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         | Shm ->
             match opcode with
             | 0us ->
-                // create_pool needs an fd from the queue
-                if client.ReceivedFds.Count > 0 then
+                if payload.Length - payloadOff <> 8 || client.ReceivedFds.Count = 0 then
+                    rejectRequest client objectId 1u "invalid wl_shm.create_pool arguments"
+                else
                     let f = client.ReceivedFds.Dequeue()
                     Handlers.shmCreatePool client state objectId payload payloadOff f
-                else
-                    printfn "[proto] wl_shm.create_pool missing fd (queue empty)"
             | _ -> printfn "[proto] Unknown wl_shm opcode %d" opcode
 
         | ShmPool pool ->
             match opcode with
             | 0us -> Handlers.shmPoolCreateBuffer client state objectId payload payloadOff
             | 1us ->
-                // wl_shm_pool.destroy — destroys the POOL OBJECT only. Per spec the mmap
-                // and any buffers created from it stay valid; the memory is released when
-                // the last such buffer is also destroyed. (Xwayland/GTK destroy the pool
-                // right after creating buffers, then keep using them — invalidating here
-                // produced blank/white windows.)
-                pool.Destroyed <- true
-                client.Objects <- client.Objects.Remove(objectId)
-                if pool.LiveBuffers <= 0 then
-                    Shm.unmapPool pool.RawData pool.Size
-                    (pool.Manager :> System.IDisposable).Dispose()
-                    Native.close(pool.Fd) |> ignore
-                    state.ShmPools <- state.ShmPools.Remove(objectId)
-                // else: keep the pool in state.ShmPools so buffer.destroy can free it later.
+                destroyPool pool
+                retireObject client objectId
             | 2us -> Handlers.shmPoolResize client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wl_shm_pool opcode %d" opcode
 
         | Buffer buffer ->
             match opcode with
             | 0us ->
-                buffer.Data <- None
-                buffer.RawData <- 0n
-                buffer.CachedFramebuffer <- None
-                client.Objects <- client.Objects.Remove(objectId)
-                state.Buffers <- state.Buffers.Remove(objectId)
-                // Drop the pool's buffer refcount; free the mmap once the pool is
-                // destroyed and this was its last live buffer.
-                match buffer.PoolId with
-                | Some pid ->
-                    match state.ShmPools.TryFind pid with
-                    | Some pool ->
-                        pool.LiveBuffers <- pool.LiveBuffers - 1
-                        if pool.Destroyed && pool.LiveBuffers <= 0 then
-                            Shm.unmapPool pool.RawData pool.Size
-                            (pool.Manager :> System.IDisposable).Dispose()
-                            Native.close(pool.Fd) |> ignore
-                            state.ShmPools <- state.ShmPools.Remove(pid)
-                    | None -> ()
-                | None -> ()
+                destroyBuffer buffer
+                retireObject client objectId
             | _ -> printfn "[proto] Unknown wl_buffer opcode %d" opcode
 
         | Surface surface ->
             match opcode with
-            | 0us ->
-                // Unmap surface so it won't be rendered with stale/invalid buffers
-                surface.Mapped <- false
-                surface.Current <- { surface.Current with Buffer = None }
-                client.Objects <- client.Objects.Remove(objectId)
-                state.Surfaces <- state.Surfaces |> List.filter (fun s -> not (Object.ReferenceEquals(s, surface)))
+            | 0us -> Handlers.surfaceDestroy client state surface
             | 1us -> Handlers.surfaceAttach client state objectId payload payloadOff
             | 2us -> Handlers.surfaceDamage client state objectId payload payloadOff
             | 3us -> Handlers.surfaceFrame client state objectId payload payloadOff
@@ -4114,31 +4725,31 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
 
         | Region _ ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> ()  // add (x, y, w, h)
             | 2us -> ()  // subtract (x, y, w, h)
             | _ -> printfn "[proto] Unknown wl_region opcode %d" opcode
 
         | XdgWmBase ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> Handlers.xdgWmBaseDestroy client objectId
             | 1us -> Handlers.xdgWmBaseCreatePositioner client state objectId payload payloadOff
             | 2us -> Handlers.xdgWmBaseGetXdgSurface client state objectId payload payloadOff
             | 3us -> Handlers.xdgWmBasePong client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown xdg_wm_base opcode %d" opcode
 
-        | XdgSurfaceObj _ ->
+        | XdgSurfaceObj xdg ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> Handlers.xdgSurfaceDestroy client xdg
             | 1us -> Handlers.xdgSurfaceGetToplevel client state objectId payload payloadOff
             | 2us -> Handlers.xdgSurfaceGetPopup client state objectId payload payloadOff
             | 3us -> Handlers.xdgSurfaceSetWindowGeometry client state objectId payload payloadOff
             | 4us -> Handlers.xdgSurfaceAckConfigure client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown xdg_surface opcode %d" opcode
 
-        | XdgToplevelObj _ ->
+        | XdgToplevelObj toplevel ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> Handlers.xdgToplevelDestroy client state toplevel
             | 1us -> ()  // set_parent
             | 2us -> Handlers.xdgToplevelSetTitle client state objectId payload payloadOff
             | 3us -> Handlers.xdgToplevelSetAppId client state objectId payload payloadOff
@@ -4156,7 +4767,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
 
         | XdgPositionerObj _ ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.xdgPositionerSetSize client state objectId payload payloadOff
             | 2us -> Handlers.xdgPositionerSetAnchorRect client state objectId payload payloadOff
             | 3us -> Handlers.xdgPositionerSetAnchor client state objectId payload payloadOff
@@ -4167,37 +4778,34 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
 
         | XdgPopupObj popup ->
             match opcode with
-            | 0us ->  // destroy
-                state.GrabbedPopups <- state.GrabbedPopups |> List.filter (fun p -> p.Id <> objectId)
-                state.Popups <- state.Popups |> List.filter (fun p -> p.Id <> objectId)
-                client.Objects <- client.Objects.Remove(objectId)
+            | 0us -> Handlers.xdgPopupDestroy client state popup
             | 1us -> Handlers.xdgPopupGrab client state objectId payload payloadOff
             | 2us -> ()  // reposition (v3)
             | _ -> printfn "[proto] Unknown xdg_popup opcode %d" opcode
 
-        | SeatObj _ ->
+        | SeatObj seat ->
             match opcode with
             | 0us -> Handlers.seatGetPointer client state objectId payload payloadOff
             | 1us -> Handlers.seatGetKeyboard client state objectId payload payloadOff
             | 2us -> Handlers.seatGetTouch client state objectId payload payloadOff
-            | 3us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_seat opcode %d" opcode
+            | 3us when seat.Version >= 5u -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid wl_seat request for this version"
 
-        | KeyboardObj _ ->
+        | KeyboardObj keyboard ->
             match opcode with
-            | 0us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_keyboard opcode %d" opcode
+            | 0us when keyboard.Version >= 3u -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid wl_keyboard request for this version"
 
-        | PointerObj _ ->
+        | PointerObj pointer ->
             match opcode with
             | 0us -> Handlers.pointerSetCursor client state objectId payload payloadOff
-            | 1us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_pointer opcode %d" opcode
+            | 1us when pointer.Version >= 3u -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid wl_pointer request for this version"
 
-        | OutputObj _ ->
+        | OutputObj output ->
             match opcode with
-            | 0us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_output opcode %d" opcode
+            | 0us when output.Version >= 3u -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid wl_output request for this version"
 
         // Data-exchange (clipboard / primary-selection / drag-and-drop) request
         // handling lives in Composit.Desktop.DataExchange, registered via DataDispatch.
@@ -4217,90 +4825,91 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
 
         | Subcompositor ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.subcompositorGetSubsurface client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wl_subcompositor opcode %d" opcode
 
-        | SubsurfaceObj _ ->
+        | SubsurfaceObj sub ->
             match opcode with
-            | 0us -> ()  // destroy
-            | 1us -> Handlers.subsurfaceSetPosition client state objectId payload payloadOff
-            | 2us -> ()  // place_above
-            | 3us -> ()  // place_below
-            | 4us -> ()  // set_sync
-            | 5us -> ()  // set_desync
+            | 0us -> Handlers.subsurfaceDestroy client state sub
+            | 1us -> Handlers.subsurfaceSetPosition sub payload payloadOff
+            | 2us -> Handlers.subsurfaceRestack client sub true payload payloadOff
+            | 3us -> Handlers.subsurfaceRestack client sub false payload payloadOff
+            | 4us -> sub.Sync <- true
+            | 5us -> Handlers.subsurfaceSetDesync client state sub
             | _ -> printfn "[proto] Unknown wl_subsurface opcode %d" opcode
 
         | XdgDecorationManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.xdgDecorationManagerGetToplevelDecoration client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zxdg_decoration_manager_v1 opcode %d" opcode
 
         | XdgToplevelDecorationObj decoration ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us ->  // set_mode — always respond with server_side (mode=2)
-                let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decoration.Id 2u
-                client.SendOffset <- off
+                ensureEventCapacity client 12
+                client.SendOffset <- Events.xdgToplevelDecorationConfigure client.SendBuffer client.SendOffset decoration.Id 2u
                 decoration.Toplevel.UseClientDecorations <- false
             | 2us ->  // unset_mode — default to server_side
-                let off = Events.xdgToplevelDecorationConfigure client.SendBuffer 0 decoration.Id 2u
-                client.SendOffset <- off
+                ensureEventCapacity client 12
+                client.SendOffset <- Events.xdgToplevelDecorationConfigure client.SendBuffer client.SendOffset decoration.Id 2u
                 decoration.Toplevel.UseClientDecorations <- false
             | _ -> printfn "[proto] Unknown zxdg_toplevel_decoration_v1 opcode %d" opcode
 
-        | LinuxDmabuf ->
+        | LinuxDmabuf version ->
             match opcode with
-            | 0us -> ()  // destroy
-            | 1us -> Handlers.linuxDmabufCreateParams client state objectId payload payloadOff
-            | 2us -> Handlers.linuxDmabufGetFeedback client state payload payloadOff  // get_default_feedback (v4)
-            | 3us -> Handlers.linuxDmabufGetFeedback client state payload payloadOff  // get_surface_feedback (v4)
-            | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_v1 opcode %d" opcode
+            | 0us -> retireObject client objectId
+            | 1us -> Handlers.linuxDmabufCreateParams client version payload payloadOff
+            | 2us | 3us when version >= 4u -> Handlers.linuxDmabufGetFeedback client state payload payloadOff
+            | _ -> rejectRequest client objectId 1u "invalid zwp_linux_dmabuf_v1 request for this version"
 
         | DmabufFeedbackObj ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown zwp_linux_dmabuf_feedback_v1 opcode %d" opcode
 
         | XwaylandShell ->
             // xwayland_shell_v1: destroy=0, get_xwayland_surface(new_id, wl_surface)=1
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId
-            | 1us -> Handlers.xwaylandGetSurface client state payload payloadOff
+            | 0us -> retireObject client objectId
+            | 1us -> Handlers.xwaylandGetSurface client objectId payload payloadOff
             | _ -> printfn "[proto] Unknown xwayland_shell_v1 opcode %d" opcode
 
         | XwaylandSurfaceObj surface ->
             // xwayland_surface_v1: set_serial(lo, hi)=0, destroy=1
             match opcode with
-            | 0us -> Handlers.xwaylandSetSerial state surface payload payloadOff
-            | 1us -> client.Objects <- client.Objects.Remove objectId
+            | 0us -> Handlers.xwaylandSetSerial client state objectId surface payload payloadOff
+            | 1us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown xwayland_surface_v1 opcode %d" opcode
 
         | Presentation ->
             // wp_presentation: destroy=0, feedback(surface, callback)=1
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.presentationFeedback client state payload payloadOff
             | _ -> printfn "[proto] Unknown wp_presentation opcode %d" opcode
 
-        | LinuxBufferParams _ ->
+        | LinuxBufferParams parameters ->
             // zwp_linux_buffer_params_v1 requests: destroy=0, add=1, create=2, create_immed=3
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                destroyDmaBufParams parameters
+                retireObject client objectId
             | 1us ->  // add - needs fd from client
-                if client.ReceivedFds.Count > 0 then
+                if payload.Length - payloadOff <> 20 || client.ReceivedFds.Count = 0 then
+                    rejectRequest client objectId 1u "invalid linux_buffer_params.add arguments"
+                else
                     let fd = client.ReceivedFds.Dequeue()
                     Handlers.linuxBufferParamsAdd client state objectId payload payloadOff fd
-                else
-                    printfn "[proto] linux_buffer_params.add missing fd"
             | 2us -> Handlers.linuxBufferParamsCreate client state objectId payload payloadOff
-            | 3us -> Handlers.linuxBufferParamsCreateImmed client state objectId payload payloadOff
-            | _ -> printfn "[proto] Unknown zwp_linux_buffer_params_v1 opcode %d" opcode
+            | 3us when parameters.Version >= 2u -> Handlers.linuxBufferParamsCreateImmed client state objectId payload payloadOff
+            | _ -> rejectRequest client objectId 1u "invalid zwp_linux_buffer_params_v1 request for this version"
 
         | DmaBufBufferObj _ ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown wl_buffer (dmabuf) opcode %d" opcode
 
         // ====================================================================
@@ -4308,7 +4917,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | IdleInhibitManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.idleInhibitManagerCreateInhibitor client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_idle_inhibit_manager_v1 opcode %d" opcode
 
@@ -4322,7 +4931,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | KeyboardShortcutsInhibitManager ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | 1us -> Handlers.shortcutsInhibitManagerInhibit client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_keyboard_shortcuts_inhibit_manager_v1 opcode %d" opcode
         | KeyboardShortcutsInhibitorObj _ ->
@@ -4335,12 +4944,12 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | ContentTypeManager ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | 1us -> Handlers.contentTypeManagerGet client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_content_type_manager_v1 opcode %d" opcode
         | ContentTypeObj surfaceId ->
             match opcode with
-            | 0us -> state.ContentTypes <- state.ContentTypes.Remove surfaceId; client.Objects <- client.Objects.Remove objectId
+            | 0us -> state.ContentTypes <- state.ContentTypes.Remove surfaceId; retireObject client objectId
             | 1us -> Handlers.contentTypeSet client state surfaceId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_content_type_v1 opcode %d" opcode
 
@@ -4349,13 +4958,13 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | TearingControlManager ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | 1us -> Handlers.tearingControlManagerGet client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_tearing_control_manager_v1 opcode %d" opcode
         | TearingControlObj surfaceId ->
             match opcode with
             | 0us -> Handlers.tearingControlSet client state surfaceId payload payloadOff  // set_presentation_hint
-            | 1us -> state.TearingHints <- state.TearingHints.Remove surfaceId; client.Objects <- client.Objects.Remove objectId  // destroy
+            | 1us -> state.TearingHints <- state.TearingHints.Remove surfaceId; retireObject client objectId  // destroy
             | _ -> printfn "[proto] Unknown wp_tearing_control_v1 opcode %d" opcode
 
         // ====================================================================
@@ -4363,13 +4972,13 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | ToplevelIconManager ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | 1us -> Handlers.toplevelIconCreate client state objectId payload payloadOff   // create_icon
             | 2us -> Handlers.toplevelIconSet client state objectId payload payloadOff      // set_icon
             | _ -> printfn "[proto] Unknown xdg_toplevel_icon_manager_v1 opcode %d" opcode
         | ToplevelIconObj icon ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | 1us -> Handlers.toplevelIconSetName client state icon payload payloadOff      // set_name
             | 2us -> Handlers.toplevelIconAddBuffer client state icon payload payloadOff    // add_buffer
             | _ -> printfn "[proto] Unknown xdg_toplevel_icon_v1 opcode %d" opcode
@@ -4381,12 +4990,12 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGestureSwipeObj  // get_swipe_gesture
             | 1us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGesturePinchObj  // get_pinch_gesture
-            | 2us -> client.Objects <- client.Objects.Remove objectId  // release
+            | 2us -> retireObject client objectId  // release
             | 3us -> Handlers.pointerGestureGet client state objectId payload payloadOff PointerGestureHoldObj   // get_hold_gesture (v3)
             | _ -> printfn "[proto] Unknown zwp_pointer_gestures_v1 opcode %d" opcode
         | PointerGestureSwipeObj | PointerGesturePinchObj | PointerGestureHoldObj ->
             match opcode with
-            | 0us -> client.Objects <- client.Objects.Remove objectId  // destroy
+            | 0us -> retireObject client objectId  // destroy
             | _ -> printfn "[proto] Unknown pointer-gesture opcode %d" opcode
 
         // ====================================================================
@@ -4394,7 +5003,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | Viewporter ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.viewporterGetViewport client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_viewporter opcode %d" opcode
 
@@ -4422,33 +5031,41 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | PointerConstraints ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.pointerConstraintsLockPointer client state objectId payload payloadOff
             | 2us -> Handlers.pointerConstraintsConfinePointer client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_pointer_constraints_v1 opcode %d" opcode
 
-        | LockedPointerObj _ ->
+        | LockedPointerObj locked ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                if state.ActiveLockedPointer |> Option.exists (fun item -> System.Object.ReferenceEquals(item, locked)) then
+                    state.ActiveLockedPointer <- None
+                retireObject client objectId
             | 1us -> Handlers.lockedPointerSetCursorPositionHint client state objectId payload payloadOff
             | 2us -> Handlers.lockedPointerSetRegion client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_locked_pointer_v1 opcode %d" opcode
 
-        | ConfinedPointerObj _ ->
+        | ConfinedPointerObj confined ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                if state.ActiveConfinedPointer |> Option.exists (fun item -> System.Object.ReferenceEquals(item, confined)) then
+                    state.ActiveConfinedPointer <- None
+                retireObject client objectId
             | 1us -> ()  // set_region
             | _ -> printfn "[proto] Unknown zwp_confined_pointer_v1 opcode %d" opcode
 
         | RelativePointerManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.relativePointerManagerGetRelativePointer client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_relative_pointer_manager_v1 opcode %d" opcode
 
-        | RelativePointerObj _ ->
+        | RelativePointerObj relative ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                client.RelativePointers <- client.RelativePointers |> List.filter (fun resource -> not (System.Object.ReferenceEquals(resource, relative)))
+                retireObject client objectId
             | _ -> printfn "[proto] Unknown zwp_relative_pointer_v1 opcode %d" opcode
 
         // ====================================================================
@@ -4457,10 +5074,10 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         | LayerShell ->
             match opcode with
             | 0us -> Handlers.layerShellGetLayerSurface client state objectId payload payloadOff
-            | 1us -> ()  // destroy
+            | 1us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown zwlr_layer_shell_v1 opcode %d" opcode
 
-        | LayerSurfaceObj _ ->
+        | LayerSurfaceObj layer ->
             match opcode with
             | 0us -> Handlers.layerSurfaceSetSize client state objectId payload payloadOff
             | 1us -> Handlers.layerSurfaceSetAnchor client state objectId payload payloadOff
@@ -4469,30 +5086,33 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             | 4us -> Handlers.layerSurfaceSetKeyboardInteractivity client state objectId payload payloadOff
             | 5us -> ()  // get_popup
             | 6us -> Handlers.layerSurfaceAckConfigure client state objectId payload payloadOff
-            | 7us -> ()  // destroy
+            | 7us ->
+                state.LayerSurfaces <- state.LayerSurfaces |> List.filter (fun item -> not (System.Object.ReferenceEquals(item, layer)))
+                layer.Surface.Mapped <- false
+                retireObject client objectId
             | 8us -> Handlers.layerSurfaceSetLayer client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwlr_layer_surface_v1 opcode %d" opcode
 
         // ====================================================================
         // Touch
         // ====================================================================
-        | TouchObj _ ->
+        | TouchObj touch ->
             match opcode with
-            | 0us -> ()  // release
-            | _ -> printfn "[proto] Unknown wl_touch opcode %d" opcode
+            | 0us when touch.Version >= 3u -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid wl_touch request for this version"
 
         // ====================================================================
         // Fractional Scale
         // ====================================================================
         | FractionalScaleManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.fractionalScaleManagerGetFractionalScale client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_fractional_scale_manager_v1 opcode %d" opcode
 
         | FractionalScaleObj _ ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown wp_fractional_scale_v1 opcode %d" opcode
 
         // ====================================================================
@@ -4500,16 +5120,19 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | TextInputManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.textInputManagerGetTextInput client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown zwp_text_input_manager_v3 opcode %d" opcode
 
-        | TextInputObj _ ->
+        | TextInputObj textInput ->
             // zwp_text_input_v3 requests: destroy=0, enable=1, disable=2,
             // set_surrounding_text=3, set_text_change_cause=4, set_content_type=5,
             // set_cursor_rectangle=6, commit=7
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us ->
+                Handlers.textInputDisable client state objectId
+                state.TextInputs <- state.TextInputs |> List.filter (fun item -> not (System.Object.ReferenceEquals(item, textInput)))
+                retireObject client objectId
             | 1us -> Handlers.textInputEnable client state objectId
             | 2us -> Handlers.textInputDisable client state objectId
             | 3us -> Handlers.textInputSetSurroundingText client state objectId payload payloadOff
@@ -4526,13 +5149,17 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             match opcode with
             | 0us -> Handlers.screencopyManagerCaptureOutput client state objectId payload payloadOff
             | 1us -> Handlers.screencopyManagerCaptureOutputRegion client state objectId payload payloadOff
-            | 2us -> ()  // destroy
+            | 2us -> retireObject client objectId
             | _ -> printfn "[proto] Unknown zwlr_screencopy_manager_v1 opcode %d" opcode
 
-        | ScreencopyFrameObj _ ->
+        | ScreencopyFrameObj frame ->
             match opcode with
             | 0us -> Handlers.screencopyFrameCopy client state objectId payload payloadOff
-            | 1us -> ()  // destroy
+            | 1us ->
+                frame.Buffer |> Option.iter releaseBuffer
+                frame.Buffer <- None
+                state.PendingScreencopyFrames <- state.PendingScreencopyFrames |> List.filter (fun f -> not (System.Object.ReferenceEquals(f, frame)))
+                retireObject client objectId
             | 2us -> Handlers.screencopyFrameCopy client state objectId payload payloadOff  // copy_with_damage (v2)
             | _ -> printfn "[proto] Unknown zwlr_screencopy_frame_v1 opcode %d" opcode
 
@@ -4541,30 +5168,30 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
         // ====================================================================
         | CursorShapeManager ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.cursorShapeManagerGetPointer client state objectId payload payloadOff
             | 2us -> ()  // get_tablet_tool_v2
             | _ -> printfn "[proto] Unknown wp_cursor_shape_manager_v1 opcode %d" opcode
 
         | CursorShapeDeviceObj _ ->
             match opcode with
-            | 0us -> ()  // destroy
+            | 0us -> retireObject client objectId
             | 1us -> Handlers.cursorShapeDeviceSetShape client state objectId payload payloadOff
             | _ -> printfn "[proto] Unknown wp_cursor_shape_device_v1 opcode %d" opcode
 
         // ====================================================================
         // XDG Output
         // ====================================================================
-        | XdgOutputManager ->
+        | XdgOutputManager version ->
             match opcode with
-            | 0us -> ()  // destroy
-            | 1us -> Handlers.xdgOutputManagerGetXdgOutput client state objectId payload payloadOff
+            | 0us -> retireObject client objectId
+            | 1us -> Handlers.xdgOutputManagerGetXdgOutput client state objectId version payload payloadOff
             | _ -> printfn "[proto] Unknown zxdg_output_manager_v1 opcode %d" opcode
 
         | XdgOutputObj _ ->
             match opcode with
-            | 0us -> ()  // destroy
-            | _ -> printfn "[proto] Unknown zxdg_output_v1 opcode %d" opcode
+            | 0us -> retireObject client objectId
+            | _ -> rejectRequest client objectId 1u "invalid zxdg_output_v1 request"
 
         // wlr foreign-toplevel management — handled in Composit.Desktop.ForeignToplevel.
         | ForeignToplevelManager | ForeignToplevelHandleObj _ ->
@@ -4576,7 +5203,7 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
             state.InputMethodDispatch client state objectId opcode payload payloadOff
 
         // wlr output-management — handled in Composit.Desktop.OutputManagement.
-        | OutputManager | OutputHeadObj | OutputModeObj | OutputConfigurationObj | OutputConfigHeadObj ->
+        | OutputManager _ | OutputConfigurationObj _ | OutputConfigHeadObj _ ->
             state.OutputMgmtDispatch client state objectId opcode payload payloadOff
 
         | _ ->
@@ -4586,32 +5213,42 @@ let dispatchMessage (client: Client) (state: CompositorState) (objectId: uint32)
 let createClient fd =
     {
         Fd = fd
+        IsXwayland = false
         Objects = Map.empty.Add(1u, Display)  // Object 1 is always wl_display
+        RelativePointers = []
         NextId = 2u
         NextServerId = 0xff000000u
         SendBuffer = Array.zeroCreate<byte> 4096
         SendOffset = 0
         FdsToSend = System.Collections.Generic.Queue<int>()
         ReceivedFds = System.Collections.Generic.Queue<int>()
+        ReceiveBuffer = Array.zeroCreate<byte> 4096
+        ReceiveCount = 0
+        PendingWrites = System.Collections.Generic.Queue<PendingClientWrite>()
+        PendingWriteBytes = 0
+        PendingWriteFds = 0
+        RegisterWritable = None
+        WritableSource = None
+        TransportFailed = false
+        CloseAfterFlush = false
+        WriteClosing = false
         CompositorVersion = 0u
     }
 
-/// Send frame callbacks and buffer releases for surfaces owned by this client.
-/// Processes all surfaces (mapped or not) since unmapped surfaces can still hold busy buffers.
-let sendFrameCallbacks (client: Client) (state: CompositorState) (time: uint32) =
-    let mutable offset = 0
-    for surface in state.Surfaces do
-        // Only process surfaces owned by this client (use reference equality
-        // since object IDs are client-scoped and can collide across clients)
-        match client.Objects.TryFind(surface.Id) with
-        | Some (Surface s) when obj.ReferenceEquals(s, surface) ->
-            if surface.Mapped then
-                for cb in surface.Current.FrameCallbacks do
-                    offset <- Events.callbackDone client.SendBuffer offset cb.Id time
-                    client.Objects <- client.Objects.Remove(cb.Id)
+/// Complete only callbacks whose committed content has reached a mapped surface.
+let sendFrameCallbacks (client: Client) (_state: CompositorState) (time: uint32) =
+    for KeyValue(_, resource) in client.Objects do
+        match resource with
+        | Surface surface when surface.Mapped ->
+            match surface.Current.FrameCallbacks with
+            | [] -> ()
+            | [callback] ->
+                finishCallback client callback.Id time
+                surface.Current.FrameCallbacks <- []
+            | callbacks ->
+                for callback in List.rev callbacks do finishCallback client callback.Id time
                 surface.Current.FrameCallbacks <- []
         | _ -> ()
-    client.SendOffset <- offset
 
 /// Fire wp_presentation_feedback.presented for this client's pending feedbacks
 /// (one-shot per the spec). Appends after sendFrameCallbacks (same SendBuffer);
@@ -4621,16 +5258,16 @@ let sendPresentationFeedback (client: Client) (state: CompositorState) (seq: uin
         let nowNs = uint64 (System.Diagnostics.Stopwatch.GetTimestamp())   // CLOCK_MONOTONIC ns
         let sec = nowNs / 1_000_000_000UL
         let nsec = uint32 (nowNs % 1_000_000_000UL)
-        let mutable offset = client.SendOffset
         let kept = System.Collections.Generic.List<WlSurface * uint32>()
         for (surf, fbId) in state.PresentationFeedbacks do
             match client.Objects.TryFind(surf.Id) with
-            | Some (Surface s) when obj.ReferenceEquals(s, surf) ->
-                offset <- Events.presentationPresented client.SendBuffer offset fbId
+            | Some (Surface s) when s.Mapped && obj.ReferenceEquals(s, surf) ->
+                ensureEventCapacity client 36
+                client.SendOffset <- Events.presentationPresented client.SendBuffer client.SendOffset fbId
                             (uint32 (sec >>> 32)) (uint32 (sec &&& 0xFFFFFFFFUL)) nsec 16_666_666u
                             (uint32 (seq >>> 32)) (uint32 (seq &&& 0xFFFFFFFFUL)) 0u
-            | _ -> kept.Add((surf, fbId))   // another client's feedback — leave it
-        client.SendOffset <- offset
+                retireObject client fbId
+            | _ -> kept.Add((surf, fbId))
         state.PresentationFeedbacks <- List.ofSeq kept
 
 // ============================================================================
@@ -4688,16 +5325,16 @@ let sendKeyboardEnter (client: Client) (state: CompositorState) (surface: WlSurf
     match findKeyboardForClient client with
     | Some kb ->
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Seat.KeyboardEvents.enter client.SendBuffer 0 kb.Id serial surface.Id [||]
+        ensureEventCapacity client 20
+        client.SendOffset <- Seat.KeyboardEvents.enter client.SendBuffer client.SendOffset kb.Id serial surface.Id [||]
     | None -> ()
 
     // Also send text_input.enter if client has a text input object
     match findTextInputForClient client with
     | Some ti ->
         ti.FocusedSurface <- Some surface
-        let mutable off = client.SendOffset
-        off <- Events.textInputEnter client.SendBuffer off ti.Id surface.Id
-        client.SendOffset <- off
+        ensureEventCapacity client 12
+        client.SendOffset <- Events.textInputEnter client.SendBuffer client.SendOffset ti.Id surface.Id
     | None -> ()
 
 /// Send keyboard leave event
@@ -4705,16 +5342,16 @@ let sendKeyboardLeave (client: Client) (state: CompositorState) (surface: WlSurf
     match findKeyboardForClient client with
     | Some kb ->
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Seat.KeyboardEvents.leave client.SendBuffer 0 kb.Id serial surface.Id
+        ensureEventCapacity client 16
+        client.SendOffset <- Seat.KeyboardEvents.leave client.SendBuffer client.SendOffset kb.Id serial surface.Id
     | None -> ()
 
     // Also send text_input.leave if client has a text input object
     match findTextInputForClient client with
     | Some ti ->
         ti.FocusedSurface <- None
-        let mutable off = client.SendOffset
-        off <- Events.textInputLeave client.SendBuffer off ti.Id surface.Id
-        client.SendOffset <- off
+        ensureEventCapacity client 12
+        client.SendOffset <- Events.textInputLeave client.SendBuffer client.SendOffset ti.Id surface.Id
     | None -> ()
 
 /// Send keyboard key event to focused client
@@ -4724,7 +5361,8 @@ let sendKeyboardKey (client: Client) (state: CompositorState) (time: uint32) (ke
         let serial = CompositorState.nextSerial state
         // key state: 0 = released, 1 = pressed
         let keyState = if pressed then 1u else 0u
-        client.SendOffset <- Seat.KeyboardEvents.key client.SendBuffer 0 kb.Id serial time keycode keyState
+        ensureEventCapacity client 24
+        client.SendOffset <- Seat.KeyboardEvents.key client.SendBuffer client.SendOffset kb.Id serial time keycode keyState
     | None -> ()
 
 /// Send keyboard modifiers event
@@ -4732,7 +5370,8 @@ let sendKeyboardModifiers (client: Client) (state: CompositorState) (depressed: 
     match findKeyboardForClient client with
     | Some kb ->
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Seat.KeyboardEvents.modifiers client.SendBuffer 0 kb.Id serial depressed latched locked group
+        ensureEventCapacity client 28
+        client.SendOffset <- Seat.KeyboardEvents.modifiers client.SendBuffer client.SendOffset kb.Id serial depressed latched locked group
     | None -> ()
 
 /// Send pointer enter event
@@ -4764,6 +5403,20 @@ let sendPointerMotion (client: Client) (time: uint32) (x: int) (y: int) =
         client.SendOffset <- Seat.PointerEvents.motion client.SendBuffer client.SendOffset ptr.Id time fx fy
     | None -> ()
 
+/// Queue relative motion for the pointer-focused client, on its live resources only.
+let sendRelativePointerMotion (client: Client) (time: uint32) (dx: float) (dy: float) =
+    if not client.RelativePointers.IsEmpty then
+        let timestampUs = uint64 time * 1000UL
+        let hi, lo = uint32 (timestampUs >>> 32), uint32 timestampUs
+        let fx, fy = int (dx * 256.0), int (dy * 256.0)
+        for relative in client.RelativePointers do
+            match client.Objects.TryFind relative.Pointer.Id with
+            | Some (PointerObj pointer) when obj.ReferenceEquals(pointer, relative.Pointer) ->
+                ensureEventCapacity client 32
+                client.SendOffset <-
+                    Events.relativePointerRelativeMotion client.SendBuffer client.SendOffset relative.Id hi lo fx fy fx fy
+            | _ -> ()
+
 /// Send pointer button event
 let sendPointerButton (client: Client) (state: CompositorState) (time: uint32) (button: uint32) (pressed: bool) =
     match findPointerForClient client with
@@ -4776,9 +5429,10 @@ let sendPointerButton (client: Client) (state: CompositorState) (time: uint32) (
 /// Send pointer frame event (groups pointer events)
 let sendPointerFrame (client: Client) =
     match findPointerForClient client with
-    | Some ptr ->
+    | Some ptr when ptr.Version >= 5u ->
+        ensureEventCapacity client 8
         client.SendOffset <- Seat.PointerEvents.frame client.SendBuffer client.SendOffset ptr.Id
-    | None -> ()
+    | _ -> ()
 
 /// Send pointer axis event (scroll)
 /// axisType: 0 = vertical, 1 = horizontal
@@ -4791,7 +5445,8 @@ let sendPointerAxis (client: Client) (time: uint32) (axisType: uint32) (value: i
 
 /// Send xdg_toplevel.close event to request the client closes the window
 let sendToplevelClose (client: Client) (toplevel: XdgToplevel) =
-    client.SendOffset <- Events.xdgToplevelClose client.SendBuffer 0 toplevel.Id
+    ensureEventCapacity client 8
+    client.SendOffset <- Events.xdgToplevelClose client.SendBuffer client.SendOffset toplevel.Id
 
 // ============================================================================
 // Touch Event Functions
@@ -4805,7 +5460,8 @@ let sendTouchDown (client: Client) (state: CompositorState) (surface: WlSurface)
         // Convert to fixed 24.8
         let fx = x <<< 8
         let fy = y <<< 8
-        client.SendOffset <- Seat.TouchEvents.down client.SendBuffer 0 touch.Id serial time surface.Id touchId fx fy
+        ensureEventCapacity client 32
+        client.SendOffset <- Seat.TouchEvents.down client.SendBuffer client.SendOffset touch.Id serial time surface.Id touchId fx fy
     | None -> ()
 
 /// Send touch up event
@@ -4813,7 +5469,8 @@ let sendTouchUp (client: Client) (state: CompositorState) (time: uint32) (touchI
     match findTouchForClient client with
     | Some touch ->
         let serial = CompositorState.nextSerial state
-        client.SendOffset <- Seat.TouchEvents.up client.SendBuffer 0 touch.Id serial time touchId
+        ensureEventCapacity client 20
+        client.SendOffset <- Seat.TouchEvents.up client.SendBuffer client.SendOffset touch.Id serial time touchId
     | None -> ()
 
 /// Send touch motion event
@@ -4823,13 +5480,15 @@ let sendTouchMotion (client: Client) (time: uint32) (touchId: int) (x: int) (y: 
         // Convert to fixed 24.8
         let fx = x <<< 8
         let fy = y <<< 8
-        client.SendOffset <- Seat.TouchEvents.motion client.SendBuffer 0 touch.Id time touchId fx fy
+        ensureEventCapacity client 24
+        client.SendOffset <- Seat.TouchEvents.motion client.SendBuffer client.SendOffset touch.Id time touchId fx fy
     | None -> ()
 
 /// Send touch frame event (groups touch events)
 let sendTouchFrame (client: Client) =
     match findTouchForClient client with
     | Some touch ->
+        ensureEventCapacity client 8
         client.SendOffset <- Seat.TouchEvents.frame client.SendBuffer client.SendOffset touch.Id
     | None -> ()
 
@@ -4837,7 +5496,8 @@ let sendTouchFrame (client: Client) =
 let sendTouchCancel (client: Client) =
     match findTouchForClient client with
     | Some touch ->
-        client.SendOffset <- Seat.TouchEvents.cancel client.SendBuffer 0 touch.Id
+        ensureEventCapacity client 8
+        client.SendOffset <- Seat.TouchEvents.cancel client.SendBuffer client.SendOffset touch.Id
     | None -> ()
 
 // ============================================================================
@@ -4880,6 +5540,8 @@ let processScreencopyFrames (clients: (Client * int * 'a option) list) (state: C
 
                     printfn "[screencopy] Copied %d/%d rows" rowsCopied regionH
                     frame.Ready <- true
+                    releaseBuffer buffer
+                    frame.Buffer <- None
 
                     // Find the owning client by fd and send ready event
                     for (client, _, _) in clients do
@@ -4891,16 +5553,19 @@ let processScreencopyFrames (clients: (Client * int * 'a option) list) (state: C
                             let tvSecHi = uint32 (tvSec >>> 32)
                             let tvSecLo = uint32 tvSec
 
-                            let mutable off = 0
+                            let mutable off = client.SendOffset
                             off <- Events.screencopyFrameFlags client.SendBuffer off frame.Id 0u  // flags = 0 (not y-inverted)
                             off <- Events.screencopyFrameReady client.SendBuffer off frame.Id tvSecHi tvSecLo tvNsec
                             client.SendOffset <- off
                             printfn "[screencopy] Frame %d ready (client fd=%d)" frame.Id client.Fd
                 | _ ->
                     // Unsupported buffer type
+                    frame.Ready <- true
+                    releaseBuffer buffer
+                    frame.Buffer <- None
                     for (client, _, _) in clients do
                         if client.Fd = frame.ClientFd then
-                            client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer 0 frame.Id
+                            client.SendOffset <- Events.screencopyFrameFailed client.SendBuffer client.SendOffset frame.Id
             | None -> ()
 
     // Remove completed frames

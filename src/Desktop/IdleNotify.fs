@@ -19,8 +19,9 @@ let private dispatch (client: Client) (state: CompositorState) (objectId: uint32
         | Some (W.ExtIdleNotifierV1Request.GetIdleNotification(id, timeout, _seat))
         | Some (W.ExtIdleNotifierV1Request.GetInputIdleNotification(id, timeout, _seat)) ->
             client.Objects <- client.Objects.Add(id, IdleNotificationObj { Id = id; Timeout = timeout; Idled = false })
-        | Some W.ExtIdleNotifierV1Request.Destroy | None -> ()
-    | Some (IdleNotificationObj _) -> client.Objects <- client.Objects.Remove(objectId)  // destroy
+        | Some W.ExtIdleNotifierV1Request.Destroy -> retireObject client objectId
+        | None -> ()
+    | Some (IdleNotificationObj _) when opcode = 0us -> retireObject client objectId
     | _ -> ()
 
 /// Per-frame: fire idled/resumed on each notification from the elapsed input-idle time.
