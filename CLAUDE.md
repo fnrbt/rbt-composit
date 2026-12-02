@@ -104,8 +104,9 @@ stage=$(scripts/build-headless-local.sh --stage-only)
 dotnet publish "$stage/rbt-composit/Rbt.Composit.fsproj" -c Release -r linux-x64 --self-contained \
   --artifacts-path "$stage/artifacts" -o "$stage/publish"
 
-# Sync (exclude the native helper - it must be built on target)
+# Sync (exclude the native helper - it must be built on target) and its C source
 rsync -az --exclude '*.pdb' --exclude 'libcomposit_ffmpeg.so' "$stage/publish/" ai:~/composit/
+rsync -az src/Streaming/ffmpeg_helpers.c ai:~/composit/src/
 
 # Recompile native FFmpeg helper on AI server (links against server's libswscale.so.7)
 ssh ai 'cc -shared -o ~/composit/libcomposit_ffmpeg.so -fPIC ~/composit/src/ffmpeg_helpers.c -lavcodec -lavutil -lswscale'
@@ -155,7 +156,8 @@ convert /tmp/composit-screenshot.png -resize 1280x720 -quality 85 /tmp/composit-
 
 ## Architecture
 
-- **Encoder**: H.264, tried in order: NVENC GL-direct (zero-copy from the compositing FBO) → NVENC/CUDA → h264_vaapi (Intel iGPU, via `composit_vaapi_*` helpers in `src/ffmpeg_helpers.c`) → libx264/FFmpeg CPU fallback. `COMPOSIT_ENCODER=nvenc|vaapi|cpu` forces one for testing. All output Annex B.
+- **Projects**: `Rbt.Composit.Core.fsproj` (compositor: Wayland, render, input, DRM/headless backends), `Rbt.Composit.Streaming.fsproj` (in-process remote desktop: encoders, WebSocket/WebRTC/UDP transports, audio, native helper `src/Streaming/ffmpeg_helpers.c` + CUDA kernel, `web/index.html`), `Rbt.Composit.fsproj` (entry exe; references both). The core talks to streaming only through `src/RemoteDesktop.fs` (`IStreamingSink`, `IFrameSource`, `RemoteInput`); `Main.fs` passes `Composit.StreamingHost.create` to `Program.run`. Streaming is on only with `--ws-port N` and/or `--stream-port N`; without them no encoder code runs and FFmpeg/CUDA/libopus are never loaded.
+- **Encoder**: H.264, tried in order: NVENC GL-direct (zero-copy from the compositing FBO) → NVENC/CUDA → h264_vaapi (Intel iGPU, via `composit_vaapi_*` helpers in `src/Streaming/ffmpeg_helpers.c`) → libx264/FFmpeg CPU fallback. `COMPOSIT_ENCODER=nvenc|vaapi|cpu` forces one for testing. All output Annex B.
 - **Display backends**: DRM/KMS with GLES-direct scanout (GBM surface + EGL context shared with the compositing GL backend; first frame mode-sets, then async page flips with completion events on the event loop), falling back to CPU dumb-buffer mode-setting if EGL fails, falling back to headless if no DRM master/connector. `--headless` forces headless.
 - **DRM testing**: `Rbt.Composit --qemu-drm-test` boots an Alpine VM (virtio-gpu, kms_swrast GLES) and verifies real scanout via QMP screendumps in `qemu-work/screenshots/`. In the staged checkout, run `dotnet publish Rbt.Composit.fsproj -c Release -r linux-musl-x64 --self-contained --artifacts-path "$stage/artifacts" -o publish-musl -p:ErrorOnDuplicatePublishOutputFiles=false` first.
 - **Streaming**: WebSocket server on port 9001, binary frames with 6-byte header (type, keyframe flag, timestamp) + NAL data

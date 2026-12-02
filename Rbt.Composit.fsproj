@@ -1,9 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- Rbt.Composit (entry exe / "Session"): the desktop session layer. References
        Rbt.Composit.Core plus our D-Bus + freedesktop libs, owns [<EntryPoint>], and
-       injects the session hook into Core.run. This is the only place D-Bus is
-       referenced. Keeps the native build targets + runtime content so they land
-       in the runnable output. -->
+       injects the session hook and the streaming factory (Rbt.Composit.Streaming)
+       into Core.run. This is the only place freedesktop is referenced. The
+       streaming project carries its native helper, CUDA kernel and web client
+       as content, so they land in this project's output. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -15,21 +16,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="Rbt.Composit.Core.fsproj" />
+    <ProjectReference Include="Rbt.Composit.Streaming.fsproj" />
     <PackageReference Include="Rbt.Freedesktop" Version="0.1.0" />
-  </ItemGroup>
-  <!-- Build CUDA BGRA→NV12 kernel (optional - GPU encoding won't work without it) -->
-  <Target Name="BuildCudaKernel" BeforeTargets="Build">
-    <Exec Command="nvcc -ptx -o $(OutputPath)cuda_bgra_to_nv12.ptx src/cuda_bgra_to_nv12.cu 2&gt;&amp;1 || echo '[build] CUDA kernel not built (install nvidia-cuda-toolkit)'"
-          WorkingDirectory="$(MSBuildProjectDirectory)"
-          IgnoreExitCode="true" />
-  </Target>
-  <!-- Build FFmpeg helper library (optional - streaming won't work without it) -->
-  <Target Name="BuildFFmpegHelper" BeforeTargets="Build">
-    <Exec Command="cc -shared -o $(OutputPath)libcomposit_ffmpeg.so -fPIC src/ffmpeg_helpers.c `pkg-config --cflags libavcodec libswscale 2&gt;/dev/null` -lavcodec -lavutil -lswscale 2&gt;&amp;1 || echo '[build] FFmpeg helper not built (install libavcodec-dev libswscale-dev)'"
-          WorkingDirectory="$(MSBuildProjectDirectory)"
-          IgnoreExitCode="true" />
-  </Target>
-  <ItemGroup>
-    <Content Include="web/index.html" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

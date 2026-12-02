@@ -4,7 +4,7 @@ Native macOS viewer for Composit's direct UDP H.264 stream.
 
 Open `CompositRemote.xcodeproj` on macOS, build the `CompositRemote` target, and connect to the compositor host/port over the VPN.
 
-The client expects the direct UDP protocol from `src/Streaming.fs`:
+The client expects the direct UDP protocol from `src/Streaming/Streaming.fs`:
 
 - video datagrams: 16-byte little-endian fragment header plus H.264 Annex-B payload
 - input datagrams: compact binary mouse/key/scroll messages

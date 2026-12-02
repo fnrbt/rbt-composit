@@ -10,6 +10,7 @@ open System.Net.Sockets
 open System.Security.Cryptography
 open System.Text
 open System.Threading
+open Composit.RemoteDesktop
 open Composit.Streaming
 
 // ============================================================================

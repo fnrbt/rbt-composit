@@ -13,7 +13,7 @@ WORKDIR /src/rbt-composit
 
 # Build the C helper and the .NET app
 RUN --mount=type=secret,id=nuget_config,target=/root/.nuget/NuGet/NuGet.Config,required=true \
-    cc -shared -o libcomposit_ffmpeg.so -fPIC src/ffmpeg_helpers.c \
+    cc -shared -o libcomposit_ffmpeg.so -fPIC src/Streaming/ffmpeg_helpers.c \
         -lavcodec -lavutil -lswscale && \
     dotnet publish Rbt.Composit.fsproj -c Release --artifacts-path /build -o /app/publish && \
     cp libcomposit_ffmpeg.so /app/publish/

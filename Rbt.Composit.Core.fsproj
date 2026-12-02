@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- Seat ownership uses Rbt.Dbus. Desktop services use Rbt.Freedesktop only
-       in the entry executable and attach through Composit.Desktop.Ports. -->
+       in the entry executable and attach through Composit.Desktop.Ports.
+       Remote-desktop streaming (encoders, transports, audio) lives in
+       Rbt.Composit.Streaming and attaches through Composit.RemoteDesktop. -->
   <ItemGroup>
     <Content Include="assets/noto-sans/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
@@ -31,6 +33,7 @@
     <Compile Include="src/Applets/Tray.fs" />
     <Compile Include="src/Applets/Config.fs" />
     <Compile Include="src/Desktop/Ports.fs" />
+    <Compile Include="src/RemoteDesktop.fs" />
     <Compile Include="src/Xdg/Dirs.fs" />
     <Compile Include="src/Xdg/Mime.fs" />
     <Compile Include="src/Xdg/DesktopEntry.fs" />
@@ -54,19 +57,11 @@
     <Compile Include="src/PresentationBarrier.fs" />
     <Compile Include="src/LoopMailbox.fs" />
     <Compile Include="src/TestControl.fs" />
-    <Compile Include="src/CudaInterop.fs" />
-    <Compile Include="src/Encoder.fs" />
-    <Compile Include="src/VaapiEncoder.fs" />
-    <Compile Include="src/NvencEncoder.fs" />
-    <Compile Include="src/Streaming.fs" />
-    <Compile Include="src/WebSocketServer.fs" />
-    <Compile Include="src/WebRtc.fs" />
     <Compile Include="qemu-test/Qmp.fs" />
     <Compile Include="qemu-test/QemuTest.fs" />
     <Compile Include="src/Wm/Wm2Menu.fs" />
     <Compile Include="src/Xwayland.fs" />
     <Compile Include="src/XwaylandWm.fs" />
-    <Compile Include="src/AudioCapture.fs" />
     <Compile Include="src/FileDrop.fs" />
     <Compile Include="src/WaylandTransport.fs" />
     <Compile Include="src/Program.fs" />
@@ -77,6 +72,5 @@
     <PackageReference Include="Rbt.Wayland" Version="0.1.0" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
     <PackageReference Include="Rbt.Wisp" Version="0.2.6-tk86.2" />
-    <PackageReference Include="Sfu.Hosting" Version="0.1.1" />
   </ItemGroup>
 </Project>

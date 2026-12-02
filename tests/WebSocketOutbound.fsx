@@ -1,6 +1,7 @@
-#load "../src/Encoder.fs"
-#load "../src/Streaming.fs"
-#load "../src/WebSocketServer.fs"
+#load "../src/RemoteDesktop.fs"
+#load "../src/Streaming/Encoder.fs"
+#load "../src/Streaming/Streaming.fs"
+#load "../src/Streaming/WebSocketServer.fs"
 
 open System
 open System.IO

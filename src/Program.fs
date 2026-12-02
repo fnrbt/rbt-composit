@@ -147,21 +147,10 @@ type Server = {
     /// Auto-placement offset for new windows
     mutable NextPlacementX: int
     mutable NextPlacementY: int
-    /// Video encoder (for streaming) — GPU (NVENC) or CPU (FFmpeg) backend
-    mutable Encoder: EncoderBackend option
-    /// WebSocket server (for remote desktop)
-    mutable WsServer: Composit.WebSocketServer.WsServer option
-    /// Direct UDP streaming server (for native remote desktop clients)
-    mutable StreamServer: Composit.Streaming.StreamingServer option
-    /// WebRTC video sender (browser viewers; signaling rides the WsServer)
-    mutable WebRtcSender: Composit.WebRtcSender option
+    /// Remote-desktop streaming (encoder + WebSocket/WebRTC/UDP transports),
+    /// supplied by the entry point's StreamingFactory; None when not streaming.
+    mutable Streaming: Composit.RemoteDesktop.IStreamingSink option
 }
-
-and EncoderBackend =
-    | GlNvenc of Composit.NvencEncoder.GlNvencPipeline
-    | GpuNvenc of Composit.NvencEncoder.GpuEncoderPipeline
-    | IntelVaapi of Composit.VaapiEncoder.VaapiEncoder
-    | CpuFfmpeg of Composit.Encoder.VideoEncoder
 
 /// Ask the main loop to composite a frame. Everything that changes what is on
 /// screen (input, focus/stacking, workspace and theme switches, menus, the lock
@@ -2476,15 +2465,6 @@ let private renderDecorationFixture (argv: string[]) =
         System.IO.Directory.CreateDirectory(dir) |> ignore
     saveRendererFramebufferAsPpm outputPath fb
 
-/// Track last cursor shape sent to web clients (avoids redundant messages)
-let mutable private lastSentCursorShape = 255uy
-/// Signature of the last cursor IMAGE sent (buffer id + size + hotspot); "" when shape-mode.
-let mutable private lastCursorSig = ""
-/// Unix-ms of the last video frame encoded+sent — caps the stream to ~60fps. The render
-/// loop runs much faster (>150Hz); sending every iteration floods the browser's WebCodecs
-/// decoder (1080p H.264 can't keep up) and backs it up to ~1fps.
-let mutable private lastVideoSendMs = 0L
-
 /// Extract a cursor surface's pixels as tightly-packed RGBA (from wl_shm BGRA/premult).
 let private cursorRgba (buf: WlBuffer) : byte[] option =
     let w, h = buf.Width, buf.Height
@@ -2849,8 +2829,8 @@ let private buildDesktopSceneGraph (server: Server) (width: int) (height: int) =
     let cursorNodes =
         // Web viewers draw the cursor client-side, so composite it only when
         // pixels go to a real display (DRM) or nothing streams at all.
-        match server.WsServer with
-        | Some _ when server.DrmBackend.IsNone -> []
+        match server.Streaming with
+        | Some sink when sink.ServesWebViewers && server.DrmBackend.IsNone -> []
         | _ ->
             match server.CompositorState.Cursor.Surface with
             | Some cursorSurface when cursorSurface.Current.Buffer.IsSome ->
@@ -3014,42 +2994,26 @@ let private renderDesktopSceneGraph (ctx: DrawContext) (server: Server) (graph: 
     drawToasts ctx server
 
 let private syncRemoteCursorPresentation (server: Server) =
-    match server.WsServer with
-    | Some ws ->
+    match server.Streaming with
+    | Some sink when sink.ServesWebViewers ->
         let st = server.CompositorState
-        let wrtc = server.WebRtcSender
-        let wrtcResend = match wrtc with Some s -> s.ConsumeCursorResend() | None -> false
-        if ws.ConsumeCursorResend() || wrtcResend then lastSentCursorShape <- 254uy; lastCursorSig <- ""
-        let sendShape (b: byte) =
-            if b <> lastSentCursorShape then
-                ws.SendCursorShape(b)
-                wrtc |> Option.iter (fun s -> s.SendCursorShape(b))
-                lastSentCursorShape <- b; lastCursorSig <- ""
-        match server.Wm2CursorOverride with
-        | Some shape -> sendShape shape
-        | None ->
-            if st.CursorHidden then sendShape 0uy
-            else
-                match st.Cursor.Surface with
-                | Some surf when surf.Current.Buffer.IsSome ->
-                    let buf = surf.Current.Buffer.Value
-                    match cursorRgba buf with
-                    | Some rgba ->
-                        // Dedup on the actual pixels, not buf.Id: object ids are per-client (so
-                        // they collide when moving between windows) and get reused for in-place
-                        // cursor redraws - a content-blind key silently drops those changes.
-                        let mutable h = 2166136261u
-                        for b in rgba do h <- (h ^^^ uint32 b) * 16777619u
-                        let sg = sprintf "%dx%d:%d,%d:%08x" buf.Width buf.Height st.Cursor.HotspotX st.Cursor.HotspotY h
-                        if sg <> lastCursorSig then
-                            ws.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
-                            wrtc |> Option.iter (fun s -> s.SendCursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba))
-                            lastCursorSig <- sg
-                            lastSentCursorShape <- 254uy
-                    | None -> sendShape 1uy
-                | _ ->
-                    sendShape (match st.CurrentCursorShape with Some s -> byte s | None -> 1uy)
-    | None -> ()
+        let cursor =
+            match server.Wm2CursorOverride with
+            | Some shape -> Composit.RemoteDesktop.CursorShape shape
+            | None ->
+                if st.CursorHidden then Composit.RemoteDesktop.CursorShape 0uy
+                else
+                    match st.Cursor.Surface with
+                    | Some surf when surf.Current.Buffer.IsSome ->
+                        let buf = surf.Current.Buffer.Value
+                        match cursorRgba buf with
+                        | Some rgba ->
+                            Composit.RemoteDesktop.CursorImage(buf.Width, buf.Height, st.Cursor.HotspotX, st.Cursor.HotspotY, rgba)
+                        | None -> Composit.RemoteDesktop.CursorShape 1uy
+                    | _ ->
+                        Composit.RemoteDesktop.CursorShape (match st.CurrentCursorShape with Some s -> byte s | None -> 1uy)
+        sink.UpdateCursor cursor
+    | _ -> ()
 
 /// Render entire scene to a DrawContext
 let renderDesktopScene (ctx: DrawContext) (server: Server) (width: int) (height: int) =
@@ -4245,8 +4209,8 @@ let private clampPointer (server: Server) x y =
 
 let private warpPointer (server: Server) x y =
     clampPointer server x y
-    match server.WsServer with
-    | Some ws -> ws.SendPointerWarp(int server.PointerX, int server.PointerY)
+    match server.Streaming with
+    | Some sink -> sink.PointerWarped(int server.PointerX, int server.PointerY)
     | None -> ()
 
 let private sceneWindowGeometry (sw: SceneWindow) =
@@ -4719,11 +4683,7 @@ let renderFrame (server: Server) =
 
     | None ->
         // Headless mode - render to software buffer (skip readback if GPU NVENC will grab texture directly)
-        let skipReadback =
-            match server.Encoder with
-            | Some (GlNvenc _) -> true
-            | Some (GpuNvenc p) -> p.GlResource.IsSome
-            | _ -> false
+        let skipReadback = server.Streaming |> Option.exists (fun sink -> sink.EncodesFromGpu)
         renderToHeadless server skipReadback
         server.LockPresentation.Submit(0u, contents)
         completePresentation server 0u
@@ -5234,39 +5194,6 @@ let rec handleInputEvent (server: Server) (evt: InputEvent) =
             sendTouchCancel client
             flushClient client
 
-/// Process remote input messages from web or native remote desktop clients.
-/// Dispose the current encoder and recreate it at (w, h) — same backend type —
-/// then re-wire WebRTC bitrate/keyframe control to the new instance. Best-effort.
-let private recreateEncoder (server: Server) (w: int) (h: int) =
-    let kind = server.Encoder
-    (match kind with
-     | Some (GpuNvenc p) -> (try Composit.NvencEncoder.destroyGpuPipeline p with _ -> ())
-     | Some (IntelVaapi e) -> (try (e :> System.IDisposable).Dispose() with _ -> ())
-     | Some (CpuFfmpeg e) -> (try (e :> System.IDisposable).Dispose() with _ -> ())
-     | Some (GlNvenc _) | None -> ())   // GlNvenc reads the GL FBO texture; recreate below
-    let newEnc =
-        match kind with
-        | Some (GlNvenc _) ->
-            (match gpuBackend with
-             | Some gpu -> (try Some (GlNvenc(Composit.NvencEncoder.createGlNvencPipeline w h 10_000_000 (gpu.GetFlippedTexture()))) with ex -> printfn "[resize] GL-NVENC recreate failed: %s" ex.Message; None)
-             | None -> None)
-        | Some (GpuNvenc _) -> (try Some (GpuNvenc(Composit.NvencEncoder.createGpuPipeline w h 10_000_000)) with _ -> None)
-        | Some (IntelVaapi _) -> Composit.VaapiEncoder.tryCreate w h 10_000_000L |> Option.map IntelVaapi
-        | Some (CpuFfmpeg _) -> (try Some (CpuFfmpeg(new Composit.Encoder.VideoEncoder(w, h, 10_000_000L, false))) with _ -> None)
-        | None -> None
-    server.Encoder <- newEnc
-    match server.WebRtcSender, newEnc with
-    | Some sender, Some enc ->
-        let setBitrate, reqKeyframe =
-            match enc with
-            | GlNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
-            | GpuNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
-            | IntelVaapi e -> (fun bps -> e.SetBitrate bps), (fun () -> e.RequestKeyframe())
-            | CpuFfmpeg e -> (fun (_: int) -> ()), (fun () -> e.RequestKeyframe())
-        sender.SetBitrate <- setBitrate
-        sender.RequestKeyframe <- reqKeyframe
-    | _ -> ()
-
 /// Resize the virtual output to (w, h): render target, GL backend, encoder, and
 /// re-emit the advertised wl_output mode so clients relayout. Drives "dynamic
 /// resolution" (client picks its viewport size).
@@ -5277,9 +5204,7 @@ let resizeOutput (server: Server) (newW: int) (newH: int) (beforeOutputEvents: u
         match gpuBackend with
         | Some gpu ->
             gpu.Backend.Init server.ScreenWidth server.ScreenHeight
-            match server.Encoder with
-            | Some (GlNvenc p) -> Composit.NvencEncoder.destroyGlNvencPipeline p
-            | _ -> ()
+            server.Streaming |> Option.iter (fun sink -> sink.BeginOutputResize())
             let destroyAddress = Composit.Egl.procAddress "eglDestroyImageKHR"
             let destroyImage =
                 if destroyAddress = 0n then None
@@ -5309,24 +5234,25 @@ let resizeOutput (server: Server) (newW: int) (newH: int) (beforeOutputEvents: u
         fbNeedsReadback <- false
         Composit.Libinput.screenW <- w
         Composit.Libinput.screenH <- h
-        recreateEncoder server w h
+        server.Streaming |> Option.iter (fun sink -> sink.OutputResized(w, h))
         beforeOutputEvents ()
         Composit.Compositor.resizeOutputGeometry server.CompositorState w h
         for (client, _, _) in server.Clients do flushClient client
         match server.PanelWindow with Some p -> p.Width <- w; p.NeedsRedraw <- true | None -> ()
         requestFrame server
 
-let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessage list) =
+/// Process remote input messages from web or native remote desktop clients.
+let processRemoteInput (server: Server) (messages: Composit.RemoteDesktop.RemoteInput list) =
     if messages.IsEmpty then ()
     elif server.CompositorState.SessionLock.IsSome then
         for msg in messages do
             let time = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
             match msg with
-            | Composit.Streaming.KeyDown key -> dispatchKey server time key true
-            | Composit.Streaming.KeyUp key -> dispatchKey server time key false
-            | Composit.Streaming.MouseMove(x, y) -> handleInputEvent server (PointerMotionAbsolute { TimeMs = time; X = float x; Y = float y })
-            | Composit.Streaming.MouseButton(button, pressed) -> handleInputEvent server (PointerButton { TimeMs = time; Button = uint32 (0x10F + button); State = if pressed then ButtonState.Pressed else ButtonState.Released })
-            | Composit.Streaming.Scroll(dx, dy) -> handleInputEvent server (PointerScroll { TimeMs = time; Vertical = Some (float dy * 1.5); Horizontal = Some (float dx * 1.5); VerticalDiscrete = None; HorizontalDiscrete = None })
+            | Composit.RemoteDesktop.RemoteInput.KeyDown key -> dispatchKey server time key true
+            | Composit.RemoteDesktop.RemoteInput.KeyUp key -> dispatchKey server time key false
+            | Composit.RemoteDesktop.RemoteInput.MouseMove(x, y) -> handleInputEvent server (PointerMotionAbsolute { TimeMs = time; X = float x; Y = float y })
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) -> handleInputEvent server (PointerButton { TimeMs = time; Button = uint32 (0x10F + button); State = if pressed then ButtonState.Pressed else ButtonState.Released })
+            | Composit.RemoteDesktop.RemoteInput.Scroll(dx, dy) -> handleInputEvent server (PointerScroll { TimeMs = time; Vertical = Some (float dy * 1.5); Horizontal = Some (float dx * 1.5); VerticalDiscrete = None; HorizontalDiscrete = None })
             | _ -> ()
     else
         markInput server
@@ -5336,34 +5262,34 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
             // Builtin lock curtain: swallow every remote message except keystrokes
             // (which flow to dispatchKey so the PIN/unlock can be entered).
             | m when Composit.Applets.LockScreen.Locked
-                     && (match m with Composit.Streaming.KeyDown _ | Composit.Streaming.KeyUp _ -> false | _ -> true) -> ()
-            | Composit.Streaming.SetClipboard text ->
+                     && (match m with Composit.RemoteDesktop.RemoteInput.KeyDown _ | Composit.RemoteDesktop.RemoteInput.KeyUp _ -> false | _ -> true) -> ()
+            | Composit.RemoteDesktop.RemoteInput.SetClipboard text ->
                 // browser→desktop: make browser-copied text the Wayland selection
                 DataExchange.setExternalClipboard server.CompositorState text
                 flushClients server.CompositorState.Clients
-            | Composit.Streaming.SetResolution(w, h) ->
+            | Composit.RemoteDesktop.RemoteInput.SetResolution(w, h) ->
                 // dynamic resolution: the client's viewport drives the output size
                 resizeOutput server w h ignore
-            | Composit.Streaming.FileBegin(id, name, size) -> Composit.FileDrop.fileBegin id name size
-            | Composit.Streaming.FileChunk(id, bytes) -> Composit.FileDrop.fileChunk id bytes
-            | Composit.Streaming.FileEnd id -> Composit.FileDrop.fileEnd id
-            | Composit.Streaming.MouseMove(x, y) when DataExchange.isDragGrabbing server.CompositorState ->
+            | Composit.RemoteDesktop.RemoteInput.FileBegin(id, name, size) -> Composit.FileDrop.fileBegin id name size
+            | Composit.RemoteDesktop.RemoteInput.FileChunk(id, bytes) -> Composit.FileDrop.fileChunk id bytes
+            | Composit.RemoteDesktop.RemoteInput.FileEnd id -> Composit.FileDrop.fileEnd id
+            | Composit.RemoteDesktop.RemoteInput.MouseMove(x, y) when DataExchange.isDragGrabbing server.CompositorState ->
                 // Drag in progress: move the pointer and route to the data device.
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
                 DataExchange.dragMotion server.CompositorState (dragTargetUnderPointer server) time |> flushClients
 
-            | Composit.Streaming.MouseButton(button, pressed) when DataExchange.isDragGrabbing server.CompositorState
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) when DataExchange.isDragGrabbing server.CompositorState
                                                                    && not pressed
                                                                    && uint32 (0x10F + button) = 0x110u ->
                 // Left button released during a drag → perform the drop.
                 DataExchange.dragDrop server.CompositorState time |> flushClients
 
-            | Composit.Streaming.MouseMove(x, y) when server.Wm2Menu.IsSome ->
+            | Composit.RemoteDesktop.RemoteInput.MouseMove(x, y) when server.Wm2Menu.IsSome ->
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
 
-            | Composit.Streaming.MouseMove(x, y) ->
+            | Composit.RemoteDesktop.RemoteInput.MouseMove(x, y) ->
                 // Set absolute pointer position
                 server.PointerX <- max 0.0 (min (float (server.ScreenWidth - 1)) (float x))
                 server.PointerY <- max 0.0 (min (float (server.ScreenHeight - 1)) (float y))
@@ -5411,19 +5337,19 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     flushClient client
                 | None -> ()
 
-            | Composit.Streaming.MouseButton(button, pressed) when wm2HandleButtonGrabButton server (uint32 (0x10F + button)) pressed ->
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) when wm2HandleButtonGrabButton server (uint32 (0x10F + button)) pressed ->
                 ()
 
-            | Composit.Streaming.MouseButton(button, pressed) when wm2HandleOpenMenuButton server (uint32 (0x10F + button)) pressed ->
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) when wm2HandleOpenMenuButton server (uint32 (0x10F + button)) pressed ->
                 ()
 
-            | Composit.Streaming.MouseButton(button, pressed) when uint32 (0x10F + button) = 0x111u && isWm2Theme() ->
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) when uint32 (0x10F + button) = 0x111u && isWm2Theme() ->
                 wm2HandleRightButton server pressed |> ignore
 
-            | Composit.Streaming.MouseButton(button, true) when button = 2 && dispatchAppContextMenu server ->
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, true) when button = 2 && dispatchAppContextMenu server ->
                 ()
 
-            | Composit.Streaming.MouseButton(button, pressed) ->
+            | Composit.RemoteDesktop.RemoteInput.MouseButton(button, pressed) ->
                 // Map web client button codes to evdev: 1→BTN_LEFT(0x110), 2→BTN_RIGHT(0x111), 3→BTN_MIDDLE(0x112)
                 let evdevButton = uint32 (0x10F + button)
 
@@ -5522,13 +5448,13 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                         if pressed && isWm2Theme() && evdevButton = 0x110u then
                             wm2OpenRootMenu server px py
 
-            | Composit.Streaming.KeyDown scancode ->
+            | Composit.RemoteDesktop.RemoteInput.KeyDown scancode ->
                 dispatchKey server time scancode true
 
-            | Composit.Streaming.KeyUp scancode ->
+            | Composit.RemoteDesktop.RemoteInput.KeyUp scancode ->
                 dispatchKey server time scancode false
 
-            | Composit.Streaming.Scroll(dx, dy) ->
+            | Composit.RemoteDesktop.RemoteInput.Scroll(dx, dy) ->
                 if scrollAppAtPointer server (float (-dy) * 15.0) then () else
                 match server.CompositorState.PointerFocusedSurface with
                 | Some surface ->
@@ -5547,16 +5473,9 @@ let processRemoteInput (server: Server) (messages: Composit.Streaming.InputMessa
                     | None -> ()
                 | None -> ()
 
-let processWsInput (server: Server) =
-    match server.WsServer with
-    | Some ws -> processRemoteInput server (ws.PollInput())
-    | None -> ()
-
-let processStreamInput (server: Server) =
-    match server.StreamServer with
-    | Some stream ->
-        processRemoteInput server (stream.PollInput())
-        stream.PruneClients()
+let processStreamingInput (server: Server) =
+    match server.Streaming with
+    | Some sink -> processRemoteInput server (sink.PollInput())
     | None -> ()
 
 /// Remove a client and clean up its event source and protocol objects
@@ -5708,9 +5627,19 @@ let handleNewClient (server: Server) (clientFd: int) =
         printfn "[server] client fd=%d is Xwayland (pid %d)" clientFd p.Id
     | _ -> ()
 
-/// Compositor entry. `sessionInit` is invoked once the io_uring event loop
-/// exists, letting the (D-Bus-aware) Session layer hook in without the core
-/// ever referencing D-Bus. Standalone callers pass `ignore`.
+/// The compositor output as remote-desktop encoders see it.
+let private streamingFrameSource (server: Server) =
+    { new Composit.RemoteDesktop.IFrameSource with
+        member _.Width = server.ScreenWidth
+        member _.Height = server.ScreenHeight
+        member _.FrameCount = server.FrameCount
+        member _.AcquireGlTexture() =
+            // Blits the main FBO into the Y-flipped texture NVENC reads (GL FBOs are bottom-up).
+            gpuBackend |> Option.map (fun gpu -> gpu.GetFlippedTexture())
+        member _.AcquireCpuFrame() =
+            readbackIfNeeded server  // GL render modes leave the frame in the FBO
+            server.HeadlessFramebuffer }
+
 module private Caps =
     [<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
     extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
@@ -5728,7 +5657,14 @@ module private Caps =
                 printfn "[init] prctl(PR_CAP_AMBIENT_CLEAR_ALL) failed (errno %d)" (System.Runtime.InteropServices.Marshal.GetLastWin32Error())
         with ex -> printfn "[init] could not clear ambient capabilities: %s" ex.Message
 
-let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop -> unit) =
+/// Compositor entry. `sessionInit` is invoked once the io_uring event loop
+/// exists, letting the (D-Bus-aware) Session layer hook in without the core
+/// ever referencing D-Bus. Standalone callers pass `ignore`.
+/// `streaming` creates the remote-desktop sink (Rbt.Composit.Streaming's
+/// StreamingHost.create) when the command line enables it; callers without
+/// streaming pass Composit.RemoteDesktop.disabled.
+let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop -> unit)
+        (streaming: Composit.RemoteDesktop.StreamingFactory) =
     Caps.dropAmbient ()
     printfn "==================================="
     printfn "  Rbt.Composit - F# Wayland Compositor"
@@ -5817,13 +5753,6 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
             printfn "[init] Theme set to %s" theme.Name
         | None ->
             printfn "[init] Unknown theme '%s'; keeping default" name)
-    let softwareEncode = argv |> Array.contains "--software-encode"
-    let wsPort =
-        argv |> Array.tryFindIndex ((=) "--ws-port")
-        |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
-    let streamPort =
-        argv |> Array.tryFindIndex ((=) "--stream-port")
-        |> Option.bind (fun i -> if i + 1 < argv.Length then Some (int argv.[i + 1]) else None)
 
     try
         // Create event loop
@@ -6047,10 +5976,7 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
             FocusedWindow = None
             NextPlacementX = 100
             NextPlacementY = 100
-            Encoder = None
-            WsServer = None
-            StreamServer = None
-            WebRtcSender = None
+            Streaming = None
         }
         Wisp.Layout.Scheduler.requestFrame <- ignore
         Composit.Applets.Toasts.onActiveChanged <- fun () ->
@@ -6294,8 +6220,8 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         // Push captured selection text to web clients (desktop→browser clipboard).
         DataExchange.onClipboardText <- fun text ->
             printfn "[clipboard] → browser (%d chars): %s" text.Length (text.Substring(0, min 60 text.Length))
-            match server.WsServer with
-            | Some ws -> ws.SendClipboard text
+            match server.Streaming with
+            | Some sink -> sink.ClipboardChanged text
             | None -> ()
 
         // Let the session's portal Screenshot backend capture our framebuffer.
@@ -6313,135 +6239,10 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         // pass `ignore`.
         sessionInit loop
 
-        // Initialize video encoder and WebSocket server if streaming is requested
-        match wsPort with
-        | Some port ->
-            try
-                let webHtmlPath = System.IO.Path.Combine(AppContext.BaseDirectory, "web", "index.html")
-                let webContent =
-                    if System.IO.File.Exists(webHtmlPath) then
-                        System.IO.File.ReadAllText(webHtmlPath)
-                    else
-                        printfn "[ws] WARNING: web/index.html not found at %s" webHtmlPath
-                        "<html><body>Composit - no web client found</body></html>"
-                let ws = Composit.WebSocketServer.WsServer(port, webContent)
-                ws.Start()
-                server.WsServer <- Some ws
-                printfn "[init] WebSocket server on port %d" port
-
-                // WebRTC sender: media on UDP (COMPOSIT_WEBRTC_PORT, default 29951),
-                // signaling over this same WS. Encoder hooks are wired below once the
-                // pipeline exists. COMPOSIT_PUBLIC_IP is advertised for off-LAN viewers.
-                try
-                    let webrtcPort =
-                        match System.Environment.GetEnvironmentVariable("COMPOSIT_WEBRTC_PORT") with
-                        | null | "" -> 29951
-                        | s -> match System.Int32.TryParse s with | true, v -> v | _ -> 29951
-                    let publicIp =
-                        match System.Environment.GetEnvironmentVariable("COMPOSIT_PUBLIC_IP") with
-                        | null | "" -> None
-                        | s -> Some s
-                    let sender =
-                        match System.Environment.GetEnvironmentVariable("COMPOSIT_WEBRTC_IP") with
-                        | null | "" -> Composit.WebRtcSender(webrtcPort, publicIp)
-                        | ip -> Composit.WebRtcSender(webrtcPort, publicIp, ip)
-                    sender.Start()
-                    ws.OnSignal <- sender.HandleSignal          // WS signaling (legacy/fallback)
-                    ws.OnWhep <- sender.HandleOfferSdp           // WHEP signaling (no-WS path)
-                    sender.OnInput <- ws.InjectInput             // viewer input via DataChannel
-                    server.WebRtcSender <- Some sender
-                    printfn "[init] WebRTC sender on UDP port %d" webrtcPort
-                    // Desktop audio → Opus → WebRTC audio track (opt-in). Capture+
-                    // encode is validated; delivery needs the SDP audio m-line.
-                    if argv |> Array.contains "--audio" then
-                        Composit.AudioCapture.start (fun opus -> sender.SendAudioFrame opus) |> ignore
-                with ex ->
-                    printfn "[init] Failed to start WebRTC sender: %s" ex.Message
-            with ex ->
-                printfn "[init] Failed to start WebSocket server: %s" ex.Message
-        | None -> ()
-
-        match streamPort with
-        | Some port ->
-            try
-                let stream = Composit.Streaming.StreamingServer(port)
-                stream.Start()
-                server.StreamServer <- Some stream
-                printfn "[init] Direct UDP stream server on port %d" port
-            with ex ->
-                printfn "[init] Failed to start direct UDP stream server: %s" ex.Message
-        | None -> ()
-
-        if wsPort.IsSome || streamPort.IsSome then
-            if softwareEncode then
-                // Force CPU FFmpeg encoder (--software-encode flag)
-                try
-                    let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 10_000_000L, true)
-                    server.Encoder <- Some (CpuFfmpeg encoder)
-                    printfn "[init] CPU encoder (FFmpeg, software-only) initialized (%dx%d)" screenW screenH
-                with ex ->
-                    printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
-            else
-                // Try encoders in order: GL-direct NVENC (zero-copy) → CUDA NVENC → VAAPI → CPU FFmpeg.
-                // COMPOSIT_ENCODER=nvenc|vaapi|cpu skips the others (testing/override).
-                let preferredEncoder =
-                    match System.Environment.GetEnvironmentVariable("COMPOSIT_ENCODER") with
-                    | null -> ""
-                    | s -> s.ToLowerInvariant()
-                let allowed name = preferredEncoder = "" || preferredEncoder = name
-                let mutable encoderSet = false
-                // 1. Try GL-direct NVENC (zero-copy, no CUDA)
-                match (if allowed "nvenc" then gpuBackend else None) with
-                | Some gpu ->
-                    try
-                        // Register the Y-flipped texture (GL FBO is bottom-up, NVENC reads top-down)
-                        let texId = gpu.GetFlippedTexture()
-                        let pipeline = Composit.NvencEncoder.createGlNvencPipeline screenW screenH 10_000_000 texId
-                        server.Encoder <- Some (GlNvenc pipeline)
-                        encoderSet <- true
-                        printfn "[init] GL-direct NVENC encoder initialized (zero-copy, %dx%d)" screenW screenH
-                    with ex ->
-                        printfn "[init] GL-direct NVENC unavailable: %s, trying CUDA path..." ex.Message
-                | None -> ()
-                // 2. Fall back to CUDA NVENC
-                if not encoderSet && allowed "nvenc" then
-                    try
-                        let pipeline = Composit.NvencEncoder.createGpuPipeline screenW screenH 10_000_000
-                        server.Encoder <- Some (GpuNvenc pipeline)
-                        encoderSet <- true
-                        printfn "[init] GPU encoder (NVENC/CUDA) initialized (%dx%d)" screenW screenH
-                    with ex ->
-                        printfn "[init] NVENC unavailable: %s, trying FFmpeg..." ex.Message
-                // 3. Try Intel VAAPI (hardware H.264 on the iGPU)
-                if not encoderSet && allowed "vaapi" then
-                    match Composit.VaapiEncoder.tryCreate screenW screenH 10_000_000L with
-                    | Some encoder ->
-                        server.Encoder <- Some (IntelVaapi encoder)
-                        encoderSet <- true
-                        printfn "[init] Intel VAAPI encoder initialized (%dx%d)" screenW screenH
-                    | None ->
-                        printfn "[init] VAAPI unavailable, trying CPU FFmpeg..."
-                // 4. Fall back to CPU FFmpeg
-                if not encoderSet then
-                    try
-                        let encoder = new Composit.Encoder.VideoEncoder(screenW, screenH, 10_000_000L, false)
-                        server.Encoder <- Some (CpuFfmpeg encoder)
-                        printfn "[init] CPU encoder (FFmpeg) initialized (%dx%d)" screenW screenH
-                    with ex ->
-                        printfn "[init] Failed to initialize encoder: %s (streaming will be disabled)" ex.Message
-
-        // Wire WebRTC congestion control + keyframe requests to the live encoder.
-        match server.WebRtcSender, server.Encoder with
-        | Some sender, Some enc ->
-            let setBitrate, reqKeyframe =
-                match enc with
-                | GlNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
-                | GpuNvenc p -> (fun bps -> p.Encoder.SetBitrate bps), (fun () -> p.Encoder.RequestKeyframe())
-                | IntelVaapi e -> (fun bps -> e.SetBitrate bps), (fun () -> e.RequestKeyframe())
-                | CpuFfmpeg e -> (fun (_: int) -> ()), (fun () -> e.RequestKeyframe())
-            sender.SetBitrate <- setBitrate
-            sender.RequestKeyframe <- reqKeyframe
-        | _ -> ()
+        // Remote-desktop streaming, if the command line asks for it (the
+        // factory reads its own switches and returns None otherwise, before any
+        // encoder or native library is touched).
+        server.Streaming <- streaming { Argv = argv; Frames = streamingFrameSource server }
 
         // Start test control server if requested
         let testControlServer =
@@ -6690,15 +6491,8 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         match testControlPort with
         | Some port -> printfn "[compositor] Test control server on port %d" port
         | None -> ()
-        match wsPort with
-        | Some port ->
-            printfn "[compositor] WebSocket server on port %d" port
-            match server.Encoder with
-            | Some (GlNvenc _) -> printfn "[compositor] Video encoder: NVENC (GL-direct, zero-copy)"
-            | Some (GpuNvenc _) -> printfn "[compositor] Video encoder: NVENC (CUDA)"
-            | Some (IntelVaapi enc) -> printfn "[compositor] Video encoder: h264_vaapi (Intel, %s)" enc.Device
-            | Some (CpuFfmpeg enc) -> printfn "[compositor] Video encoder: %s (CPU)" enc.CodecName
-            | None -> ()
+        match server.Streaming with
+        | Some sink -> for line in sink.Summary do printfn "[compositor] %s" line
         | None -> ()
         printfn "[compositor] Press Ctrl+C to exit"
         printfn ""
@@ -6795,15 +6589,12 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         // A viewer needs encoder timestamps/keyframes even for a static desktop;
         // it does not need us to composite that desktop again.
         let mutable streamDue = false
-        let mutable bitmapSentAt = 0L
-        if server.WsServer.IsSome || server.StreamServer.IsSome || server.WebRtcSender.IsSome then
+        match server.Streaming with
+        | Some sink ->
             loop.AddTimer(16, fun () ->
-                let hasConsumer =
-                    (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
-                    (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
-                    (server.WsServer |> Option.exists (fun w -> w.HasClients))
-                streamDue <- hasConsumer
+                streamDue <- sink.HasConsumer
                 true) |> ignore
+        | None -> ()
 
         // Main loop
         let mutable screenshotSaved = false
@@ -6850,8 +6641,7 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
             reconcileDesktop server
 
             // Process remote desktop input
-            processWsInput server
-            processStreamInput server
+            processStreamingInput server
 
 
             // Requests retain the originating toplevel, not its client-local wire id.
@@ -6916,7 +6706,7 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
                 Composit.Applets.SystemState.Resolution.Value <- (server.ScreenWidth, server.ScreenHeight)
                 Composit.Applets.SystemState.DisplayMode.Value <-
                     if server.UseDrm then "DRM display"
-                    elif server.WsServer.IsSome then "Streaming"
+                    elif server.Streaming |> Option.exists (fun sink -> sink.ServesWebViewers) then "Streaming"
                     else "Headless"
 
             collectDamage server
@@ -6945,106 +6735,13 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
 
             let feedViewer = streamDue || renderedThisIteration
             streamDue <- false
-            // Encode the most recent composited frame at the viewer cadence.
-            match server.Encoder with
-            | Some encoderBackend ->
-                let videoNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                // Only run the encoder when something is actually watching (the loop
-                // now ticks at 60Hz, so without this it would encode for nobody).
-                let hasConsumer =
-                    (server.WebRtcSender |> Option.exists (fun s -> s.HasConnectedViewer)) ||
-                    (server.StreamServer |> Option.exists (fun s -> s.ClientCount > 0)) ||
-                    (server.WsServer |> Option.exists (fun w -> w.HasClients))
-                if not feedViewer || server.FrameCount = 0UL || not hasConsumer || videoNowMs - lastVideoSendMs < 16L then () else
-                lastVideoSendMs <- videoNowMs
-                let ts = uint32 (videoNowMs &&& 0xFFFFFFFFL)
-                let wsOpt = server.WsServer
-                let streamOpt = server.StreamServer
-                let sendVideo (nalData: byte[]) (isKey: bool) =
-                    match wsOpt with
-                    | Some ws -> ws.SendFrame(nalData, isKey, ts)
-                    | None -> ()
-                    match streamOpt with
-                    | Some stream when stream.ClientCount > 0 -> stream.SendFrame(nalData, isKey, ts)
-                    | _ -> ()
-                    match server.WebRtcSender with
-                    | Some sender -> sender.SendVideoFrame(nalData, isKey)
-                    | None -> ()
-                match encoderBackend with
-                | GlNvenc pipeline ->
-                    let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
-                    let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
-                    if requestedKeyframe then
-                        printfn "[encode] Keyframe requested for new client"
-                    if requestedKeyframe || allKeyframes then
-                        pipeline.Encoder.RequestKeyframe()
-                    // Blit main FBO → flipped texture (Y-flip for NVENC)
-                    match gpuBackend with
-                    | Some gpu -> gpu.GetFlippedTexture() |> ignore
-                    | None -> ()
-                    let nalData = Composit.NvencEncoder.encodeGlDirect pipeline
-                    if nalData.Length > 0 then
-                        let isKey = pipeline.Encoder.LastFrameWasKeyframe
-                        if isKey && (requestedKeyframe || not allKeyframes) then
-                            printfn "[encode] IDR frame sent (%d bytes)" nalData.Length
-                        sendVideo nalData isKey
-                | GpuNvenc pipeline ->
-                    let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
-                    let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
-                    if requestedKeyframe || allKeyframes then
-                        pipeline.Encoder.RequestKeyframe()
-                    match pipeline.GlResource with
-                    | Some _ ->
-                        // Zero-copy GL interop path: encode directly from FBO texture
-                        let nalData = Composit.NvencEncoder.encodeFromGlTexture pipeline
-                        if nalData.Length > 0 then
-                            sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
-                    | None ->
-                        // Fallback: CPU readback → CUDA kernel → NVENC
-                        readbackIfNeeded server  // GL render modes leave the frame in the FBO
-                        match server.HeadlessFramebuffer with
-                        | Some fb ->
-                            let nalData = Composit.NvencEncoder.encodeWithCuda pipeline fb
-                            if nalData.Length > 0 then
-                                sendVideo nalData pipeline.Encoder.LastFrameWasKeyframe
-                        | None -> ()
-                | IntelVaapi encoder ->
-                    // Intel hardware path: BGRA from framebuffer → VA surface → H.264
-                    readbackIfNeeded server  // GL render modes leave the frame in the FBO
-                    match server.HeadlessFramebuffer with
-                    | Some fb ->
-                        let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
-                        let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
-                        if requestedKeyframe || allKeyframes then
-                            encoder.RequestKeyframe()
-                        let nalData = encoder.Encode(fb)
-                        if nalData.Length > 0 then
-                            sendVideo nalData encoder.LastFrameWasKeyframe
-                    | None -> ()
-                | CpuFfmpeg encoder ->
-                    // CPU path: encode from headless framebuffer
-                    readbackIfNeeded server  // GL render modes leave the frame in the FBO
-                    match server.HeadlessFramebuffer with
-                    | Some fb ->
-                        let requestedKeyframe = wsOpt |> Option.exists (fun ws -> ws.ConsumeKeyframeRequest())
-                        let allKeyframes = wsOpt |> Option.exists (fun ws -> ws.NeedsAllKeyframes)
-                        if requestedKeyframe || allKeyframes then
-                            encoder.RequestKeyframe()
-                        let nalData = encoder.Encode(fb)
-                        if nalData.Length > 0 then
-                            sendVideo nalData encoder.LastFrameWasKeyframe
-                    | None -> ()
-            | None -> ()
-
-            match server.WsServer with
-            | Some ws when feedViewer && ws.NeedsBitmapFallback && Environment.TickCount64 - bitmapSentAt >= 100L ->
-                bitmapSentAt <- Environment.TickCount64
-                let ts = uint32 (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&& 0xFFFFFFFFL)
-                readbackIfNeeded server
-                match server.HeadlessFramebuffer with
-                | Some fb -> ws.SendBitmapFrame(fb, server.ScreenWidth, server.ScreenHeight, ts)
+            // Hand the frame to remote viewers; the sink encodes at the viewer
+            // cadence and only when something is watching.
+            if feedViewer then
+                match server.Streaming with
+                | Some sink ->
+                    sink.FrameReady(if renderedThisIteration then Composit.RemoteDesktop.Full else Composit.RemoteDesktop.Unchanged)
                 | None -> ()
-            | _ -> ()
 
             // Save screenshot if requested
             if not screenshotSaved then
@@ -7090,17 +6787,8 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         | None -> ()
 
         // Stop streaming
-        match server.WsServer with
-        | Some ws -> (ws :> IDisposable).Dispose()
-        | None -> ()
-        match server.StreamServer with
-        | Some stream -> (stream :> IDisposable).Dispose()
-        | None -> ()
-        match server.Encoder with
-        | Some (GlNvenc pipeline) -> Composit.NvencEncoder.destroyGlNvencPipeline pipeline
-        | Some (GpuNvenc pipeline) -> Composit.NvencEncoder.destroyGpuPipeline pipeline
-        | Some (IntelVaapi enc) -> (enc :> IDisposable).Dispose()
-        | Some (CpuFfmpeg enc) -> (enc :> IDisposable).Dispose()
+        match server.Streaming with
+        | Some sink -> sink.Dispose(); server.Streaming <- None
         | None -> ()
 
         // Stop test control server

@@ -1,7 +1,7 @@
 # CompositRemote Android viewer
 
 Android port of the macOS viewer. Same wire protocol (direct UDP H.264 from
-`src/Streaming.fs`); MediaCodec replaces VideoToolbox and a `SurfaceView`
+`src/Streaming/Streaming.fs`); MediaCodec replaces VideoToolbox and a `SurfaceView`
 replaces the Metal view.
 
 ## Build

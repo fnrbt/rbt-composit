@@ -1,6 +1,8 @@
 /// Entry point for the Rbt.Composit desktop session (the runnable exe).
 /// It injects the desktop services into Composit.Program.run; only the
 /// executable references freedesktop. Rbt.Composit.Core uses D-Bus for logind.
+/// Remote-desktop streaming (Rbt.Composit.Streaming) is injected the same way:
+/// the core only sees Composit.RemoteDesktop.
 module Composit.Main
 
 open Rbt.EventLoop.EventLoop
@@ -26,4 +28,4 @@ let main argv =
                     printfn "[session] prepare-for-sleep: %b" before
                     if before then Composit.Applets.LockScreen.lock () }
 
-    Composit.Program.run argv sessionInit
+    Composit.Program.run argv sessionInit Composit.StreamingHost.create
