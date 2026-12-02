@@ -7,6 +7,10 @@ Build Rbt.Composit and the gallery with the local Wayland transport first, e.g.:
   scripts/record-wisp.py --composit "$compositor"
 Pass --composit or --app to select the built DLLs. Requires dotnet, Xvfb (offscreen Xft only)
 and ffmpeg. No access to the host display, session bus or DRM seat is needed.
+
+By default frames are test-control screenshots (10 fps) piped to ffmpeg. --encoder-record
+instead has Composit record its own output (test-control startrecord/stoprecord) at
+--record-fps, optionally limited to --record-region X,Y,W,H in output coordinates.
 """
 import argparse
 from contextlib import ExitStack
@@ -33,6 +37,12 @@ def main():
     mode.add_argument('--desktop', metavar='PDF', type=Path, help='record the F# editor, terminal, Midnight Commander and PDF viewer')
     mode.add_argument('--office', action='store_true', help='record Word and Spreadsheet editing private copies of the Office demo files')
     parser.add_argument('--app', type=Path)
+    parser.add_argument('--encoder-record', action='store_true',
+                        help="record with the compositor's encoder (startrecord/stoprecord) instead of screenshots")
+    parser.add_argument('--record-fps', type=int, default=30, help='frame rate for --encoder-record (default 30)')
+    parser.add_argument('--record-region', metavar='X,Y,W,H',
+                        help='crop for --encoder-record in output coordinates (default: whole output)')
+    parser.add_argument('--record-quality', type=int, help='constant-quality level for --encoder-record (0-51, default 16)')
     parser.add_argument('output', type=Path, nargs='?')
     args = parser.parse_args()
     if args.desktop:
@@ -128,14 +138,27 @@ def main():
                 y,x=divmod(offset//3,size['width']); break
             live(app,'app')
             if time.monotonic()>deadline: raise RuntimeError('Gallery did not paint the configured client area')
-        encoder=start(['ffmpeg','-nostdin','-loglevel','error','-f','image2pipe','-vcodec','png','-framerate',str(FPS),
-                       '-i','pipe:0','-c:v','libx264','-threads','3','-preset','fast','-crf','16',
-                       '-pix_fmt','yuv420p','-movflags','+faststart',str(tmpvideo)],'encoder',env,stdin=sp.PIPE)
-        def hold(seconds):
-            for _ in range(round(seconds*FPS)):
-                now=time.monotonic(); live(app,'app'); rpc('screenshot',path=str(frame))
-                with frame.open('rb') as f: shutil.copyfileobj(f,encoder.stdin)
-                time.sleep(max(0,now+1/FPS-time.monotonic()))
+        if args.encoder_record:
+            # Composit encodes its own output at a constant frame rate; the script
+            # only paces the scripted actions.
+            record=dict(path=str(tmpvideo),fps=args.record_fps)
+            if args.record_region:
+                record.update(zip(('x','y','width','height'),map(int,args.record_region.split(','))))
+            if args.record_quality is not None: record['quality']=args.record_quality
+            rpc('startrecord',**record)
+            def hold(seconds):
+                end=time.monotonic()+seconds
+                while (left:=end-time.monotonic())>0:
+                    live(app,'app'); time.sleep(min(.1,left))
+        else:
+            encoder=start(['ffmpeg','-nostdin','-loglevel','error','-f','image2pipe','-vcodec','png','-framerate',str(FPS),
+                           '-i','pipe:0','-c:v','libx264','-threads','3','-preset','fast','-crf','16',
+                           '-pix_fmt','yuv420p','-movflags','+faststart',str(tmpvideo)],'encoder',env,stdin=sp.PIPE)
+            def hold(seconds):
+                for _ in range(round(seconds*FPS)):
+                    now=time.monotonic(); live(app,'app'); rpc('screenshot',path=str(frame))
+                    with frame.open('rb') as f: shutil.copyfileobj(f,encoder.stdin)
+                    time.sleep(max(0,now+1/FPS-time.monotonic()))
         def click(dx,dy):
             pos=dict(x=x+dx,y=y+dy); rpc('movemouse',**pos); rpc('mousedown',**pos); rpc('mouseup',**pos)
         if args.office:
@@ -165,8 +188,12 @@ def main():
             after = next(w for w in rpc('windows') if w['id']==win['id'])
             if (before['x'],before['y'])==(after['x'],after['y']): raise RuntimeError('wm2 tab drag did not move client')
             print('After wm2 drag:',after,flush=True)
-        encoder.stdin.close(); encoder.wait(15)
-        if encoder.returncode: raise RuntimeError((work/'encoder.log').read_text())
+        if args.encoder_record:
+            sock.settimeout(120)  # stoprecord answers once the MP4 is finalized
+            print('Recorded:',rpc('stoprecord'),flush=True)
+        else:
+            encoder.stdin.close(); encoder.wait(15)
+            if encoder.returncode: raise RuntimeError((work/'encoder.log').read_text())
         if args.terminal:
             quit_shell(rpc)
             if app.wait(5) != 7: raise RuntimeError('Terminal did not propagate shell exit status 7')

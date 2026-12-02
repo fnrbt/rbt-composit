@@ -73,6 +73,22 @@ type WindowInfo = {
     Focused: bool
 }
 
+/// Arguments of `startrecord` (output coordinates; omitted fields use defaults).
+type StartRecordArgs = {
+    Path: string
+    Fps: int option
+    X: int option
+    Y: int option
+    Width: int option
+    Height: int option
+    Quality: int option
+}
+
+/// A result that is finished off the compositor thread (e.g. finalizing a
+/// recording). The connection thread waits for it, so the event loop is not
+/// blocked while the response is pending.
+type DeferredResult = DeferredResult of System.Threading.Tasks.Task<Result<obj, string>>
+
 type StateInfo = {
     ScreenWidth: int
     ScreenHeight: int
@@ -116,6 +132,11 @@ type CommandHandlers = {
     GetState: unit -> StateInfo
     /// Get all windows
     GetWindows: unit -> WindowInfo list
+    /// Start recording the output to a file
+    StartRecord: StartRecordArgs -> Result<unit, string>
+    /// Stop the current recording; the deferred result is {path, frames, durationMs}
+    /// once the file is finalized
+    StopRecord: unit -> Result<DeferredResult, string>
     /// Request compositor quit
     Quit: unit -> unit
 }
@@ -273,6 +294,20 @@ let private processCommand (handlers: CommandHandlers) (request: CommandRequest)
             let state = handlers.GetState()
             success (box {| width = state.ScreenWidth; height = state.ScreenHeight |})
 
+        | "startrecord" | "start_record" ->
+            match parseArgs<StartRecordArgs> request.Args with
+            | Ok args when String.IsNullOrWhiteSpace args.Path -> failure "Missing path"
+            | Ok args ->
+                match handlers.StartRecord args with
+                | Ok () -> successUnit()
+                | Error e -> failure e
+            | Error e -> failure e
+
+        | "stoprecord" | "stop_record" ->
+            match handlers.StopRecord() with
+            | Ok deferred -> success (box deferred)
+            | Error e -> failure e
+
         | "quit" | "exit" ->
             handlers.Quit()
             successUnit()
@@ -308,6 +343,19 @@ type TestControlServer(port: int, handlers: CommandHandlers, owner: Composit.Loo
                     try
                         let request = JsonSerializer.Deserialize<CommandRequest>(line, jsonOptions)
                         let response = owner.Invoke(fun () -> processCommand handlers request)
+                        // Finish deferred results here, off the compositor thread.
+                        let response =
+                            match response.Data with
+                            | Some (:? DeferredResult as deferred) ->
+                                let (DeferredResult task) = deferred
+                                try
+                                    match task.Result with
+                                    | Ok data -> { response with Data = Some data }
+                                    | Error e -> { Success = false; Data = None; Error = Some e }
+                                with ex ->
+                                    let ex = match ex with :? AggregateException as a when a.InnerException <> null -> a.InnerException | _ -> ex
+                                    { Success = false; Data = None; Error = Some ex.Message }
+                            | _ -> response
                         let responseJson = serializeResponse response
                         writer.WriteLine(responseJson)
                     with ex ->
@@ -397,6 +445,8 @@ let defaultHandlers () : CommandHandlers = {
     FocusWindow = fun _ -> Error "Not implemented"
     GetState = fun () -> { ScreenWidth = 0; ScreenHeight = 0; PointerX = 0.0; PointerY = 0.0; FocusedWindowId = None; FrameCount = 0UL; WindowCount = 0; ClientCount = 0 }
     GetWindows = fun () -> []
+    StartRecord = fun _ -> Error "Not implemented"
+    StopRecord = fun () -> Error "Not implemented"
     Quit = fun () -> ()
 }
 

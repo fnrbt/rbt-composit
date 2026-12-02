@@ -28,4 +28,4 @@ let main argv =
                     printfn "[session] prepare-for-sleep: %b" before
                     if before then Composit.Applets.LockScreen.lock () }
 
-    Composit.Program.run argv sessionInit Composit.StreamingHost.create
+    Composit.Program.run argv sessionInit Composit.StreamingHost.services

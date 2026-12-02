@@ -20,6 +20,7 @@
     <Compile Include="src/Streaming/WebSocketServer.fs" />
     <Compile Include="src/Streaming/WebRtc.fs" />
     <Compile Include="src/Streaming/AudioCapture.fs" />
+    <Compile Include="src/Streaming/Recorder.fs" />
     <Compile Include="src/Streaming/StreamingHost.fs" />
   </ItemGroup>
   <ItemGroup>

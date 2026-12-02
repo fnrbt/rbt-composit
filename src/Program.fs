@@ -5660,11 +5660,12 @@ module private Caps =
 /// Compositor entry. `sessionInit` is invoked once the io_uring event loop
 /// exists, letting the (D-Bus-aware) Session layer hook in without the core
 /// ever referencing D-Bus. Standalone callers pass `ignore`.
-/// `streaming` creates the remote-desktop sink (Rbt.Composit.Streaming's
-/// StreamingHost.create) when the command line enables it; callers without
-/// streaming pass Composit.RemoteDesktop.disabled.
+/// `remoteDesktop` (Rbt.Composit.Streaming's StreamingHost.services) creates
+/// the live-stream sink when the command line enables it and starts recordings
+/// for test-control `startrecord`; callers without streaming pass
+/// Composit.RemoteDesktop.disabled.
 let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop -> unit)
-        (streaming: Composit.RemoteDesktop.StreamingFactory) =
+        (remoteDesktop: Composit.RemoteDesktop.RemoteDesktopServices) =
     Caps.dropAmbient ()
     printfn "==================================="
     printfn "  Rbt.Composit - F# Wayland Compositor"
@@ -6242,7 +6243,56 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         // Remote-desktop streaming, if the command line asks for it (the
         // factory reads its own switches and returns None otherwise, before any
         // encoder or native library is touched).
-        server.Streaming <- streaming { Argv = argv; Frames = streamingFrameSource server }
+        server.Streaming <- remoteDesktop.CreateStream { Argv = argv; Frames = streamingFrameSource server }
+
+        // Recording to a file (test-control startrecord/stoprecord). The recorder
+        // is created on demand, so its encoder libraries load only then.
+        let recording : Composit.RemoteDesktop.IRecording option ref = ref None
+        let startRecording (args: Composit.TestControl.StartRecordArgs) =
+            match recording.Value with
+            | Some _ -> Error "A recording is already running"
+            | None ->
+                let crop =
+                    match args.X, args.Y, args.Width, args.Height with
+                    | None, None, None, None -> None
+                    | x, y, w, h ->
+                        let x = defaultArg x 0
+                        let y = defaultArg y 0
+                        Some (x, y, defaultArg w (server.ScreenWidth - x), defaultArg h (server.ScreenHeight - y))
+                let request : Composit.RemoteDesktop.RecordingRequest =
+                    { Path = args.Path
+                      Fps = defaultArg args.Fps 30
+                      Crop = crop
+                      Quality = defaultArg args.Quality 16 }
+                try
+                    let rec' = remoteDesktop.StartRecording request (streamingFrameSource server)
+                    recording.Value <- Some rec'
+                    // Wake the loop at least twice per frame interval while this
+                    // recording runs, so idle desktops still produce frames.
+                    let interval = max 1 (500 / rec'.Fps)
+                    loop.AddTimer(interval, fun () ->
+                        match recording.Value with
+                        | Some r -> obj.ReferenceEquals(r, rec')
+                        | None -> false) |> ignore
+                    rec'.Tick true
+                    Ok ()
+                with ex ->
+                    printfn "[record] start failed: %s" ex.Message
+                    Error ex.Message
+        let stopRecording () =
+            match recording.Value with
+            | None -> Error "No recording is running"
+            | Some r ->
+                recording.Value <- None
+                let finished =
+                    r.Stop().ContinueWith(fun (t: System.Threading.Tasks.Task<Composit.RemoteDesktop.RecordingResult>) ->
+                        if t.IsFaulted then
+                            let ex = t.Exception.GetBaseException()
+                            Error ex.Message
+                        else
+                            let result = t.Result
+                            Ok (box {| path = result.Path; frames = result.Frames; durationMs = result.DurationMs |}))
+                Ok (Composit.TestControl.DeferredResult finished)
 
         // Start test control server if requested
         let testControlServer =
@@ -6348,6 +6398,8 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
                                 Focused = focused
                             })
 
+                    StartRecord = startRecording
+                    StopRecord = stopRecording
                     Quit = fun () -> server.Running <- false
                 }
                 let srv = Composit.TestControl.createServer port handlers owner
@@ -6743,6 +6795,12 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
                     sink.FrameReady(if renderedThisIteration then Composit.RemoteDesktop.Full else Composit.RemoteDesktop.Unchanged)
                 | None -> ()
 
+            // Recording: emit every frame slot that is due (re-using the last
+            // image when nothing was composited).
+            match recording.Value with
+            | Some r -> r.Tick renderedThisIteration
+            | None -> ()
+
             // Save screenshot if requested
             if not screenshotSaved then
                 match screenshotPath with
@@ -6784,6 +6842,14 @@ let run (argv: string[]) (sessionInit: Rbt.EventLoop.EventLoop.IoUringEventLoop 
         // Destroy GPU backend
         match gpuBackend with
         | Some gpu -> gpu.Destroy()
+        | None -> ()
+
+        // Finish an unstopped recording so the file is playable.
+        match recording.Value with
+        | Some r ->
+            recording.Value <- None
+            try r.Stop().Wait(TimeSpan.FromSeconds 60.0) |> ignore
+            with ex -> printfn "[record] finalize on shutdown failed: %s" ex.Message
         | None -> ()
 
         // Stop streaming

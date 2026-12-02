@@ -420,3 +420,10 @@ let create : StreamingFactory = fun ctx ->
         let sink = new StreamingSink(options, ctx.Frames, ws, webRtc, stream)
         sink.Start()
         Some (sink :> IStreamingSink)
+
+/// What the entry executable passes to Composit.Program.run: the live stream
+/// (only with --ws-port/--stream-port) and on-demand recording (test-control
+/// startrecord). Neither loads a native library until it is actually used.
+let services : RemoteDesktopServices =
+    { CreateStream = create
+      StartRecording = Composit.Recorder.start }
