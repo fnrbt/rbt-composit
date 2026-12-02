@@ -5,23 +5,15 @@ open System
 open System.Net
 open System.Net.Sockets
 open System.Buffers.Binary
+open Composit.RemoteDesktop
 
 // ============================================================================
 // Wire Protocol Types
 // ============================================================================
 
-/// Input messages from remote clients
-type InputMessage =
-    | MouseMove of x: int * y: int
-    | MouseButton of button: int * pressed: bool
-    | KeyDown of scancode: uint32
-    | KeyUp of scancode: uint32
-    | Scroll of dx: int * dy: int
-    | SetClipboard of text: string
-    | SetResolution of width: int * height: int
-    | FileBegin of id: uint32 * name: string * size: int
-    | FileChunk of id: uint32 * data: byte[]
-    | FileEnd of id: uint32
+/// Input messages from remote clients (the core's remote-input type, so the
+/// transports hand their parsed messages straight to the compositor).
+type InputMessage = Composit.RemoteDesktop.RemoteInput
 
 /// Receiver report from client (bandwidth feedback)
 type ReceiverReport = {
