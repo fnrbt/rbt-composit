@@ -97,5 +97,44 @@ type StreamingContext =
 /// Supplied by the entry executable; the core never names an implementation.
 type StreamingFactory = StreamingContext -> IStreamingSink option
 
-/// A factory that never streams (standalone/test callers of Program.run).
-let disabled: StreamingFactory = fun _ -> None
+/// A request to record the output to a video file.
+type RecordingRequest =
+    { /// Output file (.mp4; .h264/.264 keeps the raw Annex B stream).
+      Path: string
+      /// Constant output frame rate (frames are duplicated when nothing changed).
+      Fps: int
+      /// Region in output coordinates (x, y, width, height); None = whole output.
+      /// Width/height are rounded down to even numbers.
+      Crop: (int * int * int * int) option
+      /// Constant-quality level, 0..51 lower is better (x264 crf, NVENC cq, VAAPI qp).
+      Quality: int }
+
+type RecordingResult =
+    { Path: string
+      Frames: int64
+      DurationMs: int64 }
+
+/// A running recording. Tick is called on the compositor thread.
+type IRecording =
+    /// Frames per second of the output.
+    abstract Fps: int
+    /// Called every main-loop iteration (and at least every frame interval);
+    /// `composited` says whether a new frame was composited since the last tick.
+    abstract Tick: composited: bool -> unit
+    /// Stop capturing now; the returned task completes (off the compositor
+    /// thread) once the file is finalized.
+    abstract Stop: unit -> System.Threading.Tasks.Task<RecordingResult>
+
+/// Starts a recording of the given frame source; raises on failure (bad args,
+/// no encoder, unwritable path).
+type RecorderFactory = RecordingRequest -> IFrameSource -> IRecording
+
+/// Everything the entry executable plugs into Program.run for remote desktop.
+type RemoteDesktopServices =
+    { CreateStream: StreamingFactory
+      StartRecording: RecorderFactory }
+
+/// Services that never stream or record (standalone/test callers of Program.run).
+let disabled: RemoteDesktopServices =
+    { CreateStream = fun _ -> None
+      StartRecording = fun _ _ -> failwith "recording is not available in this build" }

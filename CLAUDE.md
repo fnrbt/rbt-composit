@@ -16,6 +16,8 @@ python3 test_surface_transitions.py "$dll"
 
 Test-control window IDs returned by `get_windows` are stable compositor IDs, not list indices. `get_state.frameCount` counts composites, not protocol requests or encoded video frames. Screenshots capture the last composited frame.
 
+Recording (headless output): `startrecord {"path": "/tmp/demo.mp4", "fps": 30, "x": 0, "y": 0, "width": 960, "height": 620, "quality": 16}` starts an encoder session of its own (only `path` is required; fps defaults to 30, the region to the whole output, quality to 16), independent of any live stream: constant quality (x264 crf / NVENC vbr+cq / VAAPI CQP, 0-51, lower is better), a keyframe every 2 s, no B-frames, same NVENC → VAAPI → x264 order and `COMPOSIT_ENCODER` override as streaming (NVENC here is FFmpeg's `h264_nvenc` fed from system memory). Width/height are rounded down to even. Frames are emitted at a constant rate by wall clock, repeating the last image when nothing was composited. `stoprecord` returns `{path, frames, durationMs}` once the file is finalized: the Annex B stream is remuxed with `ffmpeg -c copy -movflags +faststart` (so the `ffmpeg` CLI must be on PATH; a `.h264` path keeps the raw stream). `scripts/record-wisp.py --encoder-record [--record-fps N] [--record-region X,Y,W,H] [--record-quality Q]` uses these instead of its 10 fps screenshot loop.
+
 For a different build, `stage=$(scripts/build-headless-local.sh --stage-only)`
 prints the workspace path instead. Build from `$stage/rbt-composit` and use
 `--artifacts-path "$stage/artifacts"` to isolate the two projects' intermediates.
